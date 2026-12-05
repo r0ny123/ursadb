@@ -18,7 +18,7 @@ class OnDiskIterator {
 
    public:
     const DatabaseName &get_name() const { return name; }
-    const DatabaseName &get_data_name() const { return name; }
+    const DatabaseName &get_data_name() const { return datafile_name; }
 
     void pop(int count, std::vector<std::string> *out);
     void save();
@@ -32,6 +32,9 @@ class OnDiskIterator {
     void update_offset(uint64_t new_bytes, uint64_t new_files) {
         byte_offset = new_bytes;
         file_offset = new_files;
+        // An iterator that is being read is not stale: refresh the in-memory
+        // timestamp so the garbage collector never drops it while in use.
+        last_read_time = std::time(nullptr);
     }
 
     static OnDiskIterator load(const DatabaseName &name);

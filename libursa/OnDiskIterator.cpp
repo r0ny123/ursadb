@@ -63,19 +63,37 @@ OnDiskIterator OnDiskIterator::load(const DatabaseName &name) {
 }
 
 void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
+    // Every name in the data file is terminated by a newline, and the data
+    // file holds exactly total_files names. Anything else means the file was
+    // truncated, deleted or never fully written: fail loudly instead of
+    // returning fewer (or empty) names, which callers read as "done".
     std::ifstream reader(datafile_name.get_full_path(), std::ios_base::binary);
+    if (!reader) {
+        throw std::runtime_error("iterator data file is missing: " +
+                                 datafile_name.get_filename());
+    }
     reader.seekg(byte_offset);
+    if (!reader) {
+        throw std::runtime_error("iterator data file is truncated");
+    }
 
-    for (int i = 0; i < count && !reader.eof(); i++) {
+    for (int i = 0; i < count && file_offset < total_files; i++) {
         std::string next;
         std::getline(reader, next);
-        if (reader.eof()) {
-            break;
+        if (reader.fail() || reader.eof() || next.empty()) {
+            // eof() after getline means the last name had no newline,
+            // i.e. a torn write; fail() means no data at all.
+            throw std::runtime_error("iterator data file is truncated");
         }
         out->emplace_back(next);
         file_offset += 1;
     }
-    byte_offset = reader.tellg();
+
+    auto pos = reader.tellg();
+    if (pos < 0) {
+        throw std::runtime_error("iterator data file read failed");
+    }
+    byte_offset = static_cast<uint64_t>(pos);
 }
 
 void OnDiskIterator::construct(const DatabaseName &location,

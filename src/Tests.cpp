@@ -597,3 +597,174 @@ TEST_CASE("Test pick_common", "[pick_common]") {
     REQUIRE(pick_common(2, {&source1, &source5, &source1}) ==
             std::vector<FileId>{1, 2, 3});
 }
+
+// ---- Phase A: iterator and namecache integrity (findings C2, C3, C4, C9) --
+
+#include <fstream>
+
+#include "libursa/OnDiskFileIndex.h"
+#include "libursa/OnDiskIterator.h"
+
+namespace {
+
+fs::path make_test_dir(const std::string &tag) {
+    fs::path dir = fs::temp_directory_path() /
+                   ("ursa_test_" + tag + "_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+// Creates an iterator over `names` the way the daemon does, returns its meta
+// name. The data file is written with FileResultWriter.
+DatabaseName make_iterator(const fs::path &dir,
+                           const std::vector<std::string> &names) {
+    DatabaseName data(dir, "iterator", "abcd", "iterator.abcd.db.ursa");
+    DatabaseName meta(dir, "itermeta", "abcd", "itermeta.abcd.db.ursa");
+    FileResultWriter writer(data.get_full_path().string());
+    for (const auto &n : names) {
+        writer.push_back(n);
+    }
+    writer.finish();
+    OnDiskIterator::construct(meta, data, writer.get_file_count());
+    return meta;
+}
+
+}  // namespace
+
+TEST_CASE("iterator data name is the data file (C3)", "[iterator]") {
+    fs::path dir = make_test_dir("c3");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    REQUIRE(it.get_name().get_filename() == "itermeta.abcd.db.ursa");
+    REQUIRE(it.get_data_name().get_filename() == "iterator.abcd.db.ursa");
+    REQUIRE(it.get_data_name().get_filename() != it.get_name().get_filename());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator read refreshes last read time (C2)", "[iterator]") {
+    fs::path dir = make_test_dir("c2");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b", "/c"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    // Pretend the iterator was created two days ago.
+    std::ofstream(meta.get_full_path()) << R"({"byte_offset": 0,
+        "file_offset": 0, "total_files": 3,
+        "backing_storage": "iterator.abcd.db.ursa",
+        "last_read_timestamp": 1000})";
+    it = OnDiskIterator::load(meta);
+    REQUIRE(it.get_last_read_time() == 1000);
+    std::vector<std::string> out;
+    it.pop(1, &out);
+    it.update_offset(it.get_byte_offset(), it.get_file_offset());
+    REQUIRE(std::time(nullptr) - it.get_last_read_time() < 60);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop returns every name in order", "[iterator]") {
+    fs::path dir = make_test_dir("pop");
+    DatabaseName meta = make_iterator(dir, {"/a", "/bb", "/ccc"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    std::vector<std::string> out;
+    it.pop(2, &out);
+    REQUIRE(out == std::vector<std::string>{"/a", "/bb"});
+    REQUIRE(it.get_file_offset() == 2);
+    out.clear();
+    it.pop(10, &out);
+    REQUIRE(out == std::vector<std::string>{"/ccc"});
+    REQUIRE(it.get_file_offset() == 3);
+    REQUIRE(it.get_byte_offset() == 12);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop fails on a missing data file (C4)", "[iterator]") {
+    fs::path dir = make_test_dir("c4a");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    fs::remove(it.get_data_name().get_full_path());
+    std::vector<std::string> out;
+    REQUIRE_THROWS(it.pop(2, &out));
+    REQUIRE(out.empty());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop fails on a truncated data file (C4)", "[iterator]") {
+    fs::path dir = make_test_dir("c4b");
+    DatabaseName meta = make_iterator(dir, {"/aaaa", "/bbbb", "/cccc"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    SECTION("cut at a name boundary") {
+        fs::resize_file(it.get_data_name().get_full_path(), 6);
+    }
+    SECTION("cut inside a name") {
+        fs::resize_file(it.get_data_name().get_full_path(), 9);
+    }
+    std::vector<std::string> out;
+    REQUIRE_THROWS(it.pop(3, &out));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("result writer refuses to count unwritten names (C4)", "[iterator]") {
+    if (!fs::exists("/dev/full")) {
+        return;
+    }
+    FileResultWriter writer("/dev/full");
+    bool failed = false;
+    try {
+        // The stream buffers, so the error may surface on push or on finish.
+        for (int i = 0; i < 100000; i++) {
+            writer.push_back("/some/long/file/name/to/fill/the/buffer");
+        }
+        writer.finish();
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    REQUIRE(failed);
+}
+
+namespace {
+
+void write_files_list(const fs::path &dir, const std::string &fname,
+                      const std::vector<std::string> &names) {
+    std::ofstream of(dir / fname, std::ofstream::binary);
+    for (const auto &n : names) {
+        of << n << "\n";
+    }
+}
+
+}  // namespace
+
+TEST_CASE("namecache is generated and resolves names", "[namecache]") {
+    fs::path dir = make_test_dir("nc");
+    std::vector<std::string> names{"/x/a0", "/x/a1", "/x/a22"};
+    write_files_list(dir, "files.set.x", names);
+    OnDiskFileIndex idx(dir, "files.set.x", "namecache.files.set.x");
+    REQUIRE(idx.get_file_count() == 3);
+    for (FileId i = 0; i < 3; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    REQUIRE_FALSE(fs::exists(dir / "namecache.files.set.x.tmp"));
+    REQUIRE_THROWS(idx.get_file_name(3));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("torn namecache is rebuilt, not trusted (C9)", "[namecache]") {
+    fs::path dir = make_test_dir("c9");
+    std::vector<std::string> names;
+    for (int i = 0; i < 11; i++) {
+        names.push_back("/A/a" + std::to_string(i));
+    }
+    write_files_list(dir, "files.set.y", names);
+    { OnDiskFileIndex idx(dir, "files.set.y", "namecache.files.set.y"); }
+    SECTION("truncated, as after a crash") {
+        fs::resize_file(dir / "namecache.files.set.y", 40);
+    }
+    SECTION("not a multiple of 8") {
+        fs::resize_file(dir / "namecache.files.set.y", 43);
+    }
+    SECTION("empty") { fs::resize_file(dir / "namecache.files.set.y", 0); }
+    OnDiskFileIndex idx(dir, "files.set.y", "namecache.files.set.y");
+    REQUIRE(idx.get_file_count() == 11);
+    for (FileId i = 0; i < 11; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    fs::remove_all(dir);
+}
