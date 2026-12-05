@@ -69,10 +69,13 @@ int main(int argc, char *argv[]) {
             spdlog::info("JOB: {}: start: compact: smart", spec->id());
             Response resp = dispatch_command(cmd, &task, &snap);
             spdlog::info("RESP: {}", resp.to_string());
+            // commit_task frees the spec, so read what we log first.
+            const uint64_t task_id = task.spec().id();
+            const uint64_t epoch_ms = task.spec().epoch_ms();
             db.commit_task(task.spec(), task.changes());
-            uint64_t task_ms = get_milli_timestamp() - task.spec().epoch_ms();
-            spdlog::info("JOB: {}: done ({}ms): compact: smart",
-                         task.spec().id(), task_ms);
+            uint64_t task_ms = get_milli_timestamp() - epoch_ms;
+            spdlog::info("JOB: {}: done ({}ms): compact: smart", task_id,
+                         task_ms);
 
             std::set<DatabaseSnapshot *> empty;
             db.collect_garbage(empty);

@@ -104,11 +104,12 @@ void NetworkService::handle_response(WorkerContext *wctx) {
 
     // The client may only learn about the result once the task's changes
     // are durable. If they can't be committed, report an error instead.
+    // commit_task releases the task spec even when it throws, so keep the id.
+    const uint64_t task_id = wctx->task->spec().id();
     try {
         commit_task(wctx);
     } catch (const std::exception &e) {
-        spdlog::error("TASK: commit failed [{}]: {}", wctx->task->spec().id(),
-                      e.what());
+        spdlog::error("TASK: commit failed [{}]: {}", task_id, e.what());
         wctx->task = std::nullopt;
         reply = Response::error(std::string("Commit failed: ") + e.what())
                     .to_string();
