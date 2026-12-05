@@ -9,6 +9,7 @@
 #include <queue>
 #include <sstream>
 #include <stack>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -28,17 +29,25 @@ Response execute_command(const SelectCommand &cmd, Task *task,
                          const DatabaseSnapshot *snap) {
     if (cmd.iterator_requested()) {
         DatabaseName data_filename = snap->allocate_name("iterator");
-        FileResultWriter writer(data_filename.get_full_path());
-
-        auto stats = snap->execute(cmd.get_query(), cmd.taints(),
-                                   cmd.datasets(), task, &writer);
-        writer.finish();
-
         // TODO(unknown): DbChange should use DatabaseName type instead.
         DatabaseName meta_filename =
             snap->derive_name(data_filename, "itermeta");
-        OnDiskIterator::construct(meta_filename, data_filename,
-                                  writer.get_file_count());
+        FileResultWriter writer(data_filename.get_full_path());
+
+        QueryCounters stats;
+        try {
+            stats = snap->execute(cmd.get_query(), cmd.taints(), cmd.datasets(),
+                                  task, &writer);
+            writer.finish();
+            OnDiskIterator::construct(meta_filename, data_filename,
+                                      writer.get_file_count());
+        } catch (...) {
+            // Nothing refers to the iterator yet, so don't leave its files.
+            std::error_code ec;
+            fs::remove(data_filename.get_full_path(), ec);
+            fs::remove(meta_filename.get_full_path(), ec);
+            throw;
+        }
         task->change(
             DBChange(DbChangeType::NewIterator, meta_filename.get_filename()));
         return Response::select_iterator(

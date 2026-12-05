@@ -29,6 +29,9 @@ class OnDiskDataset {
     QueryResult query(const Query &query, QueryCounters *counters) const;
     const OnDiskIndex &get_index_with_type(IndexType index_type) const;
     void drop_file(const std::string &fname) const;
+    static void merge_files(const fs::path &db_base, const std::string &outname,
+                            const std::vector<const OnDiskDataset *> &datasets,
+                            TaskSpec *task);
 
    public:
     explicit OnDiskDataset(const fs::path &db_base, std::string fname);
@@ -52,9 +55,16 @@ class OnDiskDataset {
     void for_each_filename(std::function<void(const std::string &)> cb) const {
         files_index->for_each_filename(cb);
     }
+    // Merges `datasets` into a new dataset called `outname`. On failure every
+    // file of the new dataset is removed before the exception is rethrown.
     static void merge(const fs::path &db_base, const std::string &outname,
                       const std::vector<const OnDiskDataset *> &datasets,
                       TaskSpec *task);
+    // Removes every file a dataset called `name` can have, complete or not:
+    // its metadata, the index of each type, the file list and the namecache.
+    // Used to clean up after a failed save or merge, so missing files are
+    // fine. Never throws.
+    static void remove_files(const fs::path &db_base, const std::string &name);
     void save();
     void drop();
     std::string get_id() const;

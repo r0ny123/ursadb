@@ -371,7 +371,9 @@ void write_file_atomically(const fs::path &target, std::string_view contents) {
     if (dir.empty()) {
         dir = ".";
     }
-    const fs::path tmp = dir / ("tmp-" + random_hex_string(8) + "-" +
+    // The temporary name ends with the target's name, and so with ".<db
+    // name>", which tells ursadb_trim whose leftover it is.
+    const fs::path tmp = dir / ("tmp." + random_hex_string(8) + "." +
                                 target.filename().string());
 
     // Open the directory before the rename, so running out of descriptors

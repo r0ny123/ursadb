@@ -1604,3 +1604,213 @@ TEST_CASE("flat index offsets above 2 GiB", "[flat][offsets]") {
     }
     fs::remove_all(dir);
 }
+
+TEST_CASE("trim classifies every file ursadb creates", "[trim]") {
+    const std::string db = "db.ursa";
+    REQUIRE(classify_db_file("db.ursa", db) == DbFileKind::Database);
+    REQUIRE(classify_db_file("db.ursa.lock", db) == DbFileKind::Lock);
+    for (const char *name :
+         {"set.0123abcd.db.ursa", "gram3.set.0123abcd.db.ursa",
+          "text4.set.0123abcd.db.ursa", "hash4.set.0123abcd.db.ursa",
+          "wide8.set.0123abcd.db.ursa", "files.set.0123abcd.db.ursa",
+          "namecache.files.set.0123abcd.db.ursa", "iterator.0123abcd.db.ursa",
+          "itermeta.0123abcd.db.ursa", "tmp.0123abcd.db.ursa",
+          "tmp.0123abcd.namecache.files.set.11112222.db.ursa",
+          "tmp.0123abcd.set.11112222.db.ursa", "tmp-0123abcd-db.ursa",
+          "tmp-0123abcd-itermeta.11112222.db.ursa"}) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, db) == DbFileKind::Owned);
+    }
+    for (const char *name :
+         {"other.ursa", "x.db.ursa", "set.0123abcd.x.db.ursa",
+          "gram3.set.0123abcd.x.db.ursa", "tmp.0123abcd.x.db.ursa",
+          "tmp-0123abcd-x.db.ursa", "set.0123abcd.other.ursa",
+          "set.0123ABCD.db.ursa", "set.0123abc.db.ursa",
+          "gram3.0123abcd.db.ursa", "tmp-xyz-db.ursa", "tmp-0123abcd.db.ursa",
+          "db.ursa.bak", "temp.0123abcd.ursa", "xdb.ursa",
+          "tmp.0123abcd.x.ursa"}) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, db) == DbFileKind::Foreign);
+    }
+}
+
+TEST_CASE("trim never claims another database's files", "[trim]") {
+    // Two databases in one folder, where one name ends with the other.
+    fs::path dir = make_test_dir("two_dbs");
+    Database::create((dir / "db.ursa").string());
+    Database::create((dir / "x.db.ursa").string());
+    { Database a((dir / "db.ursa").string()); }
+    { Database b((dir / "x.db.ursa").string()); }
+    std::vector<std::string> ours{"set.aaaaaaaa.db.ursa",
+                                  "gram3.set.aaaaaaaa.db.ursa",
+                                  "tmp.bbbbbbbb.db.ursa"};
+    std::vector<std::string> theirs{
+        "set.cccccccc.x.db.ursa",       "gram3.set.cccccccc.x.db.ursa",
+        "files.set.cccccccc.x.db.ursa", "itermeta.dddddddd.x.db.ursa",
+        "tmp.eeeeeeee.x.db.ursa",       "tmp-eeeeeeee-x.db.ursa"};
+    for (const auto &name : ours) {
+        std::ofstream(dir / name).flush();
+    }
+    for (const auto &name : theirs) {
+        std::ofstream(dir / name).flush();
+    }
+
+    auto others = find_other_databases(dir, "db.ursa");
+    REQUIRE(others == std::set<std::string>{"x.db.ursa"});
+    REQUIRE(find_other_databases(dir, "x.db.ursa") ==
+            std::set<std::string>{"db.ursa"});
+    for (const auto &name : ours) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, "db.ursa", others) == DbFileKind::Owned);
+        REQUIRE(classify_db_file(name, "x.db.ursa", {"db.ursa"}) ==
+                DbFileKind::Foreign);
+    }
+    for (const auto &name : theirs) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, "db.ursa", others) ==
+                DbFileKind::Foreign);
+        REQUIRE(classify_db_file(name, "x.db.ursa", {"db.ursa"}) ==
+                DbFileKind::Owned);
+    }
+    REQUIRE(classify_db_file("x.db.ursa", "db.ursa", others) ==
+            DbFileKind::Foreign);
+    REQUIRE(classify_db_file("x.db.ursa.lock", "db.ursa", others) ==
+            DbFileKind::Foreign);
+
+    // A database named like a dataset of another one: its files are never
+    // claimed by that other database.
+    const std::string odd = "set.12345678.db.ursa";
+    REQUIRE(classify_db_file(odd, "db.ursa", {odd}) == DbFileKind::Foreign);
+    REQUIRE(classify_db_file("tmp.0123abcd.set.12345678.db.ursa", "db.ursa",
+                             {odd}) == DbFileKind::Foreign);
+    REQUIRE(classify_db_file(odd, "db.ursa") == DbFileKind::Owned);
+    fs::remove_all(dir);
+}
+
+namespace {
+
+std::set<std::string> files_in(const fs::path &dir) {
+    std::set<std::string> names;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        if (fs::is_regular_file(entry.path())) {
+            names.insert(entry.path().filename().string());
+        }
+    }
+    return names;
+}
+
+void build_dataset(const fs::path &dir, const std::string &name,
+                   const std::vector<std::string> &contents) {
+    fs::create_directories(dir / "samples");
+    DatasetBuilder builder(BuilderType::FLAT, {IndexType::GRAM3});
+    for (size_t i = 0; i < contents.size(); i++) {
+        fs::path sample = dir / "samples" / (name + std::to_string(i));
+        std::ofstream(sample, std::ios::binary) << contents[i];
+        builder.index(sample.string());
+    }
+    std::ofstream(dir / name).flush();  // reserved, as allocate_name does
+    builder.save(dir, name);
+}
+
+}  // namespace
+
+TEST_CASE("a failed merge leaves no files behind", "[merge][orphans]") {
+    fs::path dir = make_test_dir("merge_orphans");
+    build_dataset(dir, "set.aaaaaaaa.db.ursa", {"first sample", "second one"});
+    build_dataset(dir, "set.bbbbbbbb.db.ursa", {"third sample", "fourth"});
+
+    // Corrupt one run of the second index: its last number never ends.
+    {
+        fs::path ndx = dir / "gram3.set.bbbbbbbb.db.ursa";
+        std::vector<uint64_t> offsets;
+        {
+            OnDiskIndex index(ndx.string());
+            offsets = index.read_run_offsets();
+        }
+        uint64_t last_byte = 0;
+        for (uint32_t i = 0; i < NUM_TRIGRAMS && last_byte == 0; i++) {
+            if (offsets[i + 1] > offsets[i]) {
+                last_byte = offsets[i + 1] - 1;
+            }
+        }
+        REQUIRE(last_byte != 0);
+        std::fstream f(ndx, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(last_byte);
+        char c;
+        f.get(c);
+        f.seekp(last_byte);
+        f.put(static_cast<char>(c | 0x80));
+    }
+
+    std::set<std::string> before = files_in(dir);
+    {
+        OnDiskDataset a(dir, "set.aaaaaaaa.db.ursa");
+        OnDiskDataset b(dir, "set.bbbbbbbb.db.ursa");
+        std::ofstream(dir / "set.cccccccc.db.ursa").flush();
+        REQUIRE_THROWS_AS(OnDiskDataset::merge(dir, "set.cccccccc.db.ursa",
+                                               {&a, &b}, nullptr),
+                          std::runtime_error);
+    }
+    std::set<std::string> after = files_in(dir);
+    for (const auto &name : after) {
+        INFO(name);
+        REQUIRE(name.find("cccccccc") == std::string::npos);
+    }
+    // Loading the datasets may add namecaches, nothing else changes.
+    for (const auto &name : before) {
+        REQUIRE(after.count(name) == 1);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("indexing that never finishes leaves no datasets behind",
+          "[indexer][orphans]") {
+    fs::path dir = make_test_dir("indexer_orphans");
+    std::string db_path = (dir / "db.ursa").string();
+    Database::create(db_path);
+    // Files over 20 MiB go to the bitmap builder, which spills a dataset
+    // every 8 files. Sparse files keep this cheap.
+    fs::create_directories(dir / "samples");
+    std::vector<std::string> samples;
+    for (int i = 0; i < 9; i++) {
+        fs::path sample = dir / "samples" / ("big" + std::to_string(i));
+        std::ofstream(sample, std::ios::binary) << "sample " << i;
+        fs::resize_file(sample, 21 * 1024 * 1024);
+        samples.push_back(sample.string());
+    }
+    std::set<std::string> before = files_in(dir);
+
+    SECTION("dropped before finalize, as when a task fails") {
+        Database db(db_path);
+        DatabaseSnapshot snap = db.snapshot();
+        {
+            Indexer indexer(&snap, {IndexType::GRAM3});
+            for (const auto &sample : samples) {
+                indexer.index(sample);
+            }
+            // The ninth file made the first eight spill into a dataset.
+            REQUIRE(files_in(dir).size() > before.size());
+        }
+        REQUIRE(files_in(dir) == before);
+    }
+    SECTION("finalized datasets are kept") {
+        Database db(db_path);
+        DatabaseSnapshot snap = db.snapshot();
+        std::vector<std::string> names;
+        {
+            Indexer indexer(&snap, {IndexType::GRAM3});
+            for (const auto &sample : samples) {
+                indexer.index(sample);
+            }
+            for (const auto *ds : indexer.finalize()) {
+                names.push_back(ds->get_name());
+            }
+        }
+        REQUIRE(names.size() == 2);
+        for (const auto &name : names) {
+            REQUIRE(fs::exists(dir / name));
+            REQUIRE(fs::exists(dir / ("gram3." + name)));
+        }
+    }
+    fs::remove_all(dir);
+}
