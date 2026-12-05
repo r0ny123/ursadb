@@ -4,6 +4,7 @@
 
 #include "QueryParser.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -150,7 +151,10 @@ struct value : sor<string_like, bracketed> {};
 struct comma;
 struct argument_tuple : seq<open_bracket, seq<expression, star<seq<comma, expression>>>, close_bracket> {};
 struct min_of_expr : seq<min_token, plus<space>, number, plus<space>, of_token, star<space>, argument_tuple> {};
-struct expression : seq<sor<value, min_of_expr>, star<sor<op_and, op_or>, expression>> {};
+// A chain like `a & b | c` is a flat list of operands and operators, so long
+// chains don't make the parser recurse. See transform_chain() for grouping.
+struct operand : sor<value, min_of_expr> {};
+struct expression : seq<operand, star<sor<op_and, op_or>, operand>> {};
 struct comma : seq<star<space>, comma_token, star<space>> {};
 struct plaintext_list : seq<open_square, opt<list<plaintext, comma>>, close_square> {};
 
@@ -394,6 +398,55 @@ uint64_t parse_number(const std::string &text, uint64_t max_value,
     return value;
 }
 
+Query transform(const parse_tree::node &n);
+
+QueryType transform_operator(const parse_tree::node &n) {
+    if (n.is<op_and>()) {
+        return QueryType::AND;
+    }
+    if (n.is<op_or>()) {
+        return QueryType::OR;
+    }
+    throw std::runtime_error("encountered unexpected expression");
+}
+
+// Transforms a chain `x0 op1 x1 op2 x2 ...` (children: operand, operator,
+// operand, ...). Operators have equal precedence and group to the right, so
+// `a & b | c` means `a & (b | c)`. A run of the same operator becomes one
+// n-ary node: `a | b | c` is OR(a, b, c), not OR(a, OR(b, c)). This is done
+// with a loop, so the depth of the result only grows where the operator
+// changes, and a long chain of one operator is not recursive anywhere.
+Query transform_chain(const parse_tree::node &n) {
+    const auto &children = n.children;
+    if (children.size() % 2 != 1) {
+        throw std::runtime_error("encountered unexpected expression");
+    }
+    if (children.size() == 1) {
+        return transform(*children[0]);
+    }
+    // Walk from the right. `group` collects the operands of the current run
+    // of `group_type` operators, in reverse order. `i` is an operator index.
+    std::vector<Query> group;
+    group.emplace_back(transform(*children.back()));
+    QueryType group_type = transform_operator(*children[children.size() - 2]);
+    for (size_t i = children.size() - 2;; i -= 2) {
+        group.emplace_back(transform(*children[i - 1]));
+        if (i == 1) {
+            break;
+        }
+        QueryType type = transform_operator(*children[i - 2]);
+        if (type != group_type) {
+            std::reverse(group.begin(), group.end());
+            Query nested(group_type, std::move(group));
+            group = std::vector<Query>();
+            group.emplace_back(std::move(nested));
+            group_type = type;
+        }
+    }
+    std::reverse(group.begin(), group.end());
+    return Query(group_type, std::move(group));
+}
+
 Query transform(const parse_tree::node &n) {
     if (n.is<plaintext>() || n.is<wide_plaintext>() || n.is<hexstring>()) {
         return Query(transform_qstring(n));
@@ -412,24 +465,7 @@ Query transform(const parse_tree::node &n) {
         return Query(counti, std::move(subq));
     }
     if (n.is<expression>()) {
-        if (n.children.size() == 1) {
-            return transform(*n.children[0]);
-        }
-
-        auto &expr = n.children[1];
-        if (expr->is<op_or>()) {
-            std::vector<Query> opts;
-            opts.emplace_back(transform(*n.children[0]));
-            opts.emplace_back(transform(*n.children[2]));
-            return Query(QueryType::OR, std::move(opts));
-        }
-        if (expr->is<op_and>()) {
-            std::vector<Query> opts;
-            opts.emplace_back(transform(*n.children[0]));
-            opts.emplace_back(transform(*n.children[2]));
-            return Query(QueryType::AND, std::move(opts));
-        }
-        throw std::runtime_error("encountered unexpected expression");
+        return transform_chain(n);
     }
     throw std::runtime_error("encountered unexpected node");
 }
@@ -583,18 +619,22 @@ Command transform_command(const parse_tree::node &n) {
 }
 }  // namespace queryparse
 
-// The grammar and the query tree are recursive: every `&`/`|` in a chain and
-// every bracket adds a level. Very deep input would overflow the stack and
-// kill the daemon, so reject it up front. The bound is the worst-case
-// recursion depth: for every open bracket level, the operators seen so far in
-// its chain, plus the number of open levels. Real queries reach about 5,000
-// (a 5,000-rule pack OR-ed together, each xor string a 511-operator chain);
-// the parser overflows an 8 MiB stack at about 20,000.
-constexpr uint64_t MAX_QUERY_DEPTH = 10000;
+// Brackets (including the ones of `min N of (...)`) make the parser and the
+// query tree recursive, and so does every place in a chain where the
+// operator changes (`a & b | c` is `a & (b | c)`). Very deep input would
+// overflow the stack and kill the daemon, so reject it up front. Long chains
+// of one operator are flat and are not limited. Rule conditions nest a few
+// levels deep, so the limit is far above anything real, and far below the
+// depth that overflows an 8 MiB stack in Debug and ASan builds.
+constexpr uint64_t MAX_QUERY_DEPTH = 1000;
 
 void check_query_depth(const std::string &s) {
-    std::vector<uint64_t> ops_per_level{0};
-    uint64_t depth = 1;
+    struct Level {
+        char last_op;
+        uint64_t switches;
+    };
+    std::vector<Level> levels{{0, 0}};
+    uint64_t depth = 0;
     bool in_string = false;
     bool in_hex = false;
     for (size_t i = 0; i < s.size(); i++) {
@@ -619,19 +659,25 @@ void check_query_depth(const std::string &s) {
                 in_hex = true;
                 break;
             case '(':
-                ops_per_level.push_back(0);
+                levels.push_back({0, 0});
                 depth += 1;
                 break;
             case ')':
-                if (ops_per_level.size() > 1) {
-                    depth -= ops_per_level.back() + 1;
-                    ops_per_level.pop_back();
+                if (levels.size() > 1) {
+                    depth -= levels.back().switches + 1;
+                    levels.pop_back();
                 }
+                break;
+            case ',':
+                levels.back().last_op = 0;
                 break;
             case '&':
             case '|':
-                ops_per_level.back() += 1;
-                depth += 1;
+                if (levels.back().last_op != 0 && levels.back().last_op != c) {
+                    levels.back().switches += 1;
+                    depth += 1;
+                }
+                levels.back().last_op = c;
                 break;
             default:
                 break;

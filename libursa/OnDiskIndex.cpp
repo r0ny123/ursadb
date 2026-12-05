@@ -122,20 +122,16 @@ uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
 // Instead of reading one ngram run at a time, read up to MAX_BATCH ngrams.
 // In a special case of batch size=1, this is equivalent to the older method.
 void OnDiskIndex::on_disk_merge_core(
-    const std::vector<IndexMergeHelper> &indexes, RawFile *out,
-    TaskSpec *task) {
+    const std::vector<IndexMergeHelper> &indexes, RawFile *out, TaskSpec *task,
+    uint64_t max_batch_bytes) {
     // Offsets to every run in the file (including the header).
     std::vector<uint64_t> offsets(NUM_TRIGRAMS + 1);
 
     // Current offset in the file (equal to size of the header intially).
     uint64_t out_offset = 16;
 
-    // Arbitrary number describing how much RAM we want to spend on the run
-    // cache during the batched stream pass.
-    constexpr uint64_t MAX_BATCH_BYTES = 1024ULL * 1024ULL * 1024ULL;
-
     // Vector used for all merge passes (to avoid unnecessary reallocations).
-    std::vector<uint8_t> batch_vector(MAX_BATCH_BYTES);
+    std::vector<uint8_t> batch_vector(max_batch_bytes);
     uint8_t *batch_data = batch_vector.data();
 
     PosixRunWriter writer(out->get());
@@ -143,7 +139,7 @@ void OnDiskIndex::on_disk_merge_core(
     // Main merge loop.
     TriGram trigram = 0;
     while (trigram < NUM_TRIGRAMS) {
-        uint64_t batch_size = find_max_batch(indexes, trigram, MAX_BATCH_BYTES);
+        uint64_t batch_size = find_max_batch(indexes, trigram, max_batch_bytes);
 
         if (batch_size == 0) {
             // A single ngram is bigger than the batch buffer. Merge it one
@@ -171,14 +167,8 @@ void OnDiskIndex::on_disk_merge_core(
             continue;
         }
 
-        // Read batch_size runs at once.
-        uint64_t total_bytes = 0;
-        for (const auto &ndx : indexes) {
-            total_bytes += ndx.run(trigram, batch_size).size();
-        }
-        if (total_bytes > batch_vector.size()) {
-            throw std::runtime_error("merge batch exceeds its buffer");
-        }
+        // Read batch_size runs at once. find_max_batch keeps them within
+        // max_batch_bytes, so they fit in batch_vector.
         uint8_t *batch_ptr = batch_data;
         for (const auto &ndx : indexes) {
             OnDiskRun run = ndx.run(trigram, batch_size);
@@ -220,7 +210,7 @@ void OnDiskIndex::on_disk_merge_core(
 void OnDiskIndex::on_disk_merge(const fs::path &db_base,
                                 const std::string &fname, IndexType merge_type,
                                 const std::vector<IndexMergeHelper> &indexes,
-                                TaskSpec *task) {
+                                TaskSpec *task, uint64_t max_batch_bytes) {
     RawFile out(db_base / fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
 
     if (!std::all_of(indexes.begin(), indexes.end(),
@@ -238,7 +228,7 @@ void OnDiskIndex::on_disk_merge(const fs::path &db_base,
 
     out.write(reinterpret_cast<uint8_t *>(&header), sizeof(header));
 
-    on_disk_merge_core(indexes, &out, task);
+    on_disk_merge_core(indexes, &out, task, max_batch_bytes);
 }
 
 std::vector<uint64_t> OnDiskIndex::read_run_offsets() const {

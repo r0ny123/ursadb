@@ -36,12 +36,15 @@
         // time, assigned worker, etc)
         std::string s;
         try {
-            // Serialization can throw, e.g. for a file name that is not
-            // valid UTF-8. Report it instead of terminating the daemon.
             s = response.to_string();
         } catch (const std::exception &e) {
+            // Report it instead of terminating the daemon. The client never
+            // sees this response, so don't commit the task's changes either:
+            // for example, an iterator must not advance past the files that
+            // were not delivered.
             spdlog::error("Task {} failed: can't serialize response: {}",
                           task->spec().id(), e.what());
+            task->discard_changes();
             s = Response::error(std::string("can't serialize response: ") +
                                 e.what())
                     .to_string();
