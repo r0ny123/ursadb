@@ -205,7 +205,7 @@ DatabaseName DatabaseSnapshot::allocate_name(const std::string &type) const {
         std::string fname = ss.str();
         const auto path = db_base / fname;
         const int fd =
-            ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd >= 0) {
             ::close(fd);
             return DatabaseName(db_base, type, id, fname);
