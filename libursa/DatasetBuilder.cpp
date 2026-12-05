@@ -2,6 +2,7 @@
 
 #include <experimental/filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -11,6 +12,21 @@
 #include "Json.h"
 #include "MemMap.h"
 #include "Utils.h"
+
+namespace {
+
+// True when reading the file gives no bytes at all, not only when its size
+// says zero.
+bool is_really_empty(const std::string &filepath) {
+    std::ifstream in(filepath, std::ifstream::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    char first = 0;
+    return !in.get(first) && in.eof() && !in.bad();
+}
+
+}  // namespace
 
 DatasetBuilder::DatasetBuilder(BuilderType builder_type,
                                std::vector<IndexType> index_types)
@@ -76,7 +92,24 @@ void DatasetBuilder::index(const std::string &filepath) {
         throw invalid_filename_error(filepath);
     }
 
-    MemMap in(filepath);
+    std::optional<MemMap> mapped;
+    try {
+        mapped.emplace(filepath);
+    } catch (const empty_file_error &) {
+        // An empty file has no ngrams, but a rule that requires none (like
+        // `filesize == 0`) matches it, so it still gets a file id. Files
+        // that only claim to be empty (like the ones in /proc) are skipped
+        // as before, because their real contents were never seen.
+        if (!is_really_empty(filepath)) {
+            throw;
+        }
+        FileId fid = register_fname(filepath, 0);
+        for (auto &ndx : indices) {
+            ndx->add_file(fid, nullptr, 0);
+        }
+        return;
+    }
+    const MemMap &in = *mapped;
 
     // The size comes from the same mapping the ngrams are generated from,
     // so it is the length of exactly the bytes that get indexed.

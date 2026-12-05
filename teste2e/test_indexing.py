@@ -165,3 +165,38 @@ def test_index_with_taints(ursadb: UrsadbTestContext):
     check_query(ursadb, 'with taints ["taint"] "file"', ["kot"])
     check_query(ursadb, 'with taints ["zzz"] "file"', [])
 
+
+
+def test_empty_file_is_indexed(ursadb: UrsadbTestContext):
+    # An empty file has no ngrams, but rules like `filesize == 0` or
+    # `condition: true` match it, so it must still be a candidate for
+    # queries that require nothing. It used to be skipped silently.
+    store_files(
+        ursadb, "gram3", {"empty": b"", "short": b"ab", "text": b"needle"},
+    )
+    ursadb.check_request(
+        "topology;",
+        {
+            "datasets": {
+                "#UNK#": {
+                    "file_count": 3,
+                    "indexes": [{"type": "gram3", "size": "#UNK#"}],
+                    "size": "#UNK#",
+                    "taints": [],
+                }
+            },
+            "quarantined_datasets": [],
+        },
+    )
+    check_query(ursadb, "{}", ["empty", "short", "text"])
+    check_query(ursadb, "filesize < 1", ["empty"])
+    check_query(ursadb, "filesize < 3", ["empty", "short"])
+    check_query(ursadb, '"needle"', ["text"])
+
+    # The same must hold once the dataset went through a merge.
+    store_files(ursadb, "gram3", {"other": b"other"})
+    ursadb.check_request("compact all;")
+    assert len(ursadb.check_request("topology;")["result"]["datasets"]) == 1
+    check_query(ursadb, "{}", ["empty", "short", "text", "other"])
+    check_query(ursadb, "filesize < 1", ["empty"])
+    check_query(ursadb, '"needle"', ["text"])
