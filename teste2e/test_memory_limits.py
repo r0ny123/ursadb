@@ -45,3 +45,21 @@ def test_no_oom_with_4gb(ursadb: UrsadbTestContext) -> None:
 
     res = ursadb.request("compact all;")
     assert "error" not in res
+
+
+@pytest.mark.parametrize(
+    "ursadb",
+    [UrsadbConfig(rlimit_ram=4 * 1024 * 1024 * 1024)],
+    indirect=["ursadb"],
+)
+def test_compact_many_datasets_with_4gb(ursadb: UrsadbTestContext) -> None:
+    """ Index footers must not eat the address space a merge needs """
+    types = ["gram3", "text4", "hash4", "wide8"]
+    for i in range(7):
+        store_files(ursadb, types, {f"file{i}name": f"file{i}data".encode()})
+
+    res = ursadb.request("compact all;")
+    assert "error" not in res
+    res = ursadb.request('select "data";')
+    assert "error" not in res
+    assert len(res["result"]["files"]) == 7

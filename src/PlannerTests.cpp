@@ -1,5 +1,7 @@
 // Tests for the query planner and the query execution path.
 
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include "catch/Catch.h"
 #include "libursa/DatabaseSnapshot.h"
 #include "libursa/DatasetBuilder.h"
+#include "libursa/FlatIndexBuilder.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/OnDiskIndex.h"
 #include "libursa/Query.h"
@@ -302,4 +305,123 @@ TEST_CASE("planned queries match a brute-force oracle", "[planner]") {
     // The generator must produce a useful mix, not all-empty results.
     REQUIRE(nonempty > 1000);
     fs::remove_all(dir);
+}
+
+namespace {
+
+// Runs `body` in a forked child and returns its exit code.
+template <typename F>
+int run_in_child(F body) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        _exit(body());
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) {
+        return -1;
+    }
+    return WEXITSTATUS(status);
+}
+
+}  // namespace
+
+TEST_CASE("index lookups work when the footer cannot be mapped", "[footer]") {
+    fs::path dir = fs::temp_directory_path() /
+                   ("ursa_test_footer_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    FlatIndexBuilder builder(IndexType::GRAM3);
+    std::vector<std::string> files = {"abcdef", "xxabcx", "defabc"};
+    for (size_t i = 0; i < files.size(); i++) {
+        builder.add_file(i, reinterpret_cast<const uint8_t *>(files[i].data()),
+                         files[i].size());
+    }
+    builder.save(dir / "gram3.footer");
+
+    auto lookup = [&]() {
+        OnDiskIndex ndx((dir / "gram3.footer").string());
+        QueryCounters counters;
+        std::vector<std::vector<uint32_t>> out;
+        // Record which path the lookups took.
+        out.push_back({ndx.footer_mapped() ? 1U : 0U});
+        for (TriGram g : {(TriGram)0x616263, (TriGram)0x646566,
+                          (TriGram)0x787878, (TriGram)0x000000}) {
+            out.push_back(ndx.query(g, &counters).vector().decompressed());
+        }
+        return out;
+    };
+    auto expected = lookup();
+    REQUIRE(expected[1] == std::vector<uint32_t>{0, 1, 2});
+    REQUIRE(expected[2] == std::vector<uint32_t>{0, 2});
+    REQUIRE(expected[3].empty());
+    // Without an address space limit the footer is mapped.
+    struct rlimit current;
+    REQUIRE(getrlimit(RLIMIT_AS, &current) == 0);
+    if (current.rlim_cur == RLIM_INFINITY) {
+        REQUIRE(expected[0] == std::vector<uint32_t>{1});
+    }
+    // The child must take the pread path and get the same runs.
+    expected[0] = {0};
+
+    // In a child, cap the address space so that the 128 MiB footer cannot be
+    // mapped, and check that lookups fall back to pread with equal results.
+    REQUIRE(run_in_child([&]() {
+                std::ifstream statm("/proc/self/statm");
+                uint64_t pages = 0;
+                statm >> pages;
+                uint64_t used = pages * sysconf(_SC_PAGESIZE);
+                struct rlimit limit;
+                limit.rlim_cur = limit.rlim_max = used + 64 * 1024 * 1024;
+                if (setrlimit(RLIMIT_AS, &limit) != 0) {
+                    _exit(2);
+                }
+                return lookup() == expected ? 0 : 1;
+            }) == 0);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("footer maps stay within an address space budget", "[footer]") {
+    fs::path dir = fs::temp_directory_path() /
+                   ("ursa_test_budget_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    FlatIndexBuilder builder(IndexType::GRAM3);
+    std::string data = "abcdef";
+    builder.add_file(0, reinterpret_cast<const uint8_t *>(data.data()),
+                     data.size());
+    builder.save(dir / "gram3.budget");
+
+    // Under a 4 GiB RLIMIT_AS at most 1/8 of it (four footers) is mapped,
+    // and every index still answers.
+    int result = run_in_child([&]() {
+        std::ifstream statm("/proc/self/statm");
+        uint64_t pages = 0;
+        statm >> pages;
+        const uint64_t limit_bytes = 4ULL << 30;
+        if (pages * sysconf(_SC_PAGESIZE) > limit_bytes / 2) {
+            return 3;  // Sanitizer shadow memory: can't run under a cap.
+        }
+        struct rlimit limit;
+        limit.rlim_cur = limit.rlim_max = limit_bytes;
+        if (setrlimit(RLIMIT_AS, &limit) != 0) {
+            return 2;
+        }
+        std::vector<OnDiskIndex> indexes;
+        int mapped = 0;
+        QueryCounters counters;
+        for (int i = 0; i < 12; i++) {
+            indexes.emplace_back((dir / "gram3.budget").string());
+            mapped += indexes.back().footer_mapped() ? 1 : 0;
+            auto files = indexes.back()
+                             .query(0x616263, &counters)
+                             .vector()
+                             .decompressed();
+            if (files != std::vector<uint32_t>{0}) {
+                return 1;
+            }
+        }
+        return (mapped >= 1 && mapped <= 4) ? 0 : 4;
+    });
+    fs::remove_all(dir);
+    REQUIRE((result == 0 || result == 3));
 }

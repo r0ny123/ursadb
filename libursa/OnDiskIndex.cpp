@@ -1,8 +1,11 @@
 #include "OnDiskIndex.h"
 
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 
@@ -63,6 +66,98 @@ OnDiskIndex::OnDiskIndex(const std::string &fname)
     }
 
     ntype = static_cast<IndexType>(header.raw_type);
+    std::optional<FooterMap> mapped =
+        FooterMap::try_map(ndxfile.get(), footer_start, RUN_ARRAY_SIZE);
+    if (mapped) {
+        footer.emplace(std::move(*mapped));
+    }
+}
+
+namespace {
+
+std::atomic<uint64_t> footer_bytes_mapped{0};
+std::atomic<uint64_t> footers_mapped{0};
+
+uint64_t footer_byte_budget() {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_AS, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+        return UINT64_MAX;
+    }
+    return limit.rlim_cur / 8;
+}
+
+uint64_t footer_count_budget() {
+    static const uint64_t budget = [] {
+        uint64_t max_maps = 65530;  // The kernel default.
+        std::ifstream in("/proc/sys/vm/max_map_count");
+        uint64_t value = 0;
+        if (in >> value && value > 0) {
+            max_maps = value;
+        }
+        return max_maps / 4;
+    }();
+    return budget;
+}
+
+bool reserve_footer(uint64_t length) {
+    uint64_t byte_budget = footer_byte_budget();
+    uint64_t bytes = footer_bytes_mapped.load();
+    do {
+        if (length > byte_budget || bytes > byte_budget - length) {
+            return false;
+        }
+    } while (!footer_bytes_mapped.compare_exchange_weak(bytes, bytes + length));
+    if (footers_mapped.fetch_add(1) >= footer_count_budget()) {
+        footers_mapped.fetch_sub(1);
+        footer_bytes_mapped.fetch_sub(length);
+        return false;
+    }
+    return true;
+}
+
+void release_footer(uint64_t length) {
+    footers_mapped.fetch_sub(1);
+    footer_bytes_mapped.fetch_sub(length);
+}
+
+}  // namespace
+
+std::optional<FooterMap> FooterMap::try_map(int fd, uint64_t offset,
+                                            uint64_t length) {
+    // mmap offsets must be page aligned, and the footer usually is not.
+    auto page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    uint64_t aligned = offset - offset % page;
+    uint64_t map_length = length + (offset - aligned);
+    if (!reserve_footer(map_length)) {
+        return std::nullopt;
+    }
+    void *base = mmap(nullptr, map_length, PROT_READ, MAP_SHARED, fd,
+                      static_cast<off_t>(aligned));
+    if (base == MAP_FAILED) {
+        release_footer(map_length);
+        spdlog::warn("Could not map an index footer, using pread");
+        return std::nullopt;
+    }
+    // Lookups hit scattered ngrams, so readahead around a fault is wasted.
+    madvise(base, map_length, MADV_RANDOM);
+    return FooterMap(base, map_length,
+                     static_cast<const uint8_t *>(base) + (offset - aligned));
+}
+
+FooterMap::FooterMap(FooterMap &&other) noexcept
+    : base_(other.base_), length_(other.length_), offsets_(other.offsets_) {
+    other.base_ = MAP_FAILED;
+}
+
+void FooterMap::read_pair(uint32_t first, uint64_t out[2]) const {
+    std::memcpy(out, offsets_ + first * sizeof(uint64_t), 2 * sizeof(uint64_t));
+}
+
+FooterMap::~FooterMap() {
+    if (base_ != MAP_FAILED) {
+        munmap(base_, length_);
+        release_footer(length_);
+    }
 }
 
 // Returns all files with a given ngram
@@ -78,9 +173,17 @@ void OnDiskIndex::prefetch(TriGram trigram) const {
 
 std::pair<uint64_t, uint64_t> OnDiskIndex::get_run_offsets(
     TriGram trigram) const {
+    if (trigram >= NUM_TRIGRAMS) {
+        throw std::runtime_error("internal error: ngram out of range");
+    }
     uint64_t ptrs[2];
-    uint64_t offset = index_size - RUN_ARRAY_SIZE + trigram * sizeof(uint64_t);
-    ndxfile.pread(ptrs, sizeof(ptrs), offset);
+    if (footer) {
+        footer->read_pair(trigram, ptrs);
+    } else {
+        uint64_t offset =
+            index_size - RUN_ARRAY_SIZE + trigram * sizeof(uint64_t);
+        ndxfile.pread(ptrs, sizeof(ptrs), offset);
+    }
     if (ptrs[0] < DATA_OFFSET || ptrs[0] > ptrs[1] ||
         ptrs[1] > index_size - RUN_ARRAY_SIZE) {
         throw std::runtime_error("corrupted index run offsets: " + fname);
