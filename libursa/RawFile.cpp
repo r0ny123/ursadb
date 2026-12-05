@@ -1,6 +1,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+
 #include "OnDiskIndex.h"
 
 RawFile::RawFile(const std::string &fname, int flags, int mode) {
@@ -36,7 +38,13 @@ void RawFile::pread(void *buf, size_t to_read, off_t offset) const {
     while (to_read > 0) {
         ssize_t result = ::pread(fd, buf_raw, to_read, offset);
         if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             throw std::runtime_error("RawFile::pread: pread failed");
+        }
+        if (result == 0) {
+            throw std::runtime_error("RawFile::pread: unexpected end of file");
         }
         buf_raw += result;
         offset += result;

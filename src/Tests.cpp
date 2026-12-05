@@ -1,6 +1,10 @@
 #define CATCH_CONFIG_MAIN
 
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -9,12 +13,14 @@
 #include "libursa/BitmapIndexBuilder.h"
 #include "libursa/Database.h"
 #include "libursa/DatabaseSnapshot.h"
+#include "libursa/DatabaseUpgrader.h"
 #include "libursa/FlatIndexBuilder.h"
 #include "libursa/IndexBuilder.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/OnDiskIndex.h"
 #include "libursa/Query.h"
 #include "libursa/QueryParser.h"
+#include "libursa/RawFile.h"
 #include "libursa/ResultWriter.h"
 #include "libursa/Utils.h"
 
@@ -596,4 +602,57 @@ TEST_CASE("Test pick_common", "[pick_common]") {
             std::vector<FileId>{1, 2, 3});
     REQUIRE(pick_common(2, {&source1, &source5, &source1}) ==
             std::vector<FileId>{1, 2, 3});
+}
+
+namespace {
+
+class TemporaryDirectory {
+   public:
+    fs::path path;
+
+    TemporaryDirectory() {
+        auto pattern =
+            (fs::temp_directory_path() / "ursadb-test-XXXXXX").string();
+        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+        path = pattern;
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+template <typename Operation>
+void check_io_error_in_child(Operation operation) {
+    // Bound regressions that hang or terminate the process.
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        ::alarm(2);
+        try {
+            operation();
+        } catch (const std::runtime_error &) {
+            _exit(0);
+        }
+        _exit(1);
+    }
+
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    REQUIRE(status == 0);
+}
+
+}  // namespace
+
+TEST_CASE("pread reports an incomplete read at EOF", "[durability][b2]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "truncated";
+    std::ofstream(path) << "a";
+
+    check_io_error_in_child([&] {
+        RawFile file(path);
+        char bytes[2];
+        file.pread(bytes, sizeof(bytes), 0);
+    });
 }
