@@ -2,15 +2,15 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <system_error>
 
 #include "OnDiskIndex.h"
 
 RawFile::RawFile(const std::string &fname, int flags, int mode) {
     fd = ::open(fname.c_str(), flags, mode);
     if (fd < 0) {
-        std::string message;
-        message += "RawFile::RawFile: open for " + fname + " failed";
-        throw std::runtime_error(message);
+        throw std::system_error(errno, std::generic_category(),
+                                "RawFile::RawFile: open for " + fname);
     }
 }
 
@@ -28,7 +28,8 @@ RawFile::~RawFile() {
 uint64_t RawFile::size() const {
     struct stat st;
     if (::fstat(fd, &st) != 0) {
-        throw std::runtime_error("RawFile::size: fstat failed");
+        throw std::system_error(errno, std::generic_category(),
+                                "RawFile::size: fstat failed");
     }
     return st.st_size;
 }
@@ -41,7 +42,8 @@ void RawFile::pread(void *buf, size_t to_read, off_t offset) const {
             if (errno == EINTR) {
                 continue;
             }
-            throw std::runtime_error("RawFile::pread: pread failed");
+            throw std::system_error(errno, std::generic_category(),
+                                    "RawFile::pread: pread failed");
         }
         if (result == 0) {
             throw std::runtime_error("RawFile::pread: unexpected end of file");

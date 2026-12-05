@@ -155,7 +155,8 @@ Response execute_command([[maybe_unused]] const CompactCommand &cmd, Task *task,
 Response execute_command([[maybe_unused]] const StatusCommand &cmd,
                          [[maybe_unused]] Task *task,
                          const DatabaseSnapshot *snap) {
-    return Response::status(snap->get_tasks());
+    return Response::status(snap->get_tasks(),
+                            snap->get_quarantined_datasets());
 }
 
 Response execute_command([[maybe_unused]] const TopologyCommand &cmd,
@@ -182,7 +183,7 @@ Response execute_command([[maybe_unused]] const TopologyCommand &cmd,
         result.push_back(dataset_entry);
     }
 
-    return Response::topology(result);
+    return Response::topology(result, snap->get_quarantined_datasets());
 }
 
 Response execute_command([[maybe_unused]] const PingCommand &cmd, Task *task,

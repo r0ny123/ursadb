@@ -1,6 +1,8 @@
 #include "OnDiskFileIndex.h"
 
+#include <cerrno>
 #include <fstream>
+#include <system_error>
 
 #include "spdlog/spdlog.h"
 
@@ -10,6 +12,10 @@ void OnDiskFileIndex::generate_namecache_file() {
     std::ofstream of;
     of.exceptions(std::ofstream::badbit);
     of.open(db_base / cache_fname, std::ofstream::binary);
+    if (!of) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to create " + cache_fname);
+    }
 
     uint64_t offset = 0;
     uint64_t count = 0;
@@ -56,6 +62,10 @@ void OnDiskFileIndex::for_each_filename(
     const std::function<void(const std::string &)> &cb) const {
     std::string filename;
     std::ifstream inf(db_base / files_fname, std::ifstream::binary);
+    if (!inf) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + files_fname);
+    }
 
     while (!inf.eof()) {
         std::getline(inf, filename);

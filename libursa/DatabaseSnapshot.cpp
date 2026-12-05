@@ -17,13 +17,15 @@ DatabaseSnapshot::DatabaseSnapshot(
     fs::path db_name, fs::path db_base, DatabaseConfig config,
     std::map<std::string, OnDiskIterator> iterators,
     std::vector<const OnDiskDataset *> datasets,
-    std::unordered_map<uint64_t, TaskSpec> tasks)
+    std::unordered_map<uint64_t, TaskSpec> tasks,
+    std::vector<std::string> quarantined_datasets)
     : db_name(std::move(db_name)),
       db_base(std::move(db_base)),
       iterators(std::move(iterators)),
       config(std::move(config)),
       datasets(std::move(datasets)),
-      tasks(std::move(tasks)) {}
+      tasks(std::move(tasks)),
+      quarantined_datasets(std::move(quarantined_datasets)) {}
 
 const OnDiskDataset *DatabaseSnapshot::find_dataset(
     const std::string &name) const {
@@ -86,6 +88,16 @@ void DatabaseSnapshot::build_target_list(
 
 void DatabaseSnapshot::find_all_indexed_files(
     std::set<std::string> *existing_files) const {
+    if (!quarantined_datasets.empty()) {
+        std::string names;
+        for (const auto &name : quarantined_datasets) {
+            names += (names.empty() ? "" : ", ") + name;
+        }
+        throw std::runtime_error(
+            "Can't check for already indexed files, these datasets are "
+            "quarantined: " +
+            names + ". Repair or remove them and restart the database.");
+    }
     for (const auto &ds : datasets) {
         ds->for_each_filename([&existing_files](const std::string &fname) {
             existing_files->insert(fname);

@@ -16,7 +16,8 @@ def test_indexing_small(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": [],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )
     check_query(ursadb, '"ale"', ["kot"])
@@ -151,7 +152,8 @@ def test_index_with_taints(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": ["taint"],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )
     check_query(ursadb, '"file"', ["kot"])

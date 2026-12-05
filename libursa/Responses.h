@@ -45,7 +45,9 @@ class Response {
     static Response config(std::unordered_map<std::string, uint64_t> values);
     static Response ping(const std::string &connection_id);
     static Response error(const std::string &message, bool retry = false);
-    static Response topology(const std::vector<DatasetEntry> &datasets);
-    static Response status(const std::unordered_map<uint64_t, TaskSpec> &tasks);
+    static Response topology(const std::vector<DatasetEntry> &datasets,
+                             const std::vector<std::string> &quarantined);
+    static Response status(const std::unordered_map<uint64_t, TaskSpec> &tasks,
+                           const std::vector<std::string> &quarantined);
     std::string to_string() const;
 };

@@ -1,8 +1,10 @@
 #include "OnDiskDataset.h"
 
 #include <array>
+#include <cerrno>
 #include <fstream>
 #include <set>
+#include <system_error>
 #include <utility>
 
 #include "DatabaseName.h"
@@ -38,7 +40,8 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
     }
     std::ifstream in(db_base / name, std::ifstream::binary);
     if (!in) {
-        throw std::runtime_error("Failed to open dataset metadata: " + name);
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open dataset metadata: " + name);
     }
     json j;
     in >> j;

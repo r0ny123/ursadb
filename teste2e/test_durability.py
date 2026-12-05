@@ -121,6 +121,66 @@ def test_unreadable_dataset_is_quarantined(ursadb: UrsadbTestContext) -> None:
     ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
     check_query(ursadb, '"abcdefgh"', ["good1", "good2"])
 
+    # The quarantined dataset is reported, and indexing refuses to run,
+    # because it can't see the files of that dataset.
+    status = ursadb.check_request("status;")
+    assert status["result"]["quarantined_datasets"] == [bad]
+    topology = ursadb.check_request("topology;")
+    assert topology["result"]["quarantined_datasets"] == [bad]
+    assert len(topology["result"]["datasets"]) == 1
+    store_files(ursadb, "gram3", {"new": b"abcdefgh"}, expect_error=True)
+    response = ursadb.request(f'index "{ursadb.ursadb_dir / bad}";')
+    assert "quarantined" in response["error"]["message"]
+    assert len(json.loads(ursadb.db.read_text())["datasets"]) == 2
+
+
+def test_transient_error_on_load_fails_startup(
+    ursadb: UrsadbTestContext, faultshim: Path
+) -> None:
+    """An I/O error that may go away doesn't quarantine a dataset"""
+    store_files(ursadb, "gram3", {"first": b"abcdefgh"})
+    store_files(ursadb, "gram3", {"second": b"abcdefgh"})
+    datasets = json.loads(ursadb.db.read_text())["datasets"]
+    first_meta = json.loads((ursadb.ursadb_dir / datasets[0]).read_text())
+    (first_index,) = first_meta["indices"]
+    ursadb.ursadb.terminate()
+    ursadb.ursadb.wait()
+
+    ursadb.ursadb = run_with_fault(
+        ursadb, faultshim, {"FAULT_OPEN_MATCH": first_index}
+    )
+    assert wait_for_exit(ursadb.ursadb) != 0
+    check_fault_fired(ursadb.ursadb)
+    assert json.loads(ursadb.db.read_text())["datasets"] == datasets
+
+    # Once the error is gone, every dataset is loaded again.
+    ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
+    check_query(ursadb, '"abcdefgh"', ["first", "second"])
+    status = ursadb.check_request("status;")
+    assert status["result"]["quarantined_datasets"] == []
+
+
+def test_missing_file_on_load_quarantines(
+    ursadb: UrsadbTestContext, faultshim: Path
+) -> None:
+    """A referenced file that doesn't exist quarantines its dataset"""
+    store_files(ursadb, "gram3", {"first": b"abcdefgh"})
+    store_files(ursadb, "gram3", {"second": b"abcdefgh"})
+    datasets = json.loads(ursadb.db.read_text())["datasets"]
+    first_meta = json.loads((ursadb.ursadb_dir / datasets[0]).read_text())
+    (first_index,) = first_meta["indices"]
+    ursadb.ursadb.terminate()
+    ursadb.ursadb.wait()
+
+    ursadb.ursadb = run_with_fault(
+        ursadb, faultshim, {"FAULT_OPEN_MATCH": first_index, "FAULT_OPEN_ERRNO": "2"}
+    )
+    ursadb.check_request("ping;")
+    check_fault_fired(ursadb.ursadb)
+    check_query(ursadb, '"abcdefgh"', ["second"])
+    status = ursadb.check_request("status;")
+    assert status["result"]["quarantined_datasets"] == [datasets[0]]
+
 
 def test_failure_after_rename_stops_the_daemon(
     ursadb: UrsadbTestContext, faultshim: Path

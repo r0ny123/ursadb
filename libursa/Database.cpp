@@ -5,6 +5,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 #include "Core.h"
 #include "ExclusiveFile.h"
@@ -49,10 +50,22 @@ void Database::load_from_disk() {
         throw std::runtime_error("Failed to parse JSON");
     }
 
+    // A dataset that is corrupted or references a missing file is
+    // quarantined, so the rest of the database stays usable. Any other I/O
+    // error (EMFILE, EIO, ENOSPC, EROFS, ...) may be transient, so it stops
+    // the startup instead of hiding the dataset until the next restart.
     for (const std::string dataset_fname : db_json["datasets"]) {
         try {
             load_dataset(dataset_fname);
             continue;
+        } catch (const std::system_error &e) {
+            if (e.code() != std::errc::no_such_file_or_directory) {
+                spdlog::error("Failed to load dataset {}: {}", dataset_fname,
+                              e.what());
+                throw;
+            }
+            spdlog::error("Quarantined dataset {}: {}", dataset_fname,
+                          e.what());
         } catch (const std::runtime_error &e) {
             spdlog::error("Quarantined dataset {}: {}", dataset_fname,
                           e.what());
@@ -414,5 +427,5 @@ DatabaseSnapshot Database::snapshot() {
     }
 
     return DatabaseSnapshot(db_name, db_base, config_, iterators, cds,
-                            taskspecs);
+                            taskspecs, quarantined_datasets);
 }

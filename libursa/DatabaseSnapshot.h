@@ -25,7 +25,10 @@ class DatabaseSnapshot {
     std::set<std::string> locked_datasets;
     std::set<std::string> locked_iterators;
     std::unordered_map<uint64_t, TaskSpec> tasks;
+    std::vector<std::string> quarantined_datasets;
 
+    // Throws when some datasets are quarantined, because their files can't
+    // be listed and would be indexed again.
     void find_all_indexed_files(std::set<std::string> *existing_files) const;
     void build_target_list(const std::string &filepath,
                            const std::set<std::string> &existing_files,
@@ -57,7 +60,8 @@ class DatabaseSnapshot {
     DatabaseSnapshot(fs::path db_name, fs::path db_base, DatabaseConfig config,
                      std::map<std::string, OnDiskIterator> iterators,
                      std::vector<const OnDiskDataset *> datasets,
-                     std::unordered_map<uint64_t, TaskSpec> tasks);
+                     std::unordered_map<uint64_t, TaskSpec> tasks,
+                     std::vector<std::string> quarantined_datasets = {});
 
     DatabaseName derive_name(const DatabaseName &original,
                              const std::string &type) const {
@@ -112,4 +116,9 @@ class DatabaseSnapshot {
     };
 
     const DatabaseConfig &get_config() const { return config; }
+
+    // Datasets listed in the db file that could not be loaded.
+    const std::vector<std::string> &get_quarantined_datasets() const {
+        return quarantined_datasets;
+    }
 };
