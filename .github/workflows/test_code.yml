@@ -93,7 +93,7 @@ jobs:
             -DCMAKE_C_FLAGS="$SAN" -DCMAKE_CXX_FLAGS="$SAN" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - name: build
-        run: cmake --build build -j "$(nproc)" --target ursadb ursadb_new ursadb_test
+        run: cmake --build build -j "$(nproc)"
       - name: unit tests
         run: ./build/ursadb_test
       - name: e2e tests
@@ -118,7 +118,7 @@ jobs:
       - name: configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror
       - name: build
-        run: cmake --build build -j "$(nproc)" --target ursadb ursadb_new
+        run: cmake --build build -j "$(nproc)"
       - name: test
         run: |
           python -m pip install pyzmq pytest
