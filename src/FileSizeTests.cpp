@@ -246,12 +246,12 @@ TEST_CASE("stored size is the length of the indexed bytes", "[filesize]") {
         expected[paths.back()] = length;
     }
 
-    // An empty file can't be indexed at all (as before), so it takes no file
-    // id and can't shift the sizes of the files after it.
+    // A file that only looks empty but has contents (like
+    // /proc/self/cmdline) can't be indexed, so it takes no file id and
+    // can't shift the sizes of the files after it.
     DatasetBuilder builder(builder_type, {IndexType::GRAM3});
-    std::string empty = write_sample(tmp.path, "empty", "");
     builder.index(paths[0]);
-    CHECK_THROWS_AS(builder.index(empty), empty_file_error);
+    CHECK_THROWS_AS(builder.index("/proc/self/cmdline"), empty_file_error);
     for (size_t i = 1; i < paths.size(); i++) {
         builder.index(paths[i]);
     }
@@ -265,6 +265,27 @@ TEST_CASE("stored size is the length of the indexed bytes", "[filesize]") {
         CHECK(fs::file_size(path) == size);
     }
     CHECK(ds.get_file_size(paths.size()) == FileSizes::UNKNOWN);
+}
+
+TEST_CASE("empty file is indexed with size 0", "[filesize]") {
+    // An empty file has no ngrams, but a rule like `filesize == 0` matches
+    // it, so it must get a file id like any other file.
+    TempDir tmp;
+    auto builder_type = GENERATE(BuilderType::FLAT, BuilderType::BITMAP);
+    std::string before = write_sample(tmp.path, "before", "abcdef");
+    std::string empty = write_sample(tmp.path, "empty", "");
+    std::string after = write_sample(tmp.path, "after", "ghijkl");
+
+    DatasetBuilder builder(builder_type, {IndexType::GRAM3});
+    builder.index(before);
+    builder.index(empty);
+    builder.index(after);
+    builder.save(tmp.path, dataset_name("a"));
+
+    OnDiskDataset ds(tmp.path, dataset_name("a"));
+    CHECK(ds.get_file_count() == 3);
+    CHECK(stored_sizes(ds) ==
+          std::map<std::string, uint64_t>{{before, 6}, {empty, 0}, {after, 6}});
 }
 
 TEST_CASE("size bounds are exact at the boundary", "[filesize]") {

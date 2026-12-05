@@ -41,7 +41,8 @@ void Indexer::index(const std::string &target) {
 
         builder->index(target);
     } catch (empty_file_error &e) {
-        spdlog::debug("Empty file (skip): {}", target);
+        // Truly empty files are indexed. This one only looks empty.
+        spdlog::warn("File looks empty but has contents (skip): {}", target);
     } catch (file_open_error &e) {
         spdlog::warn("Failed to open {} reason: {}", target, e.what());
     } catch (invalid_filename_error &e) {
