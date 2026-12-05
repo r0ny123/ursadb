@@ -1,6 +1,9 @@
 ---
 # CI runs this only on the lines a PR changes (clang-tidy-diff), so the
 # existing warnings don't block anything but new code has to be clean.
+# chained-comparison fires on every Catch2 REQUIRE(a == b), and
+# EnumCastOutOfRange only ever reports inside extern/ headers. The header
+# filter is our libursa/ and src/ (CamelCase names, unlike libzmq/src).
 Checks: >
   -*,
   bugprone-*,
@@ -9,7 +12,9 @@ Checks: >
   -bugprone-easily-swappable-parameters,
   -bugprone-narrowing-conversions,
   -bugprone-implicit-widening-of-multiplication-result,
-  -clang-analyzer-optin.cplusplus.VirtualCall
+  -clang-analyzer-optin.cplusplus.VirtualCall,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -bugprone-chained-comparison
 WarningsAsErrors: "*"
-HeaderFilterRegex: "(libursa|src)/"
+HeaderFilterRegex: ".*/(libursa/[^/]*|src/[A-Z][^/]*)$"
 ...
