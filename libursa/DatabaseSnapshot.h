@@ -66,8 +66,8 @@ class DatabaseSnapshot {
         return DatabaseName(db_base, type, original.get_id(), fname);
     }
 
-    void read_iterator(Task *task, const std::string &iterator_id, int count,
-                       std::vector<std::string> *out,
+    void read_iterator(Task *task, const std::string &iterator_id,
+                       uint64_t count, std::vector<std::string> *out,
                        uint64_t *out_iterator_position,
                        uint64_t *out_iterator_files) const;
 

@@ -36,7 +36,8 @@ const OnDiskDataset *DatabaseSnapshot::find_dataset(
 }
 
 void DatabaseSnapshot::read_iterator(Task *task, const std::string &iterator_id,
-                                     int count, std::vector<std::string> *out,
+                                     uint64_t count,
+                                     std::vector<std::string> *out,
                                      uint64_t *out_iterator_position,
                                      uint64_t *out_iterator_files) const {
     *out_iterator_files = 0;

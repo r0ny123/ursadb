@@ -62,11 +62,11 @@ OnDiskIterator OnDiskIterator::load(const DatabaseName &name) {
                           file_offset, last_read_timestamp);
 }
 
-void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
+void OnDiskIterator::pop(uint64_t count, std::vector<std::string> *out) {
     std::ifstream reader(datafile_name.get_full_path(), std::ios_base::binary);
     reader.seekg(byte_offset);
 
-    for (int i = 0; i < count && !reader.eof(); i++) {
+    for (uint64_t i = 0; i < count && !reader.eof(); i++) {
         std::string next;
         std::getline(reader, next);
         if (reader.eof()) {
@@ -80,6 +80,6 @@ void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
 
 void OnDiskIterator::construct(const DatabaseName &location,
                                const DatabaseName &backing_storage,
-                               int total_files) {
+                               uint64_t total_files) {
     write_itermeta(location, 0, 0, total_files, backing_storage);
 }

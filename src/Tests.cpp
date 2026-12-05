@@ -752,3 +752,28 @@ TEST_CASE("upgrade preserves supported configuration", "[durability][b15]") {
     CHECK(db.config().get(ConfigKey::database_workers()) == 8);
     CHECK(db.config().get_raw().count("max_mem_size") == 0);
 }
+
+TEST_CASE("iterator counts round trip at 64 bits", "[durability][b11]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    Database::create(path);
+    Database db(path);
+    auto snapshot = db.snapshot();
+    auto data = snapshot.allocate_name("iterator");
+    auto meta = snapshot.derive_name(data, "itermeta");
+    std::ofstream(data.get_full_path()) << "first\nsecond\n";
+
+    IteratorPopCommand cmd(meta.get_id(), 4294967297);
+    OnDiskIterator::construct(meta, data, cmd.elements_to_pop());
+    db.load_iterator(meta);
+
+    Task task(db.allocate_task());
+    std::vector<std::string> out;
+    uint64_t position = 0;
+    uint64_t total = 0;
+    db.snapshot().read_iterator(&task, meta.get_id(), cmd.elements_to_pop(),
+                                &out, &position, &total);
+    CHECK(total == 4294967297);
+    CHECK(position == 2);
+    CHECK(out == std::vector<std::string>{"first", "second"});
+}

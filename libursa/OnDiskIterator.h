@@ -20,7 +20,7 @@ class OnDiskIterator {
     const DatabaseName &get_name() const { return name; }
     const DatabaseName &get_data_name() const { return name; }
 
-    void pop(int count, std::vector<std::string> *out);
+    void pop(uint64_t count, std::vector<std::string> *out);
     void save();
     void drop();
 
@@ -37,5 +37,6 @@ class OnDiskIterator {
     static OnDiskIterator load(const DatabaseName &name);
 
     static void construct(const DatabaseName &location,
-                          const DatabaseName &backing_storage, int total_files);
+                          const DatabaseName &backing_storage,
+                          uint64_t total_files);
 };
