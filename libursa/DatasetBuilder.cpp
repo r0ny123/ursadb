@@ -1,5 +1,10 @@
 #include "DatasetBuilder.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
 #include <experimental/filesystem>
 #include <fstream>
 #include <optional>
@@ -15,15 +20,34 @@
 
 namespace {
 
-// True when reading the file gives no bytes at all, not only when its size
-// says zero.
-bool is_really_empty(const std::string &filepath) {
-    std::ifstream in(filepath, std::ifstream::binary);
-    if (!in.is_open()) {
-        return false;
+enum class EmptyProbe : uint8_t { Empty, HasContents, Unreadable, WouldBlock };
+
+// Tells a real empty file apart from one that only claims to be empty (like
+// the ones in /proc). The file is opened non-blocking, so a size-0 file whose
+// read blocks (FUSE, /proc/kmsg as root) can not hang the indexer.
+EmptyProbe probe_empty(const std::string &filepath) {
+    int fd = open(filepath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd == -1) {
+        return EmptyProbe::Unreadable;
     }
     char first = 0;
-    return !in.get(first) && in.eof() && !in.bad();
+    ssize_t got;
+    do {
+        got = read(fd, &first, 1);
+    } while (got == -1 && errno == EINTR);
+    int saved_errno = errno;
+    close(fd);
+
+    if (got == 0) {
+        return EmptyProbe::Empty;
+    }
+    if (got > 0) {
+        return EmptyProbe::HasContents;
+    }
+    if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+        return EmptyProbe::WouldBlock;
+    }
+    return EmptyProbe::Unreadable;
 }
 
 }  // namespace
@@ -100,8 +124,15 @@ void DatasetBuilder::index(const std::string &filepath) {
         // `filesize == 0`) matches it, so it still gets a file id. Files
         // that only claim to be empty (like the ones in /proc) are skipped
         // as before, because their real contents were never seen.
-        if (!is_really_empty(filepath)) {
-            throw;
+        switch (probe_empty(filepath)) {
+            case EmptyProbe::Empty:
+                break;
+            case EmptyProbe::HasContents:
+                throw nonempty_file_error(filepath);
+            case EmptyProbe::WouldBlock:
+                throw blocking_file_error(filepath);
+            case EmptyProbe::Unreadable:
+                throw unreadable_file_error(filepath);
         }
         FileId fid = register_fname(filepath, 0);
         for (auto &ndx : indices) {

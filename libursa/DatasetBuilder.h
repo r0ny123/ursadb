@@ -43,3 +43,20 @@ class invalid_filename_error : public std::runtime_error {
 
     const char *what() const noexcept;
 };
+
+// Thrown for a file that reports size 0 but is not a plain empty file.
+class nonempty_file_error : public std::runtime_error {
+   public:
+    explicit nonempty_file_error(const std::string &arg) : runtime_error(arg) {}
+};
+
+class blocking_file_error : public std::runtime_error {
+   public:
+    explicit blocking_file_error(const std::string &arg) : runtime_error(arg) {}
+};
+
+class unreadable_file_error : public std::runtime_error {
+   public:
+    explicit unreadable_file_error(const std::string &arg)
+        : runtime_error(arg) {}
+};
