@@ -64,8 +64,13 @@ void RawFile::write(const T *buf, size_t count) {
     uint64_t to_write = count * sizeof(T);
     while (to_write > 0) {
         ssize_t result = ::write(fd, buf_raw, to_write);
-        if (result < 0) {
-            throw std::runtime_error("RawFile::write: write failed");
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        if (result <= 0) {
+            throw std::system_error(result == 0 ? EIO : errno,
+                                    std::generic_category(),
+                                    "RawFile::write: write failed");
         }
         buf_raw += result;
         to_write -= result;
