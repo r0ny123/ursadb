@@ -138,6 +138,34 @@ def test_unreadable_dataset_is_quarantined(ursadb: UrsadbTestContext) -> None:
     assert len(json.loads(ursadb.db.read_text())["datasets"]) == 2
 
 
+def test_select_reports_quarantined_datasets(ursadb: UrsadbTestContext) -> None:
+    """A select that skipped a quarantined dataset says so"""
+    store_files(ursadb, "gram3", {"bad": b"abcdefgh"})
+    (bad,) = json.loads(ursadb.db.read_text())["datasets"]
+    store_files(ursadb, "gram3", {"good": b"abcdefgh"})
+
+    raw = ursadb.check_request('select "abcdefgh";')
+    assert "quarantined_datasets" not in raw["result"]
+
+    bad_meta = json.loads((ursadb.ursadb_dir / bad).read_text())
+    (bad_index,) = bad_meta["indices"]
+    with open(ursadb.ursadb_dir / bad_index, "r+b") as f:
+        f.truncate(100)
+    restart(ursadb)
+
+    raw = ursadb.check_request('select "abcdefgh";')
+    assert len(raw["result"]["files"]) == 1
+    assert raw["result"]["quarantined_datasets"] == [bad]
+
+    it = ursadb.check_request('select into iterator "abcdefgh";')
+    assert it["result"]["mode"] == "iterator"
+    assert it["result"]["quarantined_datasets"] == [bad]
+
+    popped = ursadb.check_request(f'iterator "{it["result"]["iterator"]}" pop 10;')
+    assert len(popped["result"]["files"]) == 1
+    assert popped["result"]["quarantined_datasets"] == [bad]
+
+
 def test_transient_error_on_load_fails_startup(
     ursadb: UrsadbTestContext, faultshim: Path
 ) -> None:
