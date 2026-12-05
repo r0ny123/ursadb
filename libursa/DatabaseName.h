@@ -64,3 +64,8 @@ DbFileKind classify_db_file(const std::string &fname,
 // "<name>.lock" file next to it, except `db_name`.
 std::set<std::string> find_other_databases(const fs::path &dir,
                                            const std::string &db_name);
+
+// Last check before trim deletes an Owned file `fname` in `dir`. False if
+// it could be a database: its name ends with ".lock", it has a lock file of
+// its own, or it looks like (or can't be read as) a database file.
+bool is_safe_to_claim(const fs::path &dir, const std::string &fname);

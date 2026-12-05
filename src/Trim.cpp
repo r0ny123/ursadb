@@ -79,9 +79,13 @@ int main(int argc, char *argv[]) {
 
             DbFileKind kind = classify_db_file(
                 fn.string(), db.get_name().string(), other_dbs);
-            if (kind == DbFileKind::Owned) {
+            if (kind == DbFileKind::Owned &&
+                is_safe_to_claim(db.get_base(), fn.string())) {
                 spdlog::info("Orphan: {}", fn.string());
                 remove_list.push_back(dir->path());
+            } else if (kind == DbFileKind::Owned) {
+                spdlog::warn("Unexpected (looks like a database): {}",
+                             fn.string());
             } else if (kind == DbFileKind::Foreign) {
                 spdlog::warn("Unexpected: {}", fn.string());
             }
