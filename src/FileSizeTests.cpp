@@ -251,7 +251,7 @@ TEST_CASE("stored size is the length of the indexed bytes", "[filesize]") {
     // can't shift the sizes of the files after it.
     DatasetBuilder builder(builder_type, {IndexType::GRAM3});
     builder.index(paths[0]);
-    CHECK_THROWS_AS(builder.index("/proc/self/cmdline"), empty_file_error);
+    CHECK_THROWS_AS(builder.index("/proc/self/cmdline"), nonempty_file_error);
     for (size_t i = 1; i < paths.size(); i++) {
         builder.index(paths[i]);
     }
@@ -821,4 +821,12 @@ TEST_CASE("a non-string filesizes key means unknown sizes", "[filesize]") {
     OnDiskDataset ds(tmp.path, name);
     CHECK_FALSE(ds.has_file_sizes());
     CHECK(select(ds, "\"abcdef\" & filesize > 100") == Names{a, b});
+}
+
+TEST_CASE("size 0 file that blocks on read does not hang", "[filesize]") {
+    // As root, /proc/kmsg reports size 0 and a plain read blocks until there
+    // is a kernel message. The probe must not wait for it. Other users (and
+    // systems without it) can't open the file, which is skipped too.
+    DatasetBuilder builder(BuilderType::FLAT, {IndexType::GRAM3});
+    CHECK_THROWS_AS(builder.index("/proc/kmsg"), std::runtime_error);
 }

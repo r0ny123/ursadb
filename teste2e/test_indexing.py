@@ -166,7 +166,6 @@ def test_index_with_taints(ursadb: UrsadbTestContext):
     check_query(ursadb, 'with taints ["zzz"] "file"', [])
 
 
-
 def test_empty_file_is_indexed(ursadb: UrsadbTestContext):
     # An empty file has no ngrams, but rules like `filesize == 0` or
     # `condition: true` match it, so it must still be a candidate for
@@ -200,3 +199,16 @@ def test_empty_file_is_indexed(ursadb: UrsadbTestContext):
     check_query(ursadb, "{}", ["empty", "short", "text", "other"])
     check_query(ursadb, "filesize < 1", ["empty"])
     check_query(ursadb, '"needle"', ["text"])
+
+
+def test_blocking_empty_looking_file_is_skipped(ursadb: UrsadbTestContext):
+    # /proc/kmsg (readable by root only) reports size 0 and a plain read
+    # blocks. Indexing it used to be able to hang the server; now it is
+    # skipped, and the real empty file next to it is still indexed.
+    tmpdir = ursadb.tmpdir()
+    (tmpdir / "empty").write_bytes(b"")
+    (tmpdir / "text").write_bytes(b"needle")
+    ursadb.check_request(
+        f'index "/proc/kmsg" "{tmpdir / "empty"}" "{tmpdir / "text"}";'
+    )
+    check_query(ursadb, "{}", ["empty", "text"])
