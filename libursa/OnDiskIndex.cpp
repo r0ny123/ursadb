@@ -98,10 +98,13 @@ SortedRun OnDiskIndex::query_primitive(TriGram trigram,
 uint64_t OnDiskIndex::real_size() const { return fs::file_size(fpath); }
 
 // Finds the biggest batch size starting from `trigram`, for which size of all
-// runs is still smaller than max_bytes.
+// runs is still not bigger than max_bytes. Every candidate batch is checked,
+// including the one that ends at the last ngram. Returns 0 when even a single
+// ngram does not fit; the caller must handle that case.
 uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
                         uint32_t trigram, uint64_t max_bytes) {
-    for (int i = 1; trigram + i < NUM_TRIGRAMS; i++) {
+    const uint64_t max_size = NUM_TRIGRAMS - static_cast<uint64_t>(trigram);
+    for (uint64_t i = 1; i <= max_size; i++) {
         uint64_t batch_bytes = 0;
         for (const auto &ndx : indexes) {
             batch_bytes += ndx.run(trigram, i).size();
@@ -110,7 +113,7 @@ uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
             return i - 1;
         }
     }
-    return NUM_TRIGRAMS - trigram;
+    return max_size;
 }
 
 // Merge the indexes, and stream the results to the `out` stream immediately.
@@ -143,12 +146,39 @@ void OnDiskIndex::on_disk_merge_core(
         uint64_t batch_size = find_max_batch(indexes, trigram, MAX_BATCH_BYTES);
 
         if (batch_size == 0) {
-            // TODO(unknown): fallback to old unbatched merge method.
-            spdlog::error("Merge too big, can't fit into MAX_BATCH_BYTES");
-            throw std::runtime_error("Can't merge, batch size too big");
+            // A single ngram is bigger than the batch buffer. Merge it one
+            // source run at a time, with a buffer sized for that run.
+            spdlog::warn("Ngram {} exceeds the merge batch, merging unbatched",
+                         trigram);
+            offsets[trigram] = out_offset;
+            FileId base_files = 0;
+            std::vector<uint8_t> run_data;
+            for (const auto &ndx : indexes) {
+                OnDiskRun run = ndx.run(trigram, 1);
+                run_data.resize(run.size());
+                ndx.index->ndxfile.pread(run_data.data(), run.size(),
+                                         run.start());
+                writer.write_raw(base_files, run_data.data(),
+                                 run_data.data() + run.size());
+                base_files += ndx.file_count;
+            }
+            out_offset += writer.bytes_written();
+            writer.reset();
+            if (task != nullptr) {
+                task->add_progress(1);
+            }
+            trigram += 1;
+            continue;
         }
 
         // Read batch_size runs at once.
+        uint64_t total_bytes = 0;
+        for (const auto &ndx : indexes) {
+            total_bytes += ndx.run(trigram, batch_size).size();
+        }
+        if (total_bytes > batch_vector.size()) {
+            throw std::runtime_error("merge batch exceeds its buffer");
+        }
         uint8_t *batch_ptr = batch_data;
         for (const auto &ndx : indexes) {
             OnDiskRun run = ndx.run(trigram, batch_size);

@@ -597,3 +597,88 @@ TEST_CASE("Test pick_common", "[pick_common]") {
     REQUIRE(pick_common(2, {&source1, &source5, &source1}) ==
             std::vector<FileId>{1, 2, 3});
 }
+
+// ---- Phase A: crash robustness (findings K1, K4) ----
+
+uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
+                        uint32_t trigram, uint64_t max_bytes);
+
+TEST_CASE("find_max_batch never exceeds the batch (K1)", "[merge]") {
+    // Two indexes, each with a 600-byte run for the last ngram only.
+    const uint64_t max_bytes = 1000;
+    std::vector<IndexMergeHelper> idx;
+    for (int k = 0; k < 2; k++) {
+        std::vector<uint64_t> off(NUM_TRIGRAMS + 1, 16);
+        off[NUM_TRIGRAMS] = 16 + 600;
+        idx.emplace_back(nullptr, 1000, std::move(off));
+    }
+    for (uint32_t start : {0U, NUM_TRIGRAMS - 2, NUM_TRIGRAMS - 1}) {
+        uint64_t n = find_max_batch(idx, start, max_bytes);
+        uint64_t bytes = 0;
+        for (auto &i : idx) {
+            bytes += i.run(start, n).size();
+        }
+        REQUIRE(bytes <= max_bytes);
+        REQUIRE(start + n <= NUM_TRIGRAMS);
+    }
+    // The last ngram alone does not fit: the caller must merge it unbatched.
+    REQUIRE(find_max_batch(idx, NUM_TRIGRAMS - 1, max_bytes) == 0);
+    // Everything fits: the batch runs to the end.
+    REQUIRE(find_max_batch(idx, 0, 1200) == NUM_TRIGRAMS);
+}
+
+TEST_CASE("numbers out of range are parse errors (K4a)", "[queryparser]") {
+    REQUIRE_THROWS_AS(parse_command("iterator \"abc\" pop 99999999999999;"),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(
+        parse_command("iterator \"abc\" pop 99999999999999999999999;"),
+        std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command("config set \"merge_max_files\" "
+                                    "99999999999999999999999;"),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command("select min 99999999999 of (\"abc\");"),
+                      std::runtime_error);
+    REQUIRE(parse<IteratorPopCommand>("iterator \"abc\" pop 4000000000;")
+                .elements_to_pop() == 4000000000ULL);
+}
+
+namespace {
+
+std::string chain_query(int n, const std::string &op) {
+    std::string q = "select ";
+    for (int i = 0; i < n; i++) {
+        q += (i != 0 ? op : "") + "\"abcd\"";
+    }
+    return q + ";";
+}
+
+std::string nested_query(int n) {
+    return "select " + std::string(n, '(') + "\"abcd\"" + std::string(n, ')') +
+           ";";
+}
+
+}  // namespace
+
+TEST_CASE("deep queries are rejected, real ones accepted (K4c)",
+          "[queryparser]") {
+    // Real workloads: 511-operator xor chains inside a 5,000-rule OR.
+    parse<SelectCommand>(chain_query(5000, " | "));
+    parse<SelectCommand>(nested_query(2000));
+    std::string xor_pack = "select (";
+    for (int r = 0; r < 4000; r++) {
+        xor_pack += (r != 0 ? " | (" : "(");
+        for (int i = 0; i < 512; i++) {
+            xor_pack += (i != 0 ? " | " : "") + std::string("\"abcd\"");
+        }
+        xor_pack += ")";
+    }
+    xor_pack += ");";
+    parse<SelectCommand>(xor_pack);
+    // Operators inside strings and hex do not count.
+    parse<SelectCommand>("select \"" + std::string(20000, '|') + "\";");
+    parse<SelectCommand>("select {41 (42|43) 44};");
+    // Inputs that used to overflow the stack.
+    REQUIRE_THROWS_AS(parse_command(chain_query(100000, " & ")),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command(nested_query(100000)), std::runtime_error);
+}

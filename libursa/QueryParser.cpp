@@ -4,8 +4,11 @@
 
 #include "QueryParser.h"
 
+#include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "Core.h"
 #include "Query.h"
@@ -371,20 +374,34 @@ std::string transform_string(const parse_tree::node &n) {
     return result;
 }
 
+// Parses a non-negative decimal number. Any malformed or out-of-range value
+// becomes a std::runtime_error, which callers report as a parse error.
+uint64_t parse_number(const std::string &text, uint64_t max_value,
+                      const char *what) {
+    uint64_t value = 0;
+    try {
+        size_t used = 0;
+        value = std::stoull(text, &used);
+        if (used != text.size()) {
+            throw std::invalid_argument(text);
+        }
+    } catch (const std::exception &) {
+        throw std::runtime_error(std::string("invalid number in ") + what);
+    }
+    if (value > max_value) {
+        throw std::runtime_error(std::string("number out of range in ") + what);
+    }
+    return value;
+}
+
 Query transform(const parse_tree::node &n) {
     if (n.is<plaintext>() || n.is<wide_plaintext>() || n.is<hexstring>()) {
         return Query(transform_qstring(n));
     }
     if (n.is<min_of_expr>()) {
         auto &count = n.children[0];
-        uint32_t counti;
-
-        try {
-            counti = std::stoi(count->content());
-        } catch (std::out_of_range &e) {
-            throw std::runtime_error(
-                "number N is out of range in 'min N of (...)' expression");
-        }
+        uint32_t counti = static_cast<uint32_t>(
+            parse_number(count->content(), INT32_MAX, "'min N of (...)'"));
 
         auto it = n.children.cbegin() + 1;
         std::vector<Query> subq;
@@ -464,7 +481,8 @@ Command transform_command(const parse_tree::node &n) {
             throw std::runtime_error("Unknown iterator mode");
         }
         std::string iterator_id = transform_string(*n.children[0]);
-        uint64_t pop = std::stoi(n.children[2]->content());
+        uint64_t pop =
+            parse_number(n.children[2]->content(), UINT32_MAX, "iterator pop");
         return Command(IteratorPopCommand(iterator_id, pop));
     }
     if (n.is<index>()) {
@@ -530,7 +548,8 @@ Command transform_command(const parse_tree::node &n) {
             return Command(ConfigGetCommand(elms));
         }
         std::string key = transform_string(*n.children[1]);
-        uint64_t value = std::stoi(n.children[2]->content());
+        uint64_t value =
+            parse_number(n.children[2]->content(), UINT64_MAX, "config set");
         return Command(ConfigSetCommand(key, value));
     }
     if (n.is<status>()) {
@@ -564,7 +583,67 @@ Command transform_command(const parse_tree::node &n) {
 }
 }  // namespace queryparse
 
+// The grammar and the query tree are recursive: every `&`/`|` in a chain and
+// every bracket adds a level. Very deep input would overflow the stack and
+// kill the daemon, so reject it up front. The bound is the worst-case
+// recursion depth: for every open bracket level, the operators seen so far in
+// its chain, plus the number of open levels. Real queries reach about 5,000
+// (a 5,000-rule pack OR-ed together, each xor string a 511-operator chain);
+// the parser overflows an 8 MiB stack at about 20,000.
+constexpr uint64_t MAX_QUERY_DEPTH = 10000;
+
+void check_query_depth(const std::string &s) {
+    std::vector<uint64_t> ops_per_level{0};
+    uint64_t depth = 1;
+    bool in_string = false;
+    bool in_hex = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (in_string) {
+            if (c == '\\') {
+                i++;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (in_hex) {
+            in_hex = c != '}';
+            continue;
+        }
+        switch (c) {
+            case '"':
+                in_string = true;
+                break;
+            case '{':
+                in_hex = true;
+                break;
+            case '(':
+                ops_per_level.push_back(0);
+                depth += 1;
+                break;
+            case ')':
+                if (ops_per_level.size() > 1) {
+                    depth -= ops_per_level.back() + 1;
+                    ops_per_level.pop_back();
+                }
+                break;
+            case '&':
+            case '|':
+                ops_per_level.back() += 1;
+                depth += 1;
+                break;
+            default:
+                break;
+        }
+        if (depth > MAX_QUERY_DEPTH) {
+            throw std::runtime_error("query is nested too deeply");
+        }
+    }
+}
+
 Command parse_command(const std::string &s) {
+    check_query_depth(s);
     string_input<> in(s, "query");
 
     if (const auto root =
