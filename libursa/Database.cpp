@@ -299,6 +299,9 @@ void Database::commit_task(const TaskSpec &spec,
     // Iterator files are only touched after the new db file is in place.
     std::vector<OnDiskIterator> iterators_to_drop;
     std::set<std::string> iterators_to_save;
+    // Popping from an iterator only changes its own metadata file, so the
+    // db file is saved only when some other part of the state changed.
+    bool db_changed = false;
 
     try {
         for (const auto &change : changes) {
@@ -341,8 +344,13 @@ void Database::commit_task(const TaskSpec &spec,
                 }
                 uint64_t new_bytes = std::stoull(param.substr(0, split_loc));
                 uint64_t new_files = std::stoull(param.substr(split_loc + 1));
+                const auto dropped_before = iterators_to_drop.size();
                 update_iterator(itname, new_bytes, new_files,
                                 &iterators_to_drop, &iterators_to_save);
+                if (iterators_to_drop.size() != dropped_before) {
+                    db_changed = true;
+                }
+                continue;
             } else if (change.type == DbChangeType::ConfigChange) {
                 std::string keyname = change.obj_name;
                 uint64_t value = std::stoull(change.parameter);
@@ -355,9 +363,10 @@ void Database::commit_task(const TaskSpec &spec,
             } else {
                 throw std::runtime_error("unknown change type requested");
             }
+            db_changed = true;
         }
 
-        if (!changes.empty()) {
+        if (db_changed) {
             save();
         }
     } catch (...) {
