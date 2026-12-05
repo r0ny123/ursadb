@@ -10,7 +10,6 @@
 #include "DatabaseName.h"
 #include "Json.h"
 #include "Query.h"
-#include "QueryOptimizer.h"
 #include "spdlog/spdlog.h"
 
 void OnDiskDataset::save() {
@@ -120,15 +119,16 @@ QueryResult OnDiskDataset::query(const Query &query,
         counters);
 }
 
-void OnDiskDataset::execute(const Query &query, ResultWriter *out,
-                            QueryCounters *counters) const {
-    std::unordered_set<IndexType> types_to_query;
-    for (const auto &ndx : get_indexes()) {
-        types_to_query.emplace(ndx.index_type());
+std::set<IndexType> OnDiskDataset::index_types() const {
+    std::set<IndexType> types;
+    for (const auto &ndx : indices) {
+        types.emplace(ndx.index_type());
     }
-    Query plan = query.plan(types_to_query);
-    plan = q_optimize(std::move(plan));
+    return types;
+}
 
+void OnDiskDataset::execute_plan(const Query &plan, ResultWriter *out,
+                                 QueryCounters *counters) const {
     QueryResult result = this->query(plan, counters);
     if (result.is_everything()) {
         files_index->for_each_filename(
