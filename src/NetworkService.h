@@ -38,7 +38,9 @@ class WorkerContext {
     WorkerContext(const WorkerContext &) = delete;
     WorkerContext(std::string identity, DatabaseSnapshot &&snap, TaskSpec *task,
                   zmq::context_t *context)
-        : identity(identity), snap(std::move(snap)), context(context) {
+        : identity(std::move(identity)),
+          snap(std::move(snap)),
+          context(context) {
         if (task != nullptr) {
             this->task = std::make_optional<Task>(task);
         }
