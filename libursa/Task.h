@@ -108,5 +108,8 @@ class Task {
 
     const std::vector<DBChange> changes() const { return changes_; }
 
+    // Drops the recorded changes, so that nothing is committed.
+    void discard_changes() { changes_.clear(); }
+
     TaskSpec &spec() { return *spec_; }
 };
