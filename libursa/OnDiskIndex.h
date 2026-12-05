@@ -26,9 +26,14 @@ class OnDiskIndex {
     std::pair<uint64_t, uint64_t> get_run_offsets(TriGram trigram) const;
 
     static void on_disk_merge_core(const std::vector<IndexMergeHelper> &indexes,
-                                   RawFile *out, TaskSpec *task);
+                                   RawFile *out, TaskSpec *task,
+                                   uint64_t max_batch_bytes);
 
    public:
+    // How much RAM the merge spends on the run cache during the batched
+    // stream pass. Ngrams bigger than this are merged one run at a time.
+    static constexpr uint64_t MAX_BATCH_BYTES = 1024ULL * 1024ULL * 1024ULL;
+
     explicit OnDiskIndex(const std::string &fname);
     OnDiskIndex(const OnDiskIndex &) = delete;
     OnDiskIndex(OnDiskIndex &&) = default;
@@ -43,7 +48,8 @@ class OnDiskIndex {
     static void on_disk_merge(const fs::path &db_base, const std::string &fname,
                               IndexType merge_type,
                               const std::vector<IndexMergeHelper> &indexes,
-                              TaskSpec *task);
+                              TaskSpec *task,
+                              uint64_t max_batch_bytes = MAX_BATCH_BYTES);
     std::vector<uint64_t> read_run_offsets() const;
 };
 
