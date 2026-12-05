@@ -5,7 +5,7 @@
  * FAULT_OPEN_ERRNO=n   errno for the failed open (default EMFILE)
  * FAULT_FSYNC_MATCH=s  fsync() of a file whose path ends with s fails
  *                      once with EIO
- * FAULT_MARKER=path    created when a fault is injected
+ * FAULT_MARKER_FD=n   a byte is written to fd n when a fault is injected
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -21,12 +21,10 @@ static int open_fired = 0;
 static int fsync_fired = 0;
 
 static void mark(void) {
-    const char *marker = getenv("FAULT_MARKER");
-    if (marker) {
-        FILE *f = fopen(marker, "w");
-        if (f) {
-            fclose(f);
-        }
+    const char *fd = getenv("FAULT_MARKER_FD");
+    if (fd) {
+        ssize_t ignored = write(atoi(fd), "!", 1);
+        (void)ignored;
     }
 }
 

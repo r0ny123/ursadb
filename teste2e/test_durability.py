@@ -39,17 +39,21 @@ def run_with_fault(
     ursadb: UrsadbTestContext, shim: Path, fault: Dict[str, str]
 ) -> subprocess.Popen:
     marker = ursadb.tmpdir() / "fired"
-    env = dict(os.environ, LD_PRELOAD=str(shim), FAULT_MARKER=str(marker))
+    marker_fd = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+    env = dict(os.environ, LD_PRELOAD=str(shim), FAULT_MARKER_FD=str(marker_fd))
     # A sanitizer runtime must come first in the library list otherwise.
     env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":verify_asan_link_order=0"
     env.update(fault)
-    process = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend], env=env)
+    process = subprocess.Popen(
+        [BUILD / "ursadb", ursadb.db, ursadb.backend], env=env, pass_fds=(marker_fd,)
+    )
+    os.close(marker_fd)
     process.fault_marker = marker
     return process
 
 
 def check_fault_fired(process: subprocess.Popen) -> None:
-    if not process.fault_marker.exists():
+    if process.fault_marker.stat().st_size == 0:
         pytest.skip("the fault injection library is not used by this build")
 
 
@@ -146,9 +150,7 @@ def test_transient_error_on_load_fails_startup(
     ursadb.ursadb.terminate()
     ursadb.ursadb.wait()
 
-    ursadb.ursadb = run_with_fault(
-        ursadb, faultshim, {"FAULT_OPEN_MATCH": first_index}
-    )
+    ursadb.ursadb = run_with_fault(ursadb, faultshim, {"FAULT_OPEN_MATCH": first_index})
     assert wait_for_exit(ursadb.ursadb) != 0
     check_fault_fired(ursadb.ursadb)
     assert json.loads(ursadb.db.read_text())["datasets"] == datasets
