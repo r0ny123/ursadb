@@ -75,7 +75,7 @@ target_link_libraries(ursadb_trim ursa)
 target_enable_ipo(ursadb_trim)
 target_clangformat_setup(ursadb_trim)
 
-add_executable(ursadb_test src/Tests.cpp)
+add_executable(ursadb_test src/Tests.cpp src/PlannerTests.cpp)
 target_include_directories(ursadb_test PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(ursadb_test ursa)
 target_enable_ipo(ursadb_test)

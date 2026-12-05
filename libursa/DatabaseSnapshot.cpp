@@ -5,11 +5,15 @@
 
 #include <cerrno>
 #include <fstream>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #include "Indexer.h"
+#include "QueryOptimizer.h"
 #include "Utils.h"
 #include "spdlog/spdlog.h"
 
@@ -253,13 +257,24 @@ QueryCounters DatabaseSnapshot::execute(const Query &query,
 
     task->spec().estimate_work(datasets_to_query.size());
 
+    // A plan depends only on the index types of a dataset, and most datasets
+    // share the same types. Plan and optimise once per distinct set of types
+    // instead of once per dataset: for big queries this used to be most of
+    // the query time.
+    std::map<std::set<IndexType>, Query> plans;
     QueryCounters counters;
     for (const auto *ds : datasets_to_query) {
         task->spec().add_progress(1);
         if (!ds->has_all_taints(taints)) {
             continue;
         }
-        ds->execute(query, out, &counters);
+        std::set<IndexType> types = ds->index_types();
+        auto plan = plans.find(types);
+        if (plan == plans.end()) {
+            std::unordered_set<IndexType> to_query(types.begin(), types.end());
+            plan = plans.emplace(types, q_optimize(query.plan(to_query))).first;
+        }
+        ds->execute_plan(plan->second, out, &counters);
     }
     return counters;
 }

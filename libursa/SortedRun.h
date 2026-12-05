@@ -1,3 +1,5 @@
+#pragma once
+
 #include <emmintrin.h>
 
 #include "Core.h"
@@ -70,9 +72,8 @@ class SortedRun {
     // Create a new run (with a compressed representation)
     explicit SortedRun(std::vector<uint8_t> &&run) : run_{std::move(run)} {}
 
-    SortedRun(SortedRun &&other)
-        : sequence_(other.sequence_), run_(other.run_) {}
-    SortedRun &operator=(SortedRun &&) = default;
+    SortedRun(SortedRun &&other) noexcept = default;
+    SortedRun &operator=(SortedRun &&) noexcept = default;
 
     // Checks if the current run is empty.
     bool empty() const { return sequence_.empty() && run_.empty(); }

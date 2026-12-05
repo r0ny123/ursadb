@@ -42,8 +42,12 @@ class OnDiskDataset {
     }
     void toggle_taint(const std::string &taint);
     bool has_all_taints(const std::set<std::string> &taints) const;
-    void execute(const Query &query, ResultWriter *out,
-                 QueryCounters *counters) const;
+    // Runs a query that was already planned and optimised for this
+    // dataset's index types (see index_types()).
+    void execute_plan(const Query &plan, ResultWriter *out,
+                      QueryCounters *counters) const;
+    // The index types of this dataset. A query plan depends only on these.
+    std::set<IndexType> index_types() const;
     uint64_t get_file_count() const { return files_index->get_file_count(); }
     void for_each_filename(std::function<void(const std::string &)> cb) const {
         files_index->for_each_filename(cb);
