@@ -153,8 +153,11 @@ Query plan_qstring(const std::unordered_set<IndexType> &types_to_query,
     int i = 0;
     int skip_to = 0;
     while (i + 2 < value.size()) {
-        // If wide8 index is supported, try to add a token and skip 6 bytes.
-        if (has_wide8) {
+        // A known byte outside the wide8 alphabet leaves the legacy generator
+        // ready for a wide character. NUL can complete a pair, while every
+        // other non-alphabet byte resets the generator.
+        if (has_wide8 && i > 0 && value[i - 1].unique() &&
+            get_b64_value(value[i - 1].possible_values()[0]) < 0) {
             if (const auto &gram = convert_gram(IndexType::WIDE8, i, value)) {
                 plan.emplace_back(PrimitiveQuery(IndexType::WIDE8, *gram));
                 skip_to = i + 6;

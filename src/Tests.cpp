@@ -3,10 +3,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <variant>
@@ -469,6 +471,69 @@ TEST_CASE("get_wide_b64grams", "[ngrams]") {
     REQUIRE(gram3[0] == text4_pack("abcd"));
 }
 
+TEST_CASE("wide8 plans require only grams indexed for the file",
+          "[ngrams][wide8]") {
+    std::mt19937 random(1);
+    const auto alphabet = "abcdefghijklmnopqrstuvwxyzABCXYZ012789 \n"s;
+    size_t required_grams = 0;
+
+    for (int sample = 0; sample < 1000; ++sample) {
+        std::string buffer(1 + random() % 20, '\0');
+        for (auto &byte : buffer) {
+            byte = static_cast<char>(random() % 256);
+        }
+        if (sample % 3 != 0) {
+            const size_t ascii_length = random() % 8;
+            for (size_t i = 0; i < ascii_length; ++i) {
+                buffer += alphabet[random() % alphabet.size()];
+            }
+            const size_t wide_length = 4 + random() % 12;
+            for (size_t i = 0; i < wide_length; ++i) {
+                buffer += alphabet[random() % alphabet.size()];
+                buffer += '\0';
+            }
+        }
+
+        const auto indexed = get_wide_b64grams(
+            reinterpret_cast<const uint8_t *>(buffer.data()), buffer.size());
+        for (size_t start = 0; start + 8 <= buffer.size(); ++start) {
+            const size_t length = 8 + random() % (buffer.size() - start - 7);
+            const auto plan =
+                q(mqs(buffer.substr(start, length))).plan({IndexType::WIDE8});
+            INFO("file bytes: " << bin_str_to_hex(buffer));
+            CAPTURE(sample, start, length);
+            for (const auto &query : plan.as_queries()) {
+                const auto gram = query.as_ngram().trigram;
+                REQUIRE((std::find(indexed.begin(), indexed.end(), gram) !=
+                         indexed.end()));
+                ++required_grams;
+            }
+        }
+    }
+    REQUIRE((required_grams > 0));
+}
+
+TEST_CASE("wide8 plans use known preceding bytes", "[ngrams][wide8]") {
+    const auto wide = "61 00 62 00 63 00 64 00"s;
+    const auto plan = [](const std::string &hex) {
+        return parse<SelectCommand>("select {" + hex + "};")
+            .get_query()
+            .plan({IndexType::WIDE8});
+    };
+
+    CHECK(plan(wide).as_queries().empty());
+    CHECK(plan("?? " + wide).as_queries().empty());
+    CHECK(plan("20 " + wide).as_queries().empty());
+    CHECK(plan("0A " + wide).as_queries().empty());
+    for (const auto prefix : {"00 ", "01 ", "FF "}) {
+        CAPTURE(prefix);
+        const auto queries = plan(prefix + wide);
+        REQUIRE((queries.as_queries().size() == 1));
+        CHECK(
+            (queries.as_queries()[0].as_ngram().trigram == text4_pack("abcd")));
+    }
+}
+
 TEST_CASE("get_h4grams", "[ngrams]") {
     std::string str;
     std::vector<TriGram> gram3;
@@ -647,6 +712,40 @@ void check_io_error_in_child(Operation operation) {
 
 }  // namespace
 
+// ---- iterator and namecache integrity ----
+
+#include <fstream>
+
+#include "libursa/OnDiskFileIndex.h"
+#include "libursa/OnDiskIterator.h"
+
+namespace {
+
+fs::path make_test_dir(const std::string &tag) {
+    fs::path dir = fs::temp_directory_path() /
+                   ("ursa_test_" + tag + "_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+// Creates an iterator over `names` the way the daemon does, returns its meta
+// name. The data file is written with FileResultWriter.
+DatabaseName make_iterator(const fs::path &dir,
+                           const std::vector<std::string> &names) {
+    DatabaseName data(dir, "iterator", "abcd", "iterator.abcd.db.ursa");
+    DatabaseName meta(dir, "itermeta", "abcd", "itermeta.abcd.db.ursa");
+    FileResultWriter writer(data.get_full_path().string());
+    for (const auto &n : names) {
+        writer.push_back(n);
+    }
+    writer.finish();
+    OnDiskIterator::construct(meta, data, writer.get_file_count());
+    return meta;
+}
+
+}  // namespace
+
 TEST_CASE("pread reports an incomplete read at EOF", "[durability][b2]") {
     TemporaryDirectory tmp;
     const auto path = tmp.path / "truncated";
@@ -776,8 +875,10 @@ TEST_CASE("iterator counts round trip at 64 bits", "[durability][b11]") {
     std::vector<std::string> out;
     uint64_t position = 0;
     uint64_t total = 0;
-    db.snapshot().read_iterator(&task, meta.get_id(), cmd.elements_to_pop(),
-                                &out, &position, &total);
+    CHECK(cmd.elements_to_pop() == 4294967297);
+    // The data file only holds two names, so pop just those.
+    db.snapshot().read_iterator(&task, meta.get_id(), 2, &out, &position,
+                                &total);
     CHECK(total == 4294967297);
     CHECK(position == 2);
     CHECK(out == std::vector<std::string>{"first", "second"});
@@ -887,6 +988,94 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
         Database reopened(path);
         CHECK(reopened.get_iterators().count(meta.get_id()) == 1);
     }
+}
+
+TEST_CASE("iterator data name is the data file", "[iterator]") {
+    fs::path dir = make_test_dir("c3");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    REQUIRE(it.get_name().get_filename() == "itermeta.abcd.db.ursa");
+    REQUIRE(it.get_data_name().get_filename() == "iterator.abcd.db.ursa");
+    REQUIRE(it.get_data_name().get_filename() != it.get_name().get_filename());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator read refreshes last read time", "[iterator]") {
+    fs::path dir = make_test_dir("c2");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b", "/c"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    // Pretend the iterator was created two days ago.
+    std::ofstream(meta.get_full_path()) << R"({"byte_offset": 0,
+        "file_offset": 0, "total_files": 3,
+        "backing_storage": "iterator.abcd.db.ursa",
+        "last_read_timestamp": 1000})";
+    it = OnDiskIterator::load(meta);
+    REQUIRE(it.get_last_read_time() == 1000);
+    std::vector<std::string> out;
+    it.pop(1, &out);
+    it.update_offset(it.get_byte_offset(), it.get_file_offset());
+    REQUIRE(std::time(nullptr) - it.get_last_read_time() < 60);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop returns every name in order", "[iterator]") {
+    fs::path dir = make_test_dir("pop");
+    DatabaseName meta = make_iterator(dir, {"/a", "/bb", "/ccc"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    std::vector<std::string> out;
+    it.pop(2, &out);
+    REQUIRE(out == std::vector<std::string>{"/a", "/bb"});
+    REQUIRE(it.get_file_offset() == 2);
+    out.clear();
+    it.pop(10, &out);
+    REQUIRE(out == std::vector<std::string>{"/ccc"});
+    REQUIRE(it.get_file_offset() == 3);
+    REQUIRE(it.get_byte_offset() == 12);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop fails on a missing data file", "[iterator]") {
+    fs::path dir = make_test_dir("c4a");
+    DatabaseName meta = make_iterator(dir, {"/a", "/b"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    fs::remove(it.get_data_name().get_full_path());
+    std::vector<std::string> out;
+    REQUIRE_THROWS(it.pop(2, &out));
+    REQUIRE(out.empty());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("iterator pop fails on a truncated data file", "[iterator]") {
+    fs::path dir = make_test_dir("c4b");
+    DatabaseName meta = make_iterator(dir, {"/aaaa", "/bbbb", "/cccc"});
+    OnDiskIterator it = OnDiskIterator::load(meta);
+    SECTION("cut at a name boundary") {
+        fs::resize_file(it.get_data_name().get_full_path(), 6);
+    }
+    SECTION("cut inside a name") {
+        fs::resize_file(it.get_data_name().get_full_path(), 9);
+    }
+    std::vector<std::string> out;
+    REQUIRE_THROWS(it.pop(3, &out));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("result writer refuses to count unwritten names", "[iterator]") {
+    if (!fs::exists("/dev/full")) {
+        return;
+    }
+    FileResultWriter writer("/dev/full");
+    bool failed = false;
+    try {
+        // The stream buffers, so the error may surface on push or on finish.
+        for (int i = 0; i < 100000; i++) {
+            writer.push_back("/some/long/file/name/to/fill/the/buffer");
+        }
+        writer.finish();
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    REQUIRE(failed);
 }
 
 uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
@@ -1017,6 +1206,14 @@ TEST_CASE("operator chains become one n-ary node", "[queryparser]") {
 
 namespace {
 
+void write_files_list(const fs::path &dir, const std::string &fname,
+                      const std::vector<std::string> &names) {
+    std::ofstream of(dir / fname, std::ofstream::binary);
+    for (const auto &n : names) {
+        of << n << "\n";
+    }
+}
+
 std::string chain_query(int n, const std::string &op) {
     std::string q = "select ";
     for (int i = 0; i < n; i++) {
@@ -1047,6 +1244,90 @@ std::string nested_min_of_query(int n) {
 }
 
 }  // namespace
+
+TEST_CASE("namecache is generated and resolves names", "[namecache]") {
+    fs::path dir = make_test_dir("nc");
+    std::vector<std::string> names{"/x/a0", "/x/a1", "/x/a22"};
+    write_files_list(dir, "files.set.x", names);
+    OnDiskFileIndex idx(dir, "files.set.x", "namecache.files.set.x");
+    REQUIRE(idx.get_file_count() == 3);
+    for (FileId i = 0; i < 3; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        // No temporary file is left behind after the rename.
+        REQUIRE(entry.path().filename().string().rfind("tmp.", 0) ==
+                std::string::npos);
+    }
+    REQUIRE_THROWS(idx.get_file_name(3));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("torn namecache is rebuilt, not trusted", "[namecache]") {
+    fs::path dir = make_test_dir("c9");
+    std::vector<std::string> names;
+    names.reserve(11);
+    for (int i = 0; i < 11; i++) {
+        names.push_back("/A/a" + std::to_string(i));
+    }
+    write_files_list(dir, "files.set.y", names);
+    { OnDiskFileIndex idx(dir, "files.set.y", "namecache.files.set.y"); }
+    SECTION("truncated, as after a crash") {
+        fs::resize_file(dir / "namecache.files.set.y", 40);
+    }
+    SECTION("not a multiple of 8") {
+        fs::resize_file(dir / "namecache.files.set.y", 43);
+    }
+    SECTION("empty") { fs::resize_file(dir / "namecache.files.set.y", 0); }
+    OnDiskFileIndex idx(dir, "files.set.y", "namecache.files.set.y");
+    REQUIRE(idx.get_file_count() == 11);
+    for (FileId i = 0; i < 11; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    fs::remove_all(dir);
+}
+
+namespace {
+
+void zero_bytes(const fs::path &path, uint64_t from, uint64_t to) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(from);
+    std::string zeros(to - from, '\0');
+    f.write(zeros.data(), zeros.size());
+}
+
+}  // namespace
+
+TEST_CASE("namecache with a zeroed hole is rebuilt", "[namecache]") {
+    // A legacy cache written without an atomic rename can have the right
+    // length and the right first and last entries, but a zeroed middle page.
+    fs::path dir = make_test_dir("c9hole");
+    std::vector<std::string> names;
+    names.reserve(11);
+    for (int i = 0; i < 11; i++) {
+        names.push_back("/A/a" + std::to_string(i));
+    }
+    write_files_list(dir, "files.set.z", names);
+    { OnDiskFileIndex idx(dir, "files.set.z", "namecache.files.set.z"); }
+    zero_bytes(dir / "namecache.files.set.z", 16, 48);
+    OnDiskFileIndex idx(dir, "files.set.z", "namecache.files.set.z");
+    REQUIRE(idx.get_file_count() == 11);
+    for (FileId i = 0; i < 11; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("namecache read rejects non-increasing offsets", "[namecache]") {
+    fs::path dir = make_test_dir("c9read");
+    write_files_list(dir, "files.set.w", {"/A/a0", "/A/a1", "/A/a2"});
+    OnDiskFileIndex idx(dir, "files.set.w", "namecache.files.set.w");
+    // Damage the cache after it was loaded and validated.
+    zero_bytes(dir / "namecache.files.set.w", 8, 16);
+    REQUIRE_THROWS_AS(idx.get_file_name(0), std::runtime_error);
+    REQUIRE(idx.get_file_name(2) == "/A/a2");
+    fs::remove_all(dir);
+}
 
 TEST_CASE("deep queries are rejected, real ones accepted", "[queryparser]") {
     // Chains of one operator are flat, however long.

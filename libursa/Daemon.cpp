@@ -32,6 +32,7 @@ Response execute_command(const SelectCommand &cmd, Task *task,
 
         auto stats = snap->execute(cmd.get_query(), cmd.taints(),
                                    cmd.datasets(), task, &writer);
+        writer.finish();
 
         // TODO(unknown): DbChange should use DatabaseName type instead.
         DatabaseName meta_filename =

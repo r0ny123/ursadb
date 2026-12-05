@@ -95,7 +95,12 @@ def test_wide8_index_works_as_expected(ursadb: UrsadbTestContext):
     )
     check_query(ursadb, '"abbc"', ["kot", "zzz", "yyy", "vvv", "qqq"])
     check_query(ursadb, "{ff ff ff}", ["kot", "zzz", "yyy", "vvv", "qqq"])
-    check_query(ursadb, '"a\\x00b\\x00c\\x00d\\x00"', ["vvv"])
+    # A wide8 gram is only required when the byte before it is known and
+    # outside the wide8 alphabet, because older indexes can miss the others.
+    # A 4-character wide string has no such gram, so it selects everything.
+    check_query(
+        ursadb, '"a\\x00b\\x00c\\x00d\\x00"', ["kot", "zzz", "yyy", "vvv", "qqq"]
+    )
     check_query(
         ursadb,
         "{61 (00|01) (62|63) (00|01) (63|62) (00|01) 64 00}",
