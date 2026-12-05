@@ -105,6 +105,9 @@ void NetworkService::handle_response(WorkerContext *wctx) {
     // The client may only learn about the result once the task's changes
     // are durable. If they can't be committed, report an error instead.
     // commit_task releases the task spec even when it throws, so keep the id.
+    if (!wctx->task.has_value()) {
+        throw std::runtime_error("response from a worker with no task");
+    }
     const uint64_t task_id = wctx->task->spec().id();
     try {
         commit_task(wctx);
