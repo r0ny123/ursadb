@@ -48,6 +48,12 @@ Response Response::select_iterator(
     return r;
 }
 
+void Response::mark_quarantined(const std::vector<std::string> &quarantined) {
+    if (!quarantined.empty()) {
+        content["result"]["quarantined_datasets"] = quarantined;
+    }
+}
+
 Response Response::ok() {
     Response r("ok");
     r.content["result"]["status"] = "ok";

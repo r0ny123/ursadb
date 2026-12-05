@@ -50,13 +50,17 @@ Response execute_command(const SelectCommand &cmd, Task *task,
         }
         task->change(
             DBChange(DbChangeType::NewIterator, meta_filename.get_filename()));
-        return Response::select_iterator(
+        auto response = Response::select_iterator(
             meta_filename.get_id(), writer.get_file_count(), stats.counters());
+        response.mark_quarantined(snap->get_quarantined_datasets());
+        return response;
     }
     InMemoryResultWriter writer;
     auto stats = snap->execute(cmd.get_query(), cmd.taints(), cmd.datasets(),
                                task, &writer);
-    return Response::select(writer.get(), stats.counters());
+    auto response = Response::select(writer.get(), stats.counters());
+    response.mark_quarantined(snap->get_quarantined_datasets());
+    return response;
 }
 
 Response execute_command(const IteratorPopCommand &cmd, Task *task,
@@ -67,7 +71,10 @@ Response execute_command(const IteratorPopCommand &cmd, Task *task,
     snap->read_iterator(task, cmd.get_iterator_id(), cmd.elements_to_pop(),
                         &out, &iterator_position, &total_files);
 
-    return Response::select_from_iterator(out, iterator_position, total_files);
+    auto response =
+        Response::select_from_iterator(out, iterator_position, total_files);
+    response.mark_quarantined(snap->get_quarantined_datasets());
+    return response;
 }
 
 Response execute_command(const IndexFromCommand &cmd, Task *task,

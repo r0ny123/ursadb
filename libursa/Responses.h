@@ -41,6 +41,8 @@ class Response {
     static Response select_from_iterator(const std::vector<std::string> &files,
                                          uint64_t iterator_position,
                                          uint64_t total_files);
+    // Lists the datasets a select could not search, if there are any.
+    void mark_quarantined(const std::vector<std::string> &quarantined);
     static Response ok();
     static Response config(std::unordered_map<std::string, uint64_t> values);
     static Response ping(const std::string &connection_id);
