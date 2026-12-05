@@ -99,6 +99,8 @@ class PosixRunWriter {
 
     PosixRunWriter(const PosixRunWriter &other) = delete;
     PosixRunWriter(PosixRunWriter &&other) = default;
+    // Never throws. Unflushed data is discarded and logged: callers must
+    // call flush() on the normal path to learn about write errors.
     ~PosixRunWriter();
 
     // Writes next FileId to the output stream.
@@ -107,7 +109,8 @@ class PosixRunWriter {
     // Writes run of FileIds without decompressing them.
     void write_raw(FileId base, uint8_t *start, const uint8_t *end);
 
-    // Flush buffered changes to the backing fd.
+    // Flush buffered changes to the backing fd. Retries short writes and
+    // throws std::system_error when the data can't be written.
     void flush();
 
     // How many bytes were written by this RunWriter object so far

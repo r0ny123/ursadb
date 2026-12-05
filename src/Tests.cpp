@@ -656,3 +656,13 @@ TEST_CASE("pread reports an incomplete read at EOF", "[durability][b2]") {
         file.pread(bytes, sizeof(bytes), 0);
     });
 }
+
+TEST_CASE("run writer reports a full disk without terminating",
+          "[durability][k2]") {
+    check_io_error_in_child([] {
+        RawFile file("/dev/full", O_WRONLY);
+        PosixRunWriter writer(file.get());
+        writer.write(0);
+        writer.flush();
+    });
+}

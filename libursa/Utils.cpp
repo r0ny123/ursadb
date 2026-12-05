@@ -2,10 +2,12 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <set>
+#include <system_error>
 
 #include "Json.h"
 #include "Version.h"
@@ -199,9 +201,8 @@ void RunWriter::write(FileId next) {
 
 PosixRunWriter::~PosixRunWriter() {
     if (!buffer_.empty()) {
-        // PosixRunWriter buffer not flushed, fatal error.
-        spdlog::error("PosixRunWriter not flushed before destructing");
-        std::terminate();
+        spdlog::error("PosixRunWriter destroyed with {} unflushed bytes",
+                      buffer_.size());
     }
 }
 
@@ -268,13 +269,22 @@ void PosixRunWriter::write_raw(FileId base, uint8_t *start,
 }
 
 void PosixRunWriter::flush() {
-    if (!buffer_.empty()) {
-        if (::write(fd_, buffer_.data(), buffer_.size()) !=
-            static_cast<int>(buffer_.size())) {
-            throw std::runtime_error("Failed to flush PosixRunWriter");
+    size_t written = 0;
+    while (written < buffer_.size()) {
+        const auto result =
+            ::write(fd_, buffer_.data() + written, buffer_.size() - written);
+        if (result < 0 && errno == EINTR) {
+            continue;
         }
-        buffer_.clear();
+        if (result <= 0) {
+            const int error = result == 0 ? EIO : errno;
+            buffer_.erase(buffer_.begin(), buffer_.begin() + written);
+            throw std::system_error(error, std::generic_category(),
+                                    "Failed to flush PosixRunWriter");
+        }
+        written += result;
     }
+    buffer_.clear();
 }
 
 uint64_t compress_run(const std::vector<FileId> &run, std::ostream &out) {
