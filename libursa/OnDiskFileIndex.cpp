@@ -3,8 +3,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <fstream>
+#include <vector>
 
+#include "Utils.h"
 #include "spdlog/spdlog.h"
 
 namespace {
@@ -28,7 +31,10 @@ void fsync_path(const fs::path &path) {
 // the files list, plus a final offset equal to the size of the files list.
 // A cache torn by a crash (or written by an older version without an atomic
 // rename) must never be trusted, because a short cache shifts file ids and
-// returns wrong file names. Returns true when the cache looks consistent.
+// returns wrong file names. A legacy cache can also have the right length
+// but a zeroed hole in the middle, so every offset is checked: they must
+// start at 0, strictly increase, and end exactly at the files list size.
+// Returns true when the cache is consistent.
 bool OnDiskFileIndex::namecache_is_valid() const {
     const fs::path cache_path = db_base / cache_fname;
     uint64_t cache_size = fs::file_size(cache_path);
@@ -37,11 +43,28 @@ bool OnDiskFileIndex::namecache_is_valid() const {
     }
     uint64_t files_size = fs::file_size(db_base / files_fname);
     RawFile cache(cache_path.string());
-    uint64_t first = 0;
-    uint64_t last = 0;
-    cache.pread(&first, sizeof(first), 0);
-    cache.pread(&last, sizeof(last), cache_size - sizeof(uint64_t));
-    return first == 0 && last == files_size;
+
+    // Read in chunks to bound memory use on very large datasets.
+    constexpr uint64_t kChunkEntries = 64 * 1024;
+    std::vector<uint64_t> chunk(kChunkEntries);
+    uint64_t total_entries = cache_size / sizeof(uint64_t);
+    uint64_t prev = 0;
+    for (uint64_t pos = 0; pos < total_entries; pos += kChunkEntries) {
+        uint64_t n = std::min(kChunkEntries, total_entries - pos);
+        cache.pread(chunk.data(), n * sizeof(uint64_t), pos * sizeof(uint64_t));
+        for (uint64_t i = 0; i < n; i++) {
+            uint64_t offset = chunk[i];
+            if (pos + i == 0) {
+                if (offset != 0) {
+                    return false;
+                }
+            } else if (offset <= prev) {
+                return false;
+            }
+            prev = offset;
+        }
+    }
+    return prev == files_size;
 }
 
 void OnDiskFileIndex::generate_namecache_file() {
@@ -50,7 +73,10 @@ void OnDiskFileIndex::generate_namecache_file() {
     // Write to a temporary file, fsync, then atomically rename, so a crash
     // never leaves a torn namecache under the final name.
     const fs::path final_path = db_base / cache_fname;
-    const fs::path tmp_path = db_base / (cache_fname + ".tmp");
+    // The temporary name is unique, so two regenerators never collide, and
+    // ends in the database name, so Trim treats a leftover as an orphan.
+    const fs::path tmp_path =
+        db_base / ("tmp." + random_hex_string(8) + "." + cache_fname);
 
     std::ofstream of;
     of.exceptions(std::ofstream::badbit | std::ofstream::failbit);
@@ -99,6 +125,9 @@ std::string OnDiskFileIndex::get_file_name(FileId fid) const {
     uint64_t ptrs[2];
     cache_file->pread(&ptrs, sizeof(ptrs), fid * sizeof(uint64_t));
 
+    if (ptrs[1] <= ptrs[0]) {
+        throw std::runtime_error("corrupted namecache: non-increasing offsets");
+    }
     uint64_t filename_start = ptrs[0];
     uint64_t filename_end = ptrs[1] - 1;
     uint64_t filename_length = filename_end - filename_start;

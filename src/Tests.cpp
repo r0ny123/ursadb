@@ -965,7 +965,11 @@ TEST_CASE("namecache is generated and resolves names", "[namecache]") {
     for (FileId i = 0; i < 3; i++) {
         REQUIRE(idx.get_file_name(i) == names[i]);
     }
-    REQUIRE_FALSE(fs::exists(dir / "namecache.files.set.x.tmp"));
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        // No temporary file is left behind after the rename.
+        REQUIRE(entry.path().filename().string().rfind("tmp.", 0) ==
+                std::string::npos);
+    }
     REQUIRE_THROWS(idx.get_file_name(3));
     fs::remove_all(dir);
 }
@@ -991,6 +995,48 @@ TEST_CASE("torn namecache is rebuilt, not trusted", "[namecache]") {
     for (FileId i = 0; i < 11; i++) {
         REQUIRE(idx.get_file_name(i) == names[i]);
     }
+    fs::remove_all(dir);
+}
+
+namespace {
+
+void zero_bytes(const fs::path &path, uint64_t from, uint64_t to) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(from);
+    std::string zeros(to - from, '\0');
+    f.write(zeros.data(), zeros.size());
+}
+
+}  // namespace
+
+TEST_CASE("namecache with a zeroed hole is rebuilt", "[namecache]") {
+    // A legacy cache written without an atomic rename can have the right
+    // length and the right first and last entries, but a zeroed middle page.
+    fs::path dir = make_test_dir("c9hole");
+    std::vector<std::string> names;
+    names.reserve(11);
+    for (int i = 0; i < 11; i++) {
+        names.push_back("/A/a" + std::to_string(i));
+    }
+    write_files_list(dir, "files.set.z", names);
+    { OnDiskFileIndex idx(dir, "files.set.z", "namecache.files.set.z"); }
+    zero_bytes(dir / "namecache.files.set.z", 16, 48);
+    OnDiskFileIndex idx(dir, "files.set.z", "namecache.files.set.z");
+    REQUIRE(idx.get_file_count() == 11);
+    for (FileId i = 0; i < 11; i++) {
+        REQUIRE(idx.get_file_name(i) == names[i]);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("namecache read rejects non-increasing offsets", "[namecache]") {
+    fs::path dir = make_test_dir("c9read");
+    write_files_list(dir, "files.set.w", {"/A/a0", "/A/a1", "/A/a2"});
+    OnDiskFileIndex idx(dir, "files.set.w", "namecache.files.set.w");
+    // Damage the cache after it was loaded and validated.
+    zero_bytes(dir / "namecache.files.set.w", 8, 16);
+    REQUIRE_THROWS_AS(idx.get_file_name(0), std::runtime_error);
+    REQUIRE(idx.get_file_name(2) == "/A/a2");
     fs::remove_all(dir);
 }
 
