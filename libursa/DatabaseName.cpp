@@ -1,8 +1,10 @@
 #include "DatabaseName.h"
 
 #include <cstring>
+#include <fstream>
 #include <utility>
 
+#include "Json.h"
 #include "Utils.h"
 #include "spdlog/spdlog.h"
 
@@ -119,4 +121,58 @@ std::set<std::string> find_other_databases(const fs::path &dir,
         }
     }
     return result;
+}
+
+// A database file is small. Anything bigger is not parsed, and kept.
+constexpr uintmax_t MAX_DB_FILE_SIZE = 16 * 1024 * 1024;
+
+// Whether `path` holds what Database::save writes. Errs on the side of true.
+static bool maybe_database_file(const fs::path &path) {
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec || size > MAX_DB_FILE_SIZE) {
+        return true;
+    }
+    std::ifstream in(path, std::ifstream::binary);
+    if (!in) {
+        return true;
+    }
+    // Indexes are binary, a database is JSON. Skip the former cheaply.
+    int first = in.peek();
+    while (first == ' ' || first == '\n' || first == '\r' || first == '\t') {
+        in.get();
+        first = in.peek();
+    }
+    if (first == std::char_traits<char>::eof()) {
+        return in.bad();
+    }
+    if (first != '{') {
+        return false;
+    }
+    try {
+        json parsed;
+        in >> parsed;
+        if (!parsed.is_object()) {
+            return false;
+        }
+        for (const char *key : {"datasets", "config", "version"}) {
+            if (parsed.find(key) == parsed.end()) {
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception &) {
+        return true;
+    }
+}
+
+bool is_safe_to_claim(const fs::path &dir, const std::string &fname) {
+    if (ends_with(fname, ".lock")) {
+        return false;
+    }
+    std::error_code ec;
+    if (fs::exists(dir / (fname + ".lock"), ec) || ec) {
+        return false;
+    }
+    return !maybe_database_file(dir / fname);
 }

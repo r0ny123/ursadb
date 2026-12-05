@@ -1687,6 +1687,49 @@ TEST_CASE("trim never claims another database's files", "[trim]") {
     fs::remove_all(dir);
 }
 
+TEST_CASE("trim keeps files that may be databases", "[trim]") {
+    fs::path dir = make_test_dir("trim_guard");
+    const std::string db = "db.ursa";
+    // (a) a database named like a dataset, with and without a lock file.
+    Database::create((dir / "set.abcdef01.db.ursa").string());
+    Database::create((dir / "set.abcdef03.db.ursa").string());
+    fs::remove(dir / "set.abcdef01.db.ursa.lock");
+    fs::remove(dir / "set.abcdef03.db.ursa.lock");
+    { Database opened((dir / "set.abcdef03.db.ursa").string()); }
+    REQUIRE(fs::exists(dir / "set.abcdef03.db.ursa.lock"));
+    REQUIRE(classify_db_file("set.abcdef01.db.ursa", db) == DbFileKind::Owned);
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.abcdef01.db.ursa"));
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.abcdef03.db.ursa"));
+
+    // (b) a database named "lock": other databases' locks are not claimed.
+    std::ofstream(dir / "set.abcdef02").flush();
+    std::ofstream(dir / "set.abcdef02.lock").flush();
+    REQUIRE(classify_db_file("set.abcdef02.lock", "lock") == DbFileKind::Owned);
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.abcdef02.lock"));
+
+    // Real orphans are still claimed: binary, empty, or other JSON.
+    std::ofstream(dir / "gram3.set.11111111.db.ursa") << "binary\x01\x02";
+    std::ofstream(dir / "set.22222222.db.ursa").flush();
+    std::ofstream(dir / "set.33333333.db.ursa")
+        << " {\"files\": [], \"indices\": []}";
+    for (const char *name : {"gram3.set.11111111.db.ursa",
+                             "set.22222222.db.ursa", "set.33333333.db.ursa"}) {
+        INFO(name);
+        REQUIRE(is_safe_to_claim(dir, name));
+    }
+
+    // A lock file next to it protects any file, whatever its contents.
+    std::ofstream(dir / "set.55555555.db.ursa") << "binary";
+    REQUIRE(is_safe_to_claim(dir, "set.55555555.db.ursa"));
+    std::ofstream(dir / "set.55555555.db.ursa.lock").flush();
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.55555555.db.ursa"));
+
+    // Unparseable JSON-looking files are kept.
+    std::ofstream(dir / "set.44444444.db.ursa") << "{\"datasets\": [";
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.44444444.db.ursa"));
+    fs::remove_all(dir);
+}
+
 namespace {
 
 std::set<std::string> files_in(const fs::path &dir) {
