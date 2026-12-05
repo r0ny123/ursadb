@@ -741,3 +741,14 @@ TEST_CASE("open skips a broken dataset and keeps its manifest entry",
     Database repaired(path);
     CHECK(repaired.working_sets().size() == 2);
 }
+
+TEST_CASE("upgrade preserves supported configuration", "[durability][b15]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    std::ofstream(path) << R"({"datasets":[],"config":{"database_workers":8,
+                               "max_mem_size":2147483648}})";
+    migrate_version(path.string());
+    Database db(path);
+    CHECK(db.config().get(ConfigKey::database_workers()) == 8);
+    CHECK(db.config().get_raw().count("max_mem_size") == 0);
+}

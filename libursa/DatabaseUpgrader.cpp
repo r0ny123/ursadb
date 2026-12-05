@@ -45,7 +45,7 @@ void upgrade_v1_0_0(json *dbjson) {
     json &db = *dbjson;
     db["version"] = "1.3.2";
 
-    if (db.find("config") != db.end()) {
+    if (db.find("config") == db.end()) {
         db["config"] = std::map<std::string, std::string>();
     }
 
