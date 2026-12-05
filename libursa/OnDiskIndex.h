@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Core.h"
@@ -73,7 +74,7 @@ struct IndexMergeHelper {
                      std::vector<uint64_t> &&run_offset_cache)
         : index(index),
           file_count(file_count),
-          run_offset_cache(run_offset_cache) {}
+          run_offset_cache(std::move(run_offset_cache)) {}
     IndexMergeHelper(const IndexMergeHelper &) = delete;
     IndexMergeHelper(IndexMergeHelper &&) = default;
 
