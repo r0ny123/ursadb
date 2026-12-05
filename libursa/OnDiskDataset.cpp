@@ -44,7 +44,16 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
                                 "Failed to open dataset metadata: " + name);
     }
     json j;
-    in >> j;
+    try {
+        in >> j;
+    } catch (const json::exception &) {
+        // A read error shows up as a parse error, but it isn't corruption.
+        if (in.bad()) {
+            throw std::system_error(EIO, std::generic_category(),
+                                    "Failed to read dataset metadata: " + name);
+        }
+        throw;
+    }
 
     for (const std::string &index_fname : j["indices"]) {
         indices.emplace_back(db_base / index_fname);

@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <random>
@@ -380,12 +381,25 @@ void write_file_atomically(const fs::path &target, std::string_view contents) {
     const fs::path tmp = dir / ("tmp-" + random_hex_string(8) + "-" +
                                 target.filename().string());
 
+    // Open the directory before the rename, so running out of descriptors
+    // fails while the caller can still roll back.
+    int dir_fd;
+    do {
+        dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + dir.string());
+    }
+
     int fd;
     do {
         fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        throw std::system_error(errno, std::generic_category(),
+        const int error = errno;
+        ::close(dir_fd);
+        throw std::system_error(error, std::generic_category(),
                                 "Failed to create " + tmp.string());
     }
 
@@ -424,20 +438,22 @@ void write_file_atomically(const fs::path &target, std::string_view contents) {
             ::close(fd);
         }
         ::unlink(tmp.c_str());
+        ::close(dir_fd);
         throw;
     }
 
     // The new contents are already live, so the caller can't roll back
     // anymore. If the rename can't be made durable, the state of the page
     // cache is unknown and only a restart from disk is consistent.
-    try {
-        fsync_path(dir);
-    } catch (const std::exception &e) {
+    if (::fsync(dir_fd) != 0) {
+        const int error = errno;
+        ::close(dir_fd);
         spdlog::critical("{} was replaced but can't be made durable: {}",
-                         target.string(), e.what());
-        spdlog::shutdown();
+                         target.string(), std::strerror(error));
+        spdlog::default_logger()->flush();
         std::abort();
     }
+    ::close(dir_fd);
 }
 
 std::string bin_str_to_hex(const std::string &str) {

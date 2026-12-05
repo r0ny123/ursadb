@@ -67,11 +67,13 @@ void OnDiskFileIndex::for_each_filename(
                                 "Failed to open " + files_fname);
     }
 
-    while (!inf.eof()) {
-        std::getline(inf, filename);
-
+    while (std::getline(inf, filename)) {
         if (!filename.empty()) {
             cb(filename);
         }
+    }
+    if (inf.bad()) {
+        throw std::system_error(EIO, std::generic_category(),
+                                "Failed to read " + files_fname);
     }
 }
