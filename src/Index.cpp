@@ -1,9 +1,12 @@
 #include <unistd.h>
 
+#include <algorithm>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <set>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 // required for GCC:
@@ -96,6 +99,24 @@ std::vector<std::string> collect_file_paths(const std::string &path) {
     return ret;
 }
 
+// Parses a positive count given on the command line, like `-w 4`.
+std::optional<uint64_t> parse_count(const char *text) {
+    uint64_t value = 0;
+    size_t used = 0;
+    try {
+        value = std::stoull(text, &used);
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+    // stoull skips leading spaces and accepts a sign, so " -1" would
+    // wrap around: only plain digits are a count.
+    if (text[0] < '0' || text[0] > '9' || used != std::string(text).size() ||
+        value == 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
 void print_usage(const std::string &exec_name) {
     // clang-format off
     fmt::print(stderr, "Usage: {} [option] /path/to/database /path/to/index\n", exec_name);
@@ -126,19 +147,33 @@ int main(int argc, char *argv[]) {
     std::string arg_samples_path;
 
     int c;
-    while ((c = getopt(argc, argv, "w:t:i:b:")) != -1) {
+    std::optional<uint64_t> count;
+    while ((c = getopt(argc, argv, "hw:t:i:b:")) != -1) {
         switch (c) {
             case 'b':
-                arg_batch_size = atoi(optarg);
+                count = parse_count(optarg);
+                if (!count) {
+                    spdlog::error("Batch size must be a positive number.");
+                    return 1;
+                }
+                arg_batch_size = *count;
                 break;
             case 'w':
-                arg_workers = atoi(optarg);
+                count = parse_count(optarg);
+                if (!count) {
+                    spdlog::error("Worker count must be a positive number.");
+                    return 1;
+                }
+                arg_workers = *count;
                 break;
             case 't':
                 arg_tags.insert(optarg);
                 break;
             case 'i':
-                // TODO: validate index types here
+                if (!index_type_from_string(optarg)) {
+                    spdlog::error("Unknown index type: {}", optarg);
+                    return 1;
+                }
                 arg_types.insert(optarg);
                 break;
             case 'h':
@@ -181,11 +216,17 @@ int main(int argc, char *argv[]) {
         taints.insert(arg_tag);
     }
 
+    std::error_code dir_error;
+    if (!fs::is_directory(arg_samples_path, dir_error)) {
+        spdlog::error("Not a directory: {}", arg_samples_path);
+        return 1;
+    }
+
     spdlog::info("UrsaDB v{}", get_version_string());
     fix_rlimit();
-    migrate_version(arg_db_path);
 
     try {
+        migrate_version(arg_db_path);
         auto db_lock = std::shared_ptr<LockBox<Database>>(
             new LockBox<Database>(std::move(Database(arg_db_path))));
 
@@ -194,18 +235,15 @@ int main(int argc, char *argv[]) {
         sort(found_sample_paths.begin(), found_sample_paths.end());
         spdlog::info("found {} files to index", found_sample_paths.size());
 
+        // Count with indexes, so a batch never steps past the end.
         std::vector<std::vector<std::string>> batches;
-        std::vector<std::string>::iterator batch_start;
-        for (batch_start = found_sample_paths.begin();
-             batch_start < found_sample_paths.end();
-             batch_start += arg_batch_size) {
-            auto batch_end = batch_start + arg_batch_size;
-            if (batch_end > found_sample_paths.end()) {
-                batch_end = found_sample_paths.end();
-            }
-            std::vector<std::string> batch;
-            copy(batch_start, batch_end, std::back_inserter(batch));
-            batches.push_back(batch);
+        for (size_t start = 0; start < found_sample_paths.size();
+             start += arg_batch_size) {
+            size_t end = std::min<uint64_t>(found_sample_paths.size() - start,
+                                            arg_batch_size) +
+                         start;
+            batches.emplace_back(found_sample_paths.begin() + start,
+                                 found_sample_paths.begin() + end);
         }
         spdlog::info("prepared {} batches to process", batches.size());
 
@@ -233,19 +271,19 @@ int main(int argc, char *argv[]) {
             threads.push_back(std::thread([&job_queue_lock,
                                            &result_queue_lock]() {
                 while (true) {
-                    Job *job = [&job_queue_lock]() {
+                    std::optional<Job> job = [&job_queue_lock]() {
                         auto job_queue = job_queue_lock.acquire();
 
                         if (job_queue->empty()) {
-                            return static_cast<Job *>(nullptr);
+                            return std::optional<Job>();
                         }
 
-                        auto job = job_queue->front();
+                        std::optional<Job> next(std::move(job_queue->front()));
                         job_queue->pop();
-                        return new Job(job);
+                        return next;
                     }();
 
-                    if (job == nullptr) {
+                    if (!job) {
                         // case: thread pool is empty
                         // ASSUMPTION: the queue is pre-filled before spawning
                         // workers, so the queue size only decreases. therefore,
@@ -256,7 +294,7 @@ int main(int argc, char *argv[]) {
                     }
 
                     // case: we  have a job
-                    auto [snap, task, resp] = process_job(*job);
+                    auto [snap, task, resp] = process_job(std::move(*job));
                     spdlog::info("RESP: {}", resp.to_string());
 
                     uint64_t task_ms =

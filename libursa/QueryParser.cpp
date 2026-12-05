@@ -363,10 +363,12 @@ QString transform_qstring(const parse_tree::node &n) {
         } else {
             result.emplace_back(
                 std::move(QToken::single(transform_char(*atom))));
+        }
 
-            if (n.is<wide_plaintext>()) {
-                result.emplace_back(std::move(QToken::single('\0')));
-            }
+        // In a wide string every character is followed by a NUL byte, and
+        // that includes characters written as hex escapes, like \x41.
+        if (n.is<wide_plaintext>()) {
+            result.emplace_back(std::move(QToken::single('\0')));
         }
 
         wildcard_ticks--;
@@ -560,7 +562,7 @@ Command transform_command(const parse_tree::node &n) {
                 continue;
             }
             if (n.children[mod]->is<index_type_list>()) {
-                types = transform_index_types(*n.children[1]);
+                types = transform_index_types(*n.children[mod]);
                 continue;
             }
             if (n.children[mod]->is<with_taints_token>()) {
