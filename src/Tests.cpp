@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -731,11 +732,14 @@ TEST_CASE("open skips a broken dataset and keeps its manifest entry",
     std::ofstream(path) << manifest;
     std::ofstream(tmp.path / bad) << "{";
 
-    Database db(path);
-    REQUIRE(db.working_sets().size() == 1);
-    CHECK(db.working_sets().front()->get_name() == good);
-    db.save();
-    CHECK(fs::is_regular_file(tmp.path / bad));
+    {
+        // Only one Database may hold the file lock, so close it first.
+        Database db(path);
+        REQUIRE(db.working_sets().size() == 1);
+        CHECK(db.working_sets().front()->get_name() == good);
+        db.save();
+        CHECK(fs::is_regular_file(tmp.path / bad));
+    }
 
     std::ofstream(tmp.path / "files.bad") << "/repaired-sample\n";
     store_dataset(tmp.path, bad, {}, "files.bad", std::nullopt, {});
@@ -814,7 +818,9 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
     const auto path = tmp.path / "db.ursa";
     const auto saved_path = tmp.path / "saved.ursa";
     Database::create(path);
-    Database db(path);
+    // Reopening needs the first handle closed (it holds the file lock).
+    std::optional<Database> holder(std::in_place, path);
+    Database &db = *holder;
 
     SECTION("manifest replacement fails") {
         const auto key = ConfigKey::database_workers();
@@ -834,6 +840,7 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
         db.commit_task(*db.allocate_task(),
                        {{DbChangeType::ConfigChange, key.key(),
                          std::to_string(original + 1)}});
+        holder.reset();
         Database reopened(path);
         CHECK(reopened.config().get(key) == original + 1);
     }
@@ -852,6 +859,7 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
         std::set<DatabaseSnapshot *> snapshots;
         db.collect_garbage(snapshots);
         CHECK(fs::is_regular_file(tmp.path / dataset));
+        holder.reset();
         Database reopened(path);
         CHECK(reopened.working_sets().size() == 1);
     }
@@ -875,6 +883,7 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
 
         fs::remove(path);
         fs::rename(saved_path, path);
+        holder.reset();
         Database reopened(path);
         CHECK(reopened.get_iterators().count(meta.get_id()) == 1);
     }
