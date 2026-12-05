@@ -24,11 +24,11 @@ def test_no_oom(ursadb: UrsadbTestContext) -> None:
 
 @pytest.mark.parametrize(
     "ursadb",
-    [UrsadbConfig(rlimit_ram=1 * 1024 * 1024 * 1024)],
+    [UrsadbConfig(rlimit_ram=512 * 1024 * 1024)],
     indirect=["ursadb"],
 )
 def test_oom_no_crash(ursadb: UrsadbTestContext) -> None:
-    """ 1GiB is not enough for indexing and compacting """
+    """ 512MiB is not enough for indexing and compacting """
     store_files(ursadb, "gram3", {"file1name": b"file1data"}, expect_error=True)
     store_files(ursadb, "gram3", {"file2name": b"file2data"}, expect_error=True)
 
