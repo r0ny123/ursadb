@@ -49,7 +49,17 @@ void Database::load_from_disk() {
     }
 
     for (const std::string dataset_fname : db_json["datasets"]) {
-        load_dataset(dataset_fname);
+        try {
+            load_dataset(dataset_fname);
+            continue;
+        } catch (const std::runtime_error &e) {
+            spdlog::error("Quarantined dataset {}: {}", dataset_fname,
+                          e.what());
+        } catch (const json::exception &e) {
+            spdlog::error("Quarantined dataset {}: {}", dataset_fname,
+                          e.what());
+        }
+        quarantined_datasets.push_back(dataset_fname);
     }
 
     for (const auto &iterator : db_json["iterators"].items()) {
@@ -108,7 +118,7 @@ void Database::save() {
     db_file.open(db_base / tmp_db_name, std::ofstream::binary);
 
     json db_json;
-    std::vector<std::string> dataset_names;
+    auto dataset_names = quarantined_datasets;
     for (const auto *ds : working_datasets) {
         dataset_names.push_back(ds->get_name());
     }

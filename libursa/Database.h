@@ -18,6 +18,7 @@ class Database {
     std::map<std::string, OnDiskIterator> iterators;
     std::vector<OnDiskDataset *> working_datasets;
     std::vector<std::unique_ptr<OnDiskDataset>> loaded_datasets;
+    std::vector<std::string> quarantined_datasets;
     DatabaseConfig config_;
 
     uint64_t last_task_id;
@@ -58,6 +59,9 @@ class Database {
     }
     const std::vector<std::unique_ptr<OnDiskDataset>> &loaded_sets() const {
         return loaded_datasets;
+    }
+    bool has_quarantined_datasets() const {
+        return !quarantined_datasets.empty();
     }
 
     const std::map<std::string, OnDiskIterator> &get_iterators() const {

@@ -710,3 +710,34 @@ TEST_CASE("opening an index checks its footer", "[durability][b4]") {
         REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("footer"));
     }
 }
+
+TEST_CASE("open skips a broken dataset and keeps its manifest entry",
+          "[durability][b13]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    const std::string good = "set.good.db.ursa";
+    const std::string bad = "set.bad.db.ursa";
+    Database::create(path);
+    {
+        Database db(path);
+        std::ofstream(tmp.path / "files.good") << "/sample\n";
+        store_dataset(tmp.path, good, {}, "files.good", std::nullopt, {});
+        db.commit_task(*db.allocate_task(), {{DbChangeType::Insert, good}});
+    }
+    json manifest;
+    std::ifstream(path) >> manifest;
+    manifest["datasets"].insert(manifest["datasets"].begin(), bad);
+    std::ofstream(path) << manifest;
+    std::ofstream(tmp.path / bad) << "{";
+
+    Database db(path);
+    REQUIRE(db.working_sets().size() == 1);
+    CHECK(db.working_sets().front()->get_name() == good);
+    db.save();
+    CHECK(fs::is_regular_file(tmp.path / bad));
+
+    std::ofstream(tmp.path / "files.bad") << "/repaired-sample\n";
+    store_dataset(tmp.path, bad, {}, "files.bad", std::nullopt, {});
+    Database repaired(path);
+    CHECK(repaired.working_sets().size() == 2);
+}
