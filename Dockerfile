@@ -5,9 +5,9 @@ RUN apt update && apt install -y gcc g++ libzmq3-dev cmake build-essential git
 RUN mkdir src && mkdir src/build
 COPY . src/
 WORKDIR /src/build
-RUN cmake -D CMAKE_BUILD_TYPE=Release .. && make -j$(nproc)
+RUN cmake -D CMAKE_POLICY_VERSION_MINIMUM=3.5 -D CMAKE_BUILD_TYPE=Release .. && make -j$(nproc)
 
-FROM debian:bullseye
+FROM debian:bookworm
 
 COPY --from=build /src/build/ursadb /usr/bin/ursadb
 COPY --from=build /src/build/ursadb_new /usr/bin/ursadb_new
