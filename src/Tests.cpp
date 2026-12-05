@@ -1613,8 +1613,9 @@ TEST_CASE("trim classifies every file ursadb creates", "[trim]") {
          {"set.0123abcd.db.ursa", "gram3.set.0123abcd.db.ursa",
           "text4.set.0123abcd.db.ursa", "hash4.set.0123abcd.db.ursa",
           "wide8.set.0123abcd.db.ursa", "files.set.0123abcd.db.ursa",
-          "namecache.files.set.0123abcd.db.ursa", "iterator.0123abcd.db.ursa",
-          "itermeta.0123abcd.db.ursa", "tmp.0123abcd.db.ursa",
+          "namecache.files.set.0123abcd.db.ursa", "sizes.set.0123abcd.db.ursa",
+          "iterator.0123abcd.db.ursa", "itermeta.0123abcd.db.ursa",
+          "tmp.0123abcd.db.ursa",
           "tmp.0123abcd.namecache.files.set.11112222.db.ursa",
           "tmp.0123abcd.set.11112222.db.ursa", "tmp-0123abcd-db.ursa",
           "tmp-0123abcd-itermeta.11112222.db.ursa"}) {
@@ -1626,9 +1627,10 @@ TEST_CASE("trim classifies every file ursadb creates", "[trim]") {
           "gram3.set.0123abcd.x.db.ursa", "tmp.0123abcd.x.db.ursa",
           "tmp-0123abcd-x.db.ursa", "set.0123abcd.other.ursa",
           "set.0123ABCD.db.ursa", "set.0123abc.db.ursa",
-          "gram3.0123abcd.db.ursa", "tmp-xyz-db.ursa", "tmp-0123abcd.db.ursa",
-          "db.ursa.bak", "temp.0123abcd.ursa", "xdb.ursa",
-          "tmp.0123abcd.x.ursa"}) {
+          "gram3.0123abcd.db.ursa", "sizes.0123abcd.db.ursa",
+          "sizes.set.0123abcd.x.db.ursa", "tmp-xyz-db.ursa",
+          "tmp-0123abcd.db.ursa", "db.ursa.bak", "temp.0123abcd.ursa",
+          "xdb.ursa", "tmp.0123abcd.x.ursa"}) {
         INFO(name);
         REQUIRE(classify_db_file(name, db) == DbFileKind::Foreign);
     }

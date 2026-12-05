@@ -321,7 +321,8 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
                    const std::set<std::string> &index_names,
                    const std::string &fname_list,
                    std::optional<std::string_view> fname_cache,
-                   const std::set<std::string> &taints) {
+                   const std::set<std::string> &taints,
+                   std::optional<std::string_view> fname_sizes) {
     json dataset;
     json j_indices(index_names);
 
@@ -331,6 +332,9 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
 
     if (fname_cache) {
         dataset["filename_cache"] = std::string(*fname_cache);
+    }
+    if (fname_sizes) {
+        dataset["filesizes"] = std::string(*fname_sizes);
     }
 
     std::stringstream out;
@@ -343,6 +347,11 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
     fsync_path(db_base / fname_list);
     if (fname_cache && fs::exists(db_base / std::string(*fname_cache))) {
         fsync_path(db_base / std::string(*fname_cache));
+    }
+    // A size file that went missing is tolerated when the dataset is loaded
+    // (all sizes become unknown), so it is tolerated here as well.
+    if (fname_sizes && fs::exists(db_base / std::string(*fname_sizes))) {
+        fsync_path(db_base / std::string(*fname_sizes));
     }
 
     write_file_atomically(db_base / fname, out.str());

@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "BitmapIndexBuilder.h"
+#include "FileSizes.h"
 #include "FlatIndexBuilder.h"
 #include "Json.h"
 #include "MemMap.h"
@@ -17,7 +18,7 @@ DatasetBuilder::DatasetBuilder(BuilderType builder_type,
     clear();
 }
 
-FileId DatasetBuilder::register_fname(const std::string &fname) {
+FileId DatasetBuilder::register_fname(const std::string &fname, uint64_t size) {
     if (fname.find('\n') != std::string::npos ||
         fname.find('\r') != std::string::npos) {
         throw std::runtime_error(
@@ -26,6 +27,7 @@ FileId DatasetBuilder::register_fname(const std::string &fname) {
 
     auto new_id = static_cast<FileId>(fids.size());
     fids.push_back(fname);
+    sizes.push_back(size);
     return new_id;
 }
 
@@ -50,9 +52,12 @@ void DatasetBuilder::save(const fs::path &db_base, const std::string &fname) {
     }
     of.flush();
 
+    std::string fname_sizes = "sizes." + fname;
+    FileSizes::write(db_base / fname_sizes, sizes);
+
     std::set<std::string> taints;
-    store_dataset(db_base, fname, index_names, fname_list, std::nullopt,
-                  taints);
+    store_dataset(db_base, fname, index_names, fname_list, std::nullopt, taints,
+                  fname_sizes);
 }
 
 void DatasetBuilder::force_registered(const std::string &filepath) {
@@ -62,7 +67,7 @@ void DatasetBuilder::force_registered(const std::string &filepath) {
         }
     }
 
-    register_fname(filepath);
+    register_fname(filepath, FileSizes::UNKNOWN);
 }
 
 void DatasetBuilder::index(const std::string &filepath) {
@@ -73,7 +78,9 @@ void DatasetBuilder::index(const std::string &filepath) {
 
     MemMap in(filepath);
 
-    FileId fid = register_fname(filepath);
+    // The size comes from the same mapping the ngrams are generated from,
+    // so it is the length of exactly the bytes that get indexed.
+    FileId fid = register_fname(filepath, in.size());
 
     for (auto &ndx : indices) {
         ndx->add_file(fid, in.data(), in.size());
@@ -90,6 +97,7 @@ bool DatasetBuilder::can_still_add(uint64_t bytes) const {
 void DatasetBuilder::clear() {
     indices.clear();
     fids.clear();
+    sizes.clear();
 
     for (const auto &index_type : index_types) {
         if (builder_type == BuilderType::FLAT) {

@@ -26,9 +26,12 @@ class DatasetBuilder {
     std::vector<IndexType> index_types;
 
     std::vector<std::string> fids;
+    // Byte length of every registered file, in FileId order. This is the
+    // length of the bytes that were actually indexed, not a separate stat.
+    std::vector<uint64_t> sizes;
     std::vector<std::unique_ptr<IndexBuilder>> indices;
 
-    FileId register_fname(const std::string &fname);
+    FileId register_fname(const std::string &fname, uint64_t size);
 };
 
 class invalid_filename_error : public std::runtime_error {

@@ -1,5 +1,6 @@
 #include "OnDiskDataset.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fstream>
@@ -18,8 +19,8 @@ void OnDiskDataset::save() {
         index_names.insert(name.get_fname());
     }
 
-    store_dataset(db_base, name, index_names, files_index->get_files_fname(),
-                  files_index->get_cache_fname(), taints);
+    store_dataset(db_base, name, index_names, get_files_fname(),
+                  get_fname_cache_fname(), taints, sizes_fname);
     spdlog::info("SAVE: {}", name);
 }
 
@@ -83,6 +84,18 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
     }
     files_index.emplace(db_base, files_fname, cache_fname);
 
+    if (j.count("filesizes") > 0) {
+        sizes_fname = j["filesizes"].get<std::string>();
+        // Sizes only ever narrow a result, so a size file that is missing
+        // or damaged costs speed, not correctness: carry on without it.
+        try {
+            sizes.emplace(db_base / *sizes_fname,
+                          files_index->get_file_count());
+        } catch (const std::exception &e) {
+            spdlog::error("Ignoring file sizes of {}: {}", name, e.what());
+        }
+    }
+
     if (needs_save) {
         save();
     }
@@ -116,7 +129,40 @@ QueryResult OnDiskDataset::query(const Query &query,
                 }
             }
         },
-        counters);
+        counters,
+        [this](const SizeBound &bound, QueryResult *result) {
+            filter_by_size(bound, result);
+        });
+}
+
+void OnDiskDataset::filter_by_size(const SizeBound &bound,
+                                   QueryResult *result) const {
+    if (!sizes) {
+        return;
+    }
+    auto keep = [this, &bound](FileId fid) {
+        uint64_t size = sizes->get(fid);
+        return size == FileSizes::UNKNOWN || bound.accepts(size);
+    };
+    std::vector<FileId> kept;
+    if (result->is_everything()) {
+        auto file_count = static_cast<FileId>(get_file_count());
+        for (FileId fid = 0; fid < file_count; fid++) {
+            if (keep(fid)) {
+                kept.push_back(fid);
+            }
+        }
+        if (kept.size() == file_count) {
+            return;
+        }
+    } else {
+        for (FileId fid : result->vector().decompressed()) {
+            if (keep(fid)) {
+                kept.push_back(fid);
+            }
+        }
+    }
+    *result = QueryResult(SortedRun(std::move(kept)));
 }
 
 std::set<IndexType> OnDiskDataset::index_types() const {
@@ -171,7 +217,7 @@ void OnDiskDataset::merge(const fs::path &db_base, const std::string &outname,
 void OnDiskDataset::remove_files(const fs::path &db_base,
                                  const std::string &name) {
     std::vector<std::string> fnames{name, "files." + name,
-                                    "namecache.files." + name};
+                                    "namecache.files." + name, "sizes." + name};
     for (auto type : {IndexType::GRAM3, IndexType::TEXT4, IndexType::HASH4,
                       IndexType::WIDE8}) {
         fnames.push_back(get_index_type_name(type) + "." + name);
@@ -260,8 +306,30 @@ void OnDiskDataset::merge_files(
     }
     of.flush();
 
+    // File ids of the merged dataset are the ids of the inputs, one input
+    // after another, and the sizes are laid out the same way. An input
+    // without sizes contributes unknowns. If no input has sizes, the result
+    // has none either.
+    std::optional<std::string> fname_sizes;
+    if (std::any_of(datasets.begin(), datasets.end(),
+                    [](const auto *ds) { return ds->has_file_sizes(); })) {
+        uint64_t total_files = 0;
+        for (const OnDiskDataset *ds : datasets) {
+            total_files += ds->get_file_count();
+        }
+        fname_sizes = "sizes." + outname;
+        FileSizes::Writer writer(db_base / *fname_sizes, total_files);
+        for (const OnDiskDataset *ds : datasets) {
+            auto file_count = static_cast<FileId>(ds->get_file_count());
+            for (FileId fid = 0; fid < file_count; fid++) {
+                writer.append(ds->get_file_size(fid));
+            }
+        }
+        writer.finish();
+    }
+
     store_dataset(db_base, outname, index_names, fname_list, std::nullopt,
-                  datasets[0]->get_taints());
+                  datasets[0]->get_taints(), fname_sizes);
 
     spdlog::debug("Merge finished successfully.");
 }
@@ -289,6 +357,7 @@ void OnDiskDataset::drop() {
 
     // deallocate objects to close FDs
     indices.clear();
+    sizes.reset();
 
     for (auto &idx_name : idx_names) {
         drop_file(idx_name);
@@ -296,6 +365,9 @@ void OnDiskDataset::drop() {
 
     drop_file(files_index->get_files_fname());
     drop_file(files_index->get_cache_fname());
+    if (sizes_fname) {
+        drop_file(*sizes_fname);
+    }
     drop_file(get_name());
 }
 

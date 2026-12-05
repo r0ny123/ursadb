@@ -24,6 +24,8 @@ add_library(
     DatasetBuilder.h
     ExclusiveFile.cpp
     ExclusiveFile.h
+    FileSizes.cpp
+    FileSizes.h
     FlatIndexBuilder.cpp
     FlatIndexBuilder.h
     IndexBuilder.h

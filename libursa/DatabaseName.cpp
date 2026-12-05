@@ -40,15 +40,16 @@ static bool is_id(const std::string &str) {
 
 // Whether `stem` (a file name minus ".<db name>") has one of the shapes
 // ursadb gives database files: "<set|iterator|itermeta>.<id>" or
-// "<files|namecache.files|gram3|text4|hash4|wide8>.set.<id>".
+// "<files|namecache.files|sizes|gram3|text4|hash4|wide8>.set.<id>".
 static bool is_db_file_stem(const std::string &stem) {
     for (const char *type : {"set.", "iterator.", "itermeta."}) {
         if (starts_with(stem, type) && is_id(stem.substr(strlen(type)))) {
             return true;
         }
     }
-    for (const char *kind : {"files.set.", "namecache.files.set.", "gram3.set.",
-                             "text4.set.", "hash4.set.", "wide8.set."}) {
+    for (const char *kind :
+         {"files.set.", "namecache.files.set.", "sizes.set.", "gram3.set.",
+          "text4.set.", "hash4.set.", "wide8.set."}) {
         if (starts_with(stem, kind) && is_id(stem.substr(strlen(kind)))) {
             return true;
         }

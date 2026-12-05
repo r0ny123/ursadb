@@ -40,9 +40,19 @@ Query::Query(uint32_t count, std::vector<Query> &&queries)
 Query::Query(QString &&qstr)
     : type(QueryType::PRIMITIVE), count(0), value(std::move(qstr)) {}
 
+Query::Query(SizeBound bound)
+    : type(QueryType::FILESIZE), count(0), size_bound(bound) {}
+
+const SizeBound &Query::as_size_bound() const {
+    if (type != QueryType::FILESIZE) {
+        throw std::runtime_error("This query isn\'t a file size bound.");
+    }
+    return size_bound;
+}
+
 bool Query::operator==(const Query &other) const {
     return type == other.type && value == other.value &&
-           queries == other.queries;
+           queries == other.queries && size_bound == other.size_bound;
 }
 
 std::ostream &operator<<(std::ostream &os, const Query &query) {
@@ -68,6 +78,17 @@ std::ostream &operator<<(std::ostream &os, const Query &query) {
         os << ")";
     } else if (type == QueryType::PRIMITIVE) {
         os << query.as_string_repr();
+    } else if (type == QueryType::FILESIZE) {
+        const SizeBound &bound = query.as_size_bound();
+        const char *op = "<";
+        if (bound.op == SizeOp::LE) {
+            op = "<=";
+        } else if (bound.op == SizeOp::GT) {
+            op = ">";
+        } else if (bound.op == SizeOp::GE) {
+            op = ">=";
+        }
+        os << "filesize" << op << bound.value;
     } else {
         throw std::runtime_error("Unknown query type.");
     }
@@ -121,6 +142,10 @@ Query q_or(std::vector<Query> &&queries) {
 
 Query q_min_of(uint32_t count, std::vector<Query> &&queries) {
     return Query(count, std::move(queries));
+}
+
+Query q_filesize(SizeOp op, uint64_t value) {
+    return Query(SizeBound{op, value});
 }
 
 // Returns a subset of a given QToken, with values accepted by TokenValidator.
@@ -200,6 +225,10 @@ Query plan_qstring(const std::unordered_set<IndexType> &types_to_query,
 // To actually do the query, we need to convert generic strings to n-grams.
 // This is done using plan_qstring, everything else is copied unchanged.
 Query Query::plan(const std::unordered_set<IndexType> &types_to_query) const {
+    if (type == QueryType::FILESIZE) {
+        // A size bound doesn't depend on the indexes.
+        return Query(size_bound);
+    }
     if (type != QueryType::PRIMITIVE) {
         std::vector<Query> plans;
         for (const auto &query : queries) {
@@ -235,11 +264,20 @@ void Query::prefetch(int from_index, int howmany, bool only_last,
 }
 
 QueryResult Query::run(const QueryPrimitive &primitive,
-                       const PrefetchFunc &prefetcher,
-                       QueryCounters *counters) const {
+                       const PrefetchFunc &prefetcher, QueryCounters *counters,
+                       const SizeFilter &size_filter) const {
     // Case: primitive query - just return results for a given ngram.
     if (type == QueryType::PRIMITIVE) {
         return primitive(ngram, counters);
+    }
+    // Case: size bound on its own (for example under OR). Every file that
+    // may satisfy it.
+    if (type == QueryType::FILESIZE) {
+        auto result = QueryResult::everything();
+        if (size_filter) {
+            size_filter(size_bound, &result);
+        }
+        return result;
     }
 
     constexpr int PRETECTH_RANGE = 3;
@@ -251,10 +289,27 @@ QueryResult Query::run(const QueryPrimitive &primitive,
         for (int i = 0; i < queries.size(); i++) {
             prefetch(i + 1, PRETECTH_RANGE, true, prefetcher);
             const auto &query = queries[i];
-            result.do_and(query.run(primitive, prefetcher, counters),
-                          &counters->ands());
+            if (query.type == QueryType::FILESIZE) {
+                // Applied below, to whatever the ngrams leave.
+                continue;
+            }
+            result.do_and(
+                query.run(primitive, prefetcher, counters, size_filter),
+                &counters->ands());
             if (result.is_empty()) {
                 break;
+            }
+        }
+        // Size bounds go last: by then the candidate list is usually short,
+        // and checking a candidate is a single lookup.
+        if (size_filter) {
+            for (const auto &query : queries) {
+                if (result.is_empty()) {
+                    break;
+                }
+                if (query.type == QueryType::FILESIZE) {
+                    size_filter(query.size_bound, &result);
+                }
             }
         }
         return result;
@@ -263,8 +318,9 @@ QueryResult Query::run(const QueryPrimitive &primitive,
     if (type == QueryType::OR) {
         auto result = QueryResult::empty();
         for (auto &query : queries) {
-            result.do_or(query.run(primitive, prefetcher, counters),
-                         &counters->ors());
+            result.do_or(
+                query.run(primitive, prefetcher, counters, size_filter),
+                &counters->ors());
             if (result.is_everything()) {
                 break;
             }
@@ -284,7 +340,8 @@ QueryResult Query::run(const QueryPrimitive &primitive,
         int cutoff = count;
         int nonempty_sources = queries.size();
         for (const auto &query : queries) {
-            QueryResult next = query.run(primitive, prefetcher, counters);
+            QueryResult next =
+                query.run(primitive, prefetcher, counters, size_filter);
             if (next.is_everything()) {
                 cutoff -= 1;
                 if (cutoff <= 0) {

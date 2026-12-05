@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "Core.h"
+#include "FileSizes.h"
 #include "OnDiskFileIndex.h"
 #include "OnDiskIndex.h"
 #include "Query.h"
@@ -21,7 +22,15 @@ class OnDiskDataset {
     std::optional<OnDiskFileIndex> files_index;
     std::vector<OnDiskIndex> indices;
     std::set<std::string> taints;
+    // Name of the size file, if the dataset has one. Kept even when the
+    // file couldn't be loaded, so saving the dataset doesn't forget it.
+    std::optional<std::string> sizes_fname;
+    // Unset when the sizes of this dataset aren't known.
+    std::optional<FileSizes> sizes;
 
+    // Drops the files that can't satisfy the bound from `result`. Files of
+    // unknown size stay.
+    void filter_by_size(const SizeBound &bound, QueryResult *result) const;
     bool is_taint_compatible(const OnDiskDataset &other) const {
         return taints == other.taints;
     }
@@ -42,6 +51,16 @@ class OnDiskDataset {
     }
     const std::string &get_fname_cache_fname() const {
         return files_index->get_cache_fname();
+    }
+    const std::optional<std::string> &get_sizes_fname() const {
+        return sizes_fname;
+    }
+    // True when file sizes were recorded for this dataset. Single files in
+    // it can still be unknown, see get_file_size().
+    bool has_file_sizes() const { return sizes.has_value(); }
+    // Size of a file when it was indexed, or FileSizes::UNKNOWN.
+    uint64_t get_file_size(FileId fid) const {
+        return sizes ? sizes->get(fid) : FileSizes::UNKNOWN;
     }
     void toggle_taint(const std::string &taint);
     bool has_all_taints(const std::set<std::string> &taints) const;

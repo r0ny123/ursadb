@@ -50,6 +50,9 @@ int main(int argc, char *argv[]) {
         db_files.insert(working_set->get_name());
         db_files.insert(working_set->get_files_fname());
         db_files.insert(working_set->get_fname_cache_fname());
+        if (const auto &sizes = working_set->get_sizes_fname()) {
+            db_files.insert(*sizes);
+        }
 
         for (const OnDiskIndex &index : working_set->get_indexes()) {
             db_files.insert(index.get_fname());
