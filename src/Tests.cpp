@@ -598,7 +598,7 @@ TEST_CASE("Test pick_common", "[pick_common]") {
             std::vector<FileId>{1, 2, 3});
 }
 
-// ---- Phase A: iterator and namecache integrity (findings C2, C3, C4, C9) --
+// ---- iterator and namecache integrity ----
 
 #include <fstream>
 
@@ -632,7 +632,7 @@ DatabaseName make_iterator(const fs::path &dir,
 
 }  // namespace
 
-TEST_CASE("iterator data name is the data file (C3)", "[iterator]") {
+TEST_CASE("iterator data name is the data file", "[iterator]") {
     fs::path dir = make_test_dir("c3");
     DatabaseName meta = make_iterator(dir, {"/a", "/b"});
     OnDiskIterator it = OnDiskIterator::load(meta);
@@ -642,7 +642,7 @@ TEST_CASE("iterator data name is the data file (C3)", "[iterator]") {
     fs::remove_all(dir);
 }
 
-TEST_CASE("iterator read refreshes last read time (C2)", "[iterator]") {
+TEST_CASE("iterator read refreshes last read time", "[iterator]") {
     fs::path dir = make_test_dir("c2");
     DatabaseName meta = make_iterator(dir, {"/a", "/b", "/c"});
     OnDiskIterator it = OnDiskIterator::load(meta);
@@ -676,7 +676,7 @@ TEST_CASE("iterator pop returns every name in order", "[iterator]") {
     fs::remove_all(dir);
 }
 
-TEST_CASE("iterator pop fails on a missing data file (C4)", "[iterator]") {
+TEST_CASE("iterator pop fails on a missing data file", "[iterator]") {
     fs::path dir = make_test_dir("c4a");
     DatabaseName meta = make_iterator(dir, {"/a", "/b"});
     OnDiskIterator it = OnDiskIterator::load(meta);
@@ -687,7 +687,7 @@ TEST_CASE("iterator pop fails on a missing data file (C4)", "[iterator]") {
     fs::remove_all(dir);
 }
 
-TEST_CASE("iterator pop fails on a truncated data file (C4)", "[iterator]") {
+TEST_CASE("iterator pop fails on a truncated data file", "[iterator]") {
     fs::path dir = make_test_dir("c4b");
     DatabaseName meta = make_iterator(dir, {"/aaaa", "/bbbb", "/cccc"});
     OnDiskIterator it = OnDiskIterator::load(meta);
@@ -702,7 +702,7 @@ TEST_CASE("iterator pop fails on a truncated data file (C4)", "[iterator]") {
     fs::remove_all(dir);
 }
 
-TEST_CASE("result writer refuses to count unwritten names (C4)", "[iterator]") {
+TEST_CASE("result writer refuses to count unwritten names", "[iterator]") {
     if (!fs::exists("/dev/full")) {
         return;
     }
@@ -746,9 +746,10 @@ TEST_CASE("namecache is generated and resolves names", "[namecache]") {
     fs::remove_all(dir);
 }
 
-TEST_CASE("torn namecache is rebuilt, not trusted (C9)", "[namecache]") {
+TEST_CASE("torn namecache is rebuilt, not trusted", "[namecache]") {
     fs::path dir = make_test_dir("c9");
     std::vector<std::string> names;
+    names.reserve(11);
     for (int i = 0; i < 11; i++) {
         names.push_back("/A/a" + std::to_string(i));
     }

@@ -32,7 +32,7 @@ def test_pop(ursadb: UrsadbTestContext) -> None:
 
 
 def test_pop_missing_data_file_is_an_error(ursadb: UrsadbTestContext) -> None:
-    """C4: a deleted iterator data file must fail loudly, never return
+    """A deleted iterator data file must fail loudly, never return
     padded empty names that a client reads as end of stream."""
     store_files(
         ursadb,
@@ -53,7 +53,7 @@ def test_pop_missing_data_file_is_an_error(ursadb: UrsadbTestContext) -> None:
 
 
 def test_pop_truncated_data_file_is_an_error(ursadb: UrsadbTestContext) -> None:
-    """C4: a truncated iterator data file must fail, not return fewer names."""
+    """A truncated iterator data file must fail, not return fewer names."""
     store_files(
         ursadb,
         "gram3",
