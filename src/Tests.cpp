@@ -620,13 +620,13 @@ TEST_CASE("find_max_batch never exceeds the batch", "[merge]") {
         for (auto &i : idx) {
             bytes += i.run(start, n).size();
         }
-        REQUIRE(bytes <= max_bytes);
-        REQUIRE(start + n <= NUM_TRIGRAMS);
+        REQUIRE((bytes <= max_bytes));
+        REQUIRE((start + n <= NUM_TRIGRAMS));
     }
     // The last ngram alone does not fit: the caller must merge it unbatched.
-    REQUIRE(find_max_batch(idx, NUM_TRIGRAMS - 1, max_bytes) == 0);
+    REQUIRE((find_max_batch(idx, NUM_TRIGRAMS - 1, max_bytes) == 0));
     // Everything fits: the batch runs to the end.
-    REQUIRE(find_max_batch(idx, 0, 1200) == NUM_TRIGRAMS);
+    REQUIRE((find_max_batch(idx, 0, 1200) == NUM_TRIGRAMS));
 }
 
 namespace {
@@ -682,9 +682,9 @@ TEST_CASE("unbatched merge gives the same index as a batched one", "[merge]") {
     std::string small = merge("gram3.small", 4);
     fs::remove_all(dir);
 
-    REQUIRE(normal.size() > 16);
-    REQUIRE(tiny == normal);
-    REQUIRE(small == normal);
+    REQUIRE((normal.size() > 16));
+    REQUIRE((tiny == normal));
+    REQUIRE((small == normal));
 }
 
 TEST_CASE("numbers out of range are parse errors", "[queryparser]") {
@@ -698,8 +698,8 @@ TEST_CASE("numbers out of range are parse errors", "[queryparser]") {
                       std::runtime_error);
     REQUIRE_THROWS_AS(parse_command("select min 99999999999 of (\"abc\");"),
                       std::runtime_error);
-    REQUIRE(parse<IteratorPopCommand>("iterator \"abc\" pop 4000000000;")
-                .elements_to_pop() == 4000000000ULL);
+    REQUIRE((parse<IteratorPopCommand>("iterator \"abc\" pop 4000000000;")
+                 .elements_to_pop() == 4000000000ULL));
 }
 
 TEST_CASE("operator chains become one n-ary node", "[queryparser]") {
@@ -708,7 +708,8 @@ TEST_CASE("operator chains become one n-ary node", "[queryparser]") {
     expect_or.emplace_back(q(mqs("a")));
     expect_or.emplace_back(q(mqs("b")));
     expect_or.emplace_back(q(mqs("c")));
-    REQUIRE(cmd.get_query() == q_or(std::move(expect_or)));
+    Query expected = q_or(std::move(expect_or));
+    REQUIRE((cmd.get_query() == expected));
 
     // Operators still group to the right: a & b & (c | d | (e & f)).
     cmd = parse<SelectCommand>(R"(select "a" & "b" & "c" | "d" | "e" & "f";)");
@@ -723,7 +724,8 @@ TEST_CASE("operator chains become one n-ary node", "[queryparser]") {
     outer_and.emplace_back(q(mqs("a")));
     outer_and.emplace_back(q(mqs("b")));
     outer_and.emplace_back(q_or(std::move(mid_or)));
-    REQUIRE(cmd.get_query() == q_and(std::move(outer_and)));
+    expected = q_and(std::move(outer_and));
+    REQUIRE((cmd.get_query() == expected));
 }
 
 namespace {
@@ -761,10 +763,10 @@ std::string nested_min_of_query(int n) {
 
 TEST_CASE("deep queries are rejected, real ones accepted", "[queryparser]") {
     // Chains of one operator are flat, however long.
-    REQUIRE(parse<SelectCommand>(chain_query(100000, " | "))
-                .get_query()
-                .as_queries()
-                .size() == 100000);
+    REQUIRE((parse<SelectCommand>(chain_query(100000, " | "))
+                 .get_query()
+                 .as_queries()
+                 .size() == 100000));
     parse<SelectCommand>(chain_query(100000, " & "));
     // A big rule pack: thousands of bracketed rules OR-ed together.
     std::string pack = "select (";
