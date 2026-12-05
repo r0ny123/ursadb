@@ -13,7 +13,25 @@
 #include "OnDiskIterator.h"
 #include "Task.h"
 
+// Holds an exclusive flock() on "<db file>.lock" for as long as it lives, so
+// only one process (daemon, ursadb_index, ursadb_compact, ursadb_trim) can
+// open a database at a time. Two processes writing the same database
+// overwrite each other's metadata and can delete each other's files.
+class DatabaseFileLock {
+    int fd_ = -1;
+
+   public:
+    explicit DatabaseFileLock(const fs::path &db_file);
+    DatabaseFileLock(const DatabaseFileLock &) = delete;
+    DatabaseFileLock &operator=(const DatabaseFileLock &) = delete;
+    DatabaseFileLock(DatabaseFileLock &&other) noexcept : fd_(other.fd_) {
+        other.fd_ = -1;
+    }
+    ~DatabaseFileLock();
+};
+
 class Database {
+    DatabaseFileLock file_lock_;
     fs::path db_name;
     fs::path db_base;
     std::map<std::string, OnDiskIterator> iterators;
