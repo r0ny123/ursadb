@@ -680,3 +680,33 @@ TEST_CASE("dataset allocation reports an unusable directory",
     CHECK(fs::is_regular_file(first.get_full_path()));
     CHECK(fs::is_regular_file(second.get_full_path()));
 }
+
+TEST_CASE("opening an index checks its footer", "[durability][b4]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "index";
+    constexpr uint64_t header_size = 16;
+    constexpr uint64_t file_size =
+        header_size + 1 + (NUM_TRIGRAMS + 1) * sizeof(uint64_t);
+    const uint32_t header[] = {DB_MAGIC, 6,
+                               static_cast<uint32_t>(IndexType::GRAM3), 0};
+    RawFile out(path, O_CREAT | O_RDWR, 0600);
+    out.write(header, 4);
+
+    SECTION("footer is missing") {
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("too small"));
+    }
+    SECTION("footer is zero filled") {
+        REQUIRE(::ftruncate(out.get(), file_size) == 0);
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("footer"));
+    }
+    SECTION("last offset extends into the footer") {
+        REQUIRE(::ftruncate(out.get(), file_size) == 0);
+        uint64_t first = header_size;
+        REQUIRE(::pwrite(out.get(), &first, sizeof(first), header_size + 1) ==
+                sizeof(first));
+        const uint64_t last = header_size + 2;
+        REQUIRE(::pwrite(out.get(), &last, sizeof(last),
+                         file_size - sizeof(last)) == sizeof(last));
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("footer"));
+    }
+}

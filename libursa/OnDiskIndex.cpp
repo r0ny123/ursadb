@@ -52,6 +52,16 @@ OnDiskIndex::OnDiskIndex(const std::string &fname)
         throw std::runtime_error("reserved field != 0");
     }
 
+    const uint64_t footer_start = index_size - RUN_ARRAY_SIZE;
+    uint64_t first_offset;
+    uint64_t last_offset;
+    ndxfile.pread(&first_offset, sizeof(first_offset), footer_start);
+    ndxfile.pread(&last_offset, sizeof(last_offset),
+                  index_size - sizeof(last_offset));
+    if (first_offset != DATA_OFFSET || last_offset != footer_start) {
+        throw std::runtime_error("corrupted index footer: " + fname);
+    }
+
     ntype = static_cast<IndexType>(header.raw_type);
 }
 
@@ -71,17 +81,15 @@ std::pair<uint64_t, uint64_t> OnDiskIndex::get_run_offsets(
     uint64_t ptrs[2];
     uint64_t offset = index_size - RUN_ARRAY_SIZE + trigram * sizeof(uint64_t);
     ndxfile.pread(ptrs, sizeof(ptrs), offset);
+    if (ptrs[0] < DATA_OFFSET || ptrs[0] > ptrs[1] ||
+        ptrs[1] > index_size - RUN_ARRAY_SIZE) {
+        throw std::runtime_error("corrupted index run offsets: " + fname);
+    }
     return std::make_pair(ptrs[0], ptrs[1]);
 }
 
 SortedRun OnDiskIndex::get_run(uint64_t ptr, uint64_t next_ptr) const {
     uint64_t run_length = next_ptr - ptr;
-
-    if (ptr > next_ptr || next_ptr > index_size) {
-        // TODO() - Which index? Which run?
-        throw std::runtime_error(
-            "internal error: index is corrupted, invalid run");
-    }
 
     std::vector<uint8_t> run_bytes(run_length);
     ndxfile.pread(run_bytes.data(), run_length, ptr);
@@ -215,5 +223,10 @@ std::vector<uint64_t> OnDiskIndex::read_run_offsets() const {
     std::vector<uint64_t> run_offsets(NUM_TRIGRAMS + 1);
     ndxfile.pread(run_offsets.data(), RUN_ARRAY_SIZE,
                   index_size - RUN_ARRAY_SIZE);
+    if (run_offsets.front() != DATA_OFFSET ||
+        run_offsets.back() != index_size - RUN_ARRAY_SIZE ||
+        !std::is_sorted(run_offsets.begin(), run_offsets.end())) {
+        throw std::runtime_error("corrupted index footer: " + fname);
+    }
     return run_offsets;
 }
