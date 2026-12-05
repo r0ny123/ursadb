@@ -82,8 +82,8 @@ Query deduplicate_primitives(Query &&q, bool *changed) {
         if (query.get_type() != QueryType::PRIMITIVE) {
             newqueries.emplace_back(std::move(query));
         } else if (seen.count(query.as_ngram()) == 0) {
-            newqueries.emplace_back(std::move(query));
             seen.insert(query.as_ngram());
+            newqueries.emplace_back(std::move(query));
         } else {
             *changed = true;
         }
