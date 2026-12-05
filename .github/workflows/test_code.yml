@@ -19,7 +19,7 @@ jobs:
     - name: install dependencies
       run: sudo apt-get install gcc g++ libzmq3-dev cmake build-essential git
     - name: configure
-      run: mkdir build && cd build && cmake ..
+      run: mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ..
     - name: clang-format
       run: cmake --build build --target format
     - name: check formatting
@@ -34,7 +34,7 @@ jobs:
     - name: install dependencies
       run: sudo apt-get install gcc g++ libzmq3-dev cmake build-essential
     - name: configure
-      run: mkdir build && cd build && cmake -DCMAKE_CXX_FLAGS="-Werror" ..
+      run: mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-Werror" ..
     - name: build
       run: cmake --build build
     - name: test
@@ -63,7 +63,7 @@ jobs:
     - name: install python dependencies
       run: pip3 install pyzmq pytest
     - name: configure
-      run: mkdir build && cd build && cmake -DCMAKE_CXX_FLAGS="-Werror" ..
+      run: mkdir build && cd build && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-Werror" ..
     - name: build
       run: cd build && make ursadb ursadb_new
     - name: test
