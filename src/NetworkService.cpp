@@ -268,7 +268,6 @@ int main(int argc, char *argv[]) {
     spdlog::info("UrsaDB v{}", get_version_string());
 
     fix_rlimit();
-    migrate_version(argv[1]);
 
     try {
         bool enable_debug = false;
@@ -283,6 +282,7 @@ int main(int argc, char *argv[]) {
                 bind_address = argv[i];
             } else {
                 spdlog::error("Too many positional arguments.");
+                print_usage_and_exit();
             }
         }
 
@@ -296,6 +296,10 @@ int main(int argc, char *argv[]) {
             spdlog::set_level(spdlog::level::debug);
             spdlog::debug("Debug logging enabled");
         }
+
+        // Upgrade the database named on the command line. That's not always
+        // argv[1], `ursadb -v db.ursa` is valid too.
+        migrate_version(db_file);
 
         Database db(db_file);
         spdlog::info("BIND: {}", bind_address);
