@@ -20,6 +20,9 @@
 #include "libursa/Database.h"
 #include "libursa/DatabaseSnapshot.h"
 
+// Endpoint between the router and its worker threads.
+constexpr const char *BACKEND_ENDPOINT = "inproc://ursadb-backend";
+
 enum class NetAction : uint32_t {
     Ready = 0,
     Response = 1,
@@ -30,10 +33,12 @@ class WorkerContext {
     std::string identity;
     DatabaseSnapshot snap;
     std::optional<Task> task;
+    zmq::context_t *context;
 
     WorkerContext(const WorkerContext &) = delete;
-    WorkerContext(std::string identity, DatabaseSnapshot &&snap, TaskSpec *task)
-        : identity(identity), snap(std::move(snap)) {
+    WorkerContext(std::string identity, DatabaseSnapshot &&snap, TaskSpec *task,
+                  zmq::context_t *context)
+        : identity(identity), snap(std::move(snap)), context(context) {
         if (task != nullptr) {
             this->task = std::make_optional<Task>(task);
         }
@@ -67,7 +72,10 @@ class NetworkService {
           frontend(context, ZMQ_ROUTER),
           backend(context, ZMQ_ROUTER) {
         frontend.bind(bind_address);
-        backend.bind("ipc://backend.ipc");
+        // In-process transport: no socket file in the working directory, so
+        // two daemons started from the same directory can't talk to each
+        // other's workers, and nothing outside the process can connect.
+        backend.bind(BACKEND_ENDPOINT);
     }
     [[noreturn]] void run();
 };

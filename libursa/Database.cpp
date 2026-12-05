@@ -1,5 +1,9 @@
 #include "Database.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <experimental/filesystem>
 #include <fstream>
 #include <memory>
@@ -11,8 +15,30 @@
 #include "Version.h"
 #include "spdlog/spdlog.h"
 
+DatabaseFileLock::DatabaseFileLock(const fs::path &db_file) {
+    fs::path lock_path = db_file;
+    lock_path += ".lock";
+    fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ < 0) {
+        throw std::runtime_error("can't open lock file " + lock_path.string());
+    }
+    if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error(
+            "database is already open in another process (" +
+            lock_path.string() + " is locked)");
+    }
+}
+
+DatabaseFileLock::~DatabaseFileLock() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+    }
+}
+
 Database::Database(const std::string &fname, bool initialize)
-    : last_task_id(0) {
+    : file_lock_(fs::absolute(fname)), last_task_id(0) {
     fs::path fpath = fs::absolute(fname);
     db_name = fs::path(fpath).filename();
     db_base = fs::path(fpath).parent_path();
