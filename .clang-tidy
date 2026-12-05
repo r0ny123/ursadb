@@ -1,0 +1,15 @@
+---
+# CI runs this only on the lines a PR changes (clang-tidy-diff), so the
+# existing warnings don't block anything but new code has to be clean.
+Checks: >
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -clang-analyzer-optin.cplusplus.VirtualCall
+WarningsAsErrors: "*"
+HeaderFilterRegex: "(libursa|src)/"
+...
