@@ -50,7 +50,6 @@ def test_select_minof(ursadb: UrsadbTestContext):
 
 
 def test_select_ascii_wide(ursadb: UrsadbTestContext):
-    # ensure that `ascii wide` strings don't produce too large results
     store_files(
         ursadb,
         ["gram3", "text4", "wide8"],
@@ -62,8 +61,45 @@ def test_select_ascii_wide(ursadb: UrsadbTestContext):
     )
 
     check_query(ursadb, f'"koty"', ["ascii"])
-    check_query(ursadb, f'"k\\x00o\\x00t\\x00y\\x00"', ["wide"])
-    check_query(ursadb, f'("koty" | "k\\x00o\\x00t\\x00y\\x00")', ["ascii", "wide"])
+    # The four-character wide query falls back to trigrams, which also match
+    # the split fixture.
+    check_query(ursadb, f'"k\\x00o\\x00t\\x00y\\x00"', ["wide", "falsepositive"])
+    check_query(
+        ursadb,
+        f'("koty" | "k\\x00o\\x00t\\x00y\\x00")',
+        ["ascii", "wide", "falsepositive"],
+    )
+
+
+@pytest.mark.parametrize("index_type", ["gram3", "wide8"])
+def test_select_wide_after_ascii_and_control_bytes(
+    ursadb: UrsadbTestContext, index_type: str
+):
+    hello = "Hello World Example".encode("utf-16-le")
+    select = "SELECT * FROM Win32_VideoController".encode("utf-16-le")
+    store_files(
+        ursadb,
+        index_type,
+        {
+            "ascii_then_wide": b"\xcc" * 32 + b"cmd" + hello + b"\xcc" * 32,
+            "control": (
+                b"\x90" * 64 + b"\x00\x00" + select + b"\x00\x00" + hello + b"\x90" * 8
+            ),
+            "dotnet": (
+                b"\x90" * 64
+                + b"\x01"
+                + bytes([len(select) + 1])
+                + select
+                + b"\x00"
+                + b"\x90" * 64
+            ),
+        },
+    )
+
+    hello_query = "Hello World".encode("utf-16-le").hex(" ")
+    select_query = "SELECT ".encode("utf-16-le").hex(" ")
+    check_query(ursadb, "{" + hello_query + "}", ["ascii_then_wide", "control"])
+    check_query(ursadb, "{" + select_query + "}", ["control", "dotnet"])
 
 
 @pytest.mark.parametrize(

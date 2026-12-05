@@ -1,6 +1,8 @@
 #define CATCH_CONFIG_MAIN
 
+#include <algorithm>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <utility>
 #include <variant>
@@ -459,6 +461,68 @@ TEST_CASE("get_wide_b64grams", "[ngrams]") {
                               str.length());
     REQUIRE(gram3.size() == 1);
     REQUIRE(gram3[0] == text4_pack("abcd"));
+}
+
+TEST_CASE("wide8 plans require only grams indexed for the file",
+          "[ngrams][wide8]") {
+    std::mt19937 random(1);
+    const auto alphabet = "abcdefghijklmnopqrstuvwxyzABCXYZ012789 \n"s;
+    size_t required_grams = 0;
+
+    for (int sample = 0; sample < 1000; ++sample) {
+        std::string buffer(1 + random() % 20, '\0');
+        for (auto &byte : buffer) {
+            byte = static_cast<char>(random() % 256);
+        }
+        if (sample % 3 != 0) {
+            const size_t ascii_length = random() % 8;
+            for (size_t i = 0; i < ascii_length; ++i) {
+                buffer += alphabet[random() % alphabet.size()];
+            }
+            const size_t wide_length = 4 + random() % 12;
+            for (size_t i = 0; i < wide_length; ++i) {
+                buffer += alphabet[random() % alphabet.size()];
+                buffer += '\0';
+            }
+        }
+
+        const auto indexed = get_wide_b64grams(
+            reinterpret_cast<const uint8_t *>(buffer.data()), buffer.size());
+        for (size_t start = 0; start + 8 <= buffer.size(); ++start) {
+            const size_t length = 8 + random() % (buffer.size() - start - 7);
+            const auto plan =
+                q(mqs(buffer.substr(start, length))).plan({IndexType::WIDE8});
+            INFO("file bytes: " << bin_str_to_hex(buffer));
+            CAPTURE(sample, start, length);
+            for (const auto &query : plan.as_queries()) {
+                const auto gram = query.as_ngram().trigram;
+                REQUIRE(std::find(indexed.begin(), indexed.end(), gram) !=
+                        indexed.end());
+                ++required_grams;
+            }
+        }
+    }
+    REQUIRE(required_grams > 0);
+}
+
+TEST_CASE("wide8 plans use known preceding bytes", "[ngrams][wide8]") {
+    const auto wide = "61 00 62 00 63 00 64 00"s;
+    const auto plan = [](const std::string &hex) {
+        return parse<SelectCommand>("select {" + hex + "};")
+            .get_query()
+            .plan({IndexType::WIDE8});
+    };
+
+    CHECK(plan(wide).as_queries().empty());
+    CHECK(plan("?? " + wide).as_queries().empty());
+    CHECK(plan("20 " + wide).as_queries().empty());
+    CHECK(plan("0A " + wide).as_queries().empty());
+    for (const auto prefix : {"00 ", "01 ", "FF "}) {
+        CAPTURE(prefix);
+        const auto queries = plan(prefix + wide);
+        REQUIRE(queries.as_queries().size() == 1);
+        CHECK(queries.as_queries()[0].as_ngram().trigram == text4_pack("abcd"));
+    }
 }
 
 TEST_CASE("get_h4grams", "[ngrams]") {
