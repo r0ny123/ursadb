@@ -33,7 +33,21 @@
         Response response = dispatch_command_safe(request, &*task, &snap);
         // Note: optionally add funny metadata to response here (like request
         // time, assigned worker, etc)
-        std::string s = response.to_string();
+        std::string s;
+        try {
+            s = response.to_string();
+        } catch (const std::exception &e) {
+            // Report it instead of terminating the daemon. The client never
+            // sees this response, so don't commit the task's changes either:
+            // for example, an iterator must not advance past the files that
+            // were not delivered.
+            spdlog::error("Task {} failed: can't serialize response: {}",
+                          task->spec().id(), e.what());
+            task->discard_changes();
+            s = Response::error(std::string("can't serialize response: ") +
+                                e.what())
+                    .to_string();
+        }
 
         s_send<NetAction>(&worker, NetAction::Response, ZMQTRACE, ZMQ_SNDMORE);
         s_send_padding(&worker, ZMQTRACE, ZMQ_SNDMORE);
@@ -137,14 +151,43 @@ void NetworkService::poll_backend() {
     }
 }
 
+// Receives every frame of one message. Never leaves a partial message in
+// the socket, so a malformed client can't desynchronise the framing.
+static std::vector<std::string> recv_all_frames(zmq::socket_t *socket) {
+    std::vector<std::string> frames;
+    while (true) {
+        auto frame{s_recv_raw(socket)};
+        if (!frame.has_value()) {
+            break;
+        }
+        frames.push_back(std::move(*frame));
+        int more = 0;
+        size_t more_size = sizeof(more);
+        socket->getsockopt(ZMQ_RCVMORE, &more, &more_size);
+        if (more == 0) {
+            break;
+        }
+    }
+    return frames;
+}
+
 void NetworkService::poll_frontend() {
     //  Now get next client request, route to LRU worker
     //  Client request is [address][empty][request]
-    auto client_addr{s_recv<std::string>(&frontend, ZMQTRACE)};
-
-    s_recv_padding(&frontend, ZMQTRACE);
-
-    auto request{s_recv<std::string>(&frontend, ZMQTRACE)};
+    std::vector<std::string> frames = recv_all_frames(&frontend);
+    if (frames.size() != 3 || !frames[1].empty()) {
+        spdlog::warn("Dropping malformed request ({} frames)", frames.size());
+        if (!frames.empty()) {
+            // Best effort error reply. ROUTER drops it if the peer is gone.
+            s_try_send(&frontend, frames[0], ZMQ_SNDMORE);
+            s_send_raw(&frontend, std::string_view{}, ZMQ_SNDMORE);
+            s_try_send(&frontend,
+                       Response::error("Malformed request").to_string(), 0);
+        }
+        return;
+    }
+    std::string client_addr = std::move(frames[0]);
+    std::string request = std::move(frames[2]);
 
     std::vector<DatabaseLock> locks;
     DatabaseSnapshot snapshot = db.snapshot();
@@ -152,17 +195,20 @@ void NetworkService::poll_frontend() {
     try {
         Command cmd{parse_command(request)};
         locks = std::move(dispatch_locks(cmd, &snapshot));
-    } catch (const std::runtime_error &err) {
+    } catch (const std::exception &err) {
         s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
         s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
-        s_send(&frontend, Response::error("Parse error").to_string(), ZMQTRACE);
+        s_send(&frontend,
+               Response::error(std::string("Parse error: ") + err.what())
+                   .to_string(),
+               ZMQTRACE);
         return;
     }
 
     TaskSpec *spec = nullptr;
     try {
         spec = db.allocate_task(request, client_addr, locks);
-    } catch (const std::runtime_error &err) {
+    } catch (const std::exception &err) {
         s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
         s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
         s_send(&frontend,
