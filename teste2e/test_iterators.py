@@ -73,3 +73,35 @@ def test_pop_truncated_data_file_is_an_error(ursadb: UrsadbTestContext) -> None:
     assert len(first["result"]["files"]) == 1
     second = ursadb.request(f'iterator "{iterator}" pop 2;')
     assert "error" in second
+
+
+def test_compaction_during_a_hunt(ursadb: UrsadbTestContext) -> None:
+    # A hunt lists the datasets, then selects from each one. A compaction
+    # in between must never make it silently short: an iterator made
+    # before the merge still hands out every file, and selecting from a
+    # dataset that was merged away is an error, not an empty result.
+    store_files(ursadb, "gram3", {"a0": b"needle0", "a1": b"needle1"})
+    store_files(ursadb, "gram3", {"b0": b"needle2"})
+    pinned = ursadb.check_request("topology;")["result"]["datasets"]
+    assert len(pinned) == 2
+    (first,) = [ds for ds, info in pinned.items() if info["file_count"] == 2]
+
+    iterator = ursadb.check_request(
+        f'select with datasets ["{first}"] into iterator "needle";'
+    )["result"]["iterator"]
+
+    ursadb.check_request("compact all;")
+    merged = ursadb.check_request("topology;")["result"]["datasets"]
+    assert len(merged) == 1 and not set(merged) & set(pinned)
+
+    popped = ursadb.check_request(f'iterator "{iterator}" pop 100;')
+    assert sorted(f.rsplit("/", 1)[1] for f in popped["result"]["files"]) == [
+        "a0",
+        "a1",
+    ]
+
+    for dataset in pinned:
+        response = ursadb.request(
+            f'select with datasets ["{dataset}"] "needle";'
+        )
+        assert "error" in response
