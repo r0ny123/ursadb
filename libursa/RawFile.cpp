@@ -1,14 +1,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <system_error>
+
 #include "OnDiskIndex.h"
 
 RawFile::RawFile(const std::string &fname, int flags, int mode) {
     fd = ::open(fname.c_str(), flags, mode);
     if (fd < 0) {
-        std::string message;
-        message += "RawFile::RawFile: open for " + fname + " failed";
-        throw std::runtime_error(message);
+        throw std::system_error(errno, std::generic_category(),
+                                "RawFile::RawFile: open for " + fname);
     }
 }
 
@@ -26,7 +28,8 @@ RawFile::~RawFile() {
 uint64_t RawFile::size() const {
     struct stat st;
     if (::fstat(fd, &st) != 0) {
-        throw std::runtime_error("RawFile::size: fstat failed");
+        throw std::system_error(errno, std::generic_category(),
+                                "RawFile::size: fstat failed");
     }
     return st.st_size;
 }
@@ -36,7 +39,14 @@ void RawFile::pread(void *buf, size_t to_read, off_t offset) const {
     while (to_read > 0) {
         ssize_t result = ::pread(fd, buf_raw, to_read, offset);
         if (result < 0) {
-            throw std::runtime_error("RawFile::pread: pread failed");
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::system_error(errno, std::generic_category(),
+                                    "RawFile::pread: pread failed");
+        }
+        if (result == 0) {
+            throw std::runtime_error("RawFile::pread: unexpected end of file");
         }
         buf_raw += result;
         offset += result;
@@ -54,8 +64,13 @@ void RawFile::write(const T *buf, size_t count) {
     uint64_t to_write = count * sizeof(T);
     while (to_write > 0) {
         ssize_t result = ::write(fd, buf_raw, to_write);
-        if (result < 0) {
-            throw std::runtime_error("RawFile::write: write failed");
+        if (result < 0 && errno == EINTR) {
+            continue;
+        }
+        if (result <= 0) {
+            throw std::system_error(result == 0 ? EIO : errno,
+                                    std::generic_category(),
+                                    "RawFile::write: write failed");
         }
         buf_raw += result;
         to_write -= result;

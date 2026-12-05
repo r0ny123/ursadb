@@ -14,10 +14,13 @@ def test_parse_errors(ursadb: UrsadbTestContext):
 
 
 def test_topology(ursadb: UrsadbTestContext):
-    ursadb.check_request("topology;", {"datasets": {}})
+    ursadb.check_request(
+        "topology;", {"datasets": {}, "quarantined_datasets": []}
+    )
 
 
 def test_status(ursadb: UrsadbTestContext):
     ursadb.check_request(
-        "status;", {"tasks": [], "ursadb_version": "#UNK#"},
+        "status;",
+        {"tasks": [], "ursadb_version": "#UNK#", "quarantined_datasets": []},
     )

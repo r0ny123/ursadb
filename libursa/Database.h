@@ -2,6 +2,7 @@
 
 #include <experimental/filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,7 @@ class Database {
     std::map<std::string, OnDiskIterator> iterators;
     std::vector<OnDiskDataset *> working_datasets;
     std::vector<std::unique_ptr<OnDiskDataset>> loaded_datasets;
+    std::vector<std::string> quarantined_datasets;
     DatabaseConfig config_;
 
     uint64_t last_task_id;
@@ -77,6 +79,9 @@ class Database {
     const std::vector<std::unique_ptr<OnDiskDataset>> &loaded_sets() const {
         return loaded_datasets;
     }
+    bool has_quarantined_datasets() const {
+        return !quarantined_datasets.empty();
+    }
 
     const std::map<std::string, OnDiskIterator> &get_iterators() const {
         return iterators;
@@ -84,8 +89,12 @@ class Database {
 
     static void create(const std::string &fname);
     void load_iterator(const DatabaseName &name);
+    // Updates the in-memory iterator. Files of drained iterators are added to
+    // to_drop, and iterators whose metadata must be written to to_save.
     void update_iterator(const DatabaseName &name, uint64_t byte_offset,
-                         uint64_t file_offset);
+                         uint64_t file_offset,
+                         std::vector<OnDiskIterator> *to_drop,
+                         std::set<std::string> *to_save);
     void load_dataset(const std::string &ds);
     OnDiskDataset *find_working_dataset(const std::string &name);
     void drop_dataset(const std::string &dsname);

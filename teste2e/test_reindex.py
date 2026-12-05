@@ -15,7 +15,8 @@ def test_basic_reindex(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": [],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )["result"]["datasets"]
     assert len(datasets) == 1
@@ -34,7 +35,8 @@ def test_basic_reindex(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": [],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )
 
@@ -54,7 +56,8 @@ def test_reindex_taints(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": [],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )["result"]["datasets"]
     assert len(datasets) == 1
@@ -76,7 +79,8 @@ def test_reindex_taints(ursadb: UrsadbTestContext):
                     "size": "#UNK#",
                     "taints": [],
                 }
-            }
+            },
+            "quarantined_datasets": [],
         },
     )
     check_query(ursadb, '"hing"', ["hmm"])

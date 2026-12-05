@@ -40,6 +40,10 @@ int main(int argc, char *argv[]) {
 
     std::string db_name(argv[argc - 1]);
     Database db(db_name);
+    if (db.has_quarantined_datasets()) {
+        spdlog::error("Cannot trim a database with quarantined datasets");
+        return 1;
+    }
 
     std::set<std::string> db_files;
     std::vector<fs::path> remove_list;

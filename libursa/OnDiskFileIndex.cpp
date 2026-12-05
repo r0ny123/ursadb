@@ -1,31 +1,13 @@
 #include "OnDiskFileIndex.h"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
+#include <system_error>
 #include <vector>
 
 #include "Utils.h"
 #include "spdlog/spdlog.h"
-
-namespace {
-
-// Flush a file (or directory) to stable storage. Throws on failure.
-void fsync_path(const fs::path &path) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw std::runtime_error("failed to open for fsync: " + path.string());
-    }
-    int rc = ::fsync(fd);
-    ::close(fd);
-    if (rc != 0) {
-        throw std::runtime_error("fsync failed: " + path.string());
-    }
-}
-
-}  // namespace
 
 // A namecache is derived data: it holds one uint64 offset per file name in
 // the files list, plus a final offset equal to the size of the files list.
@@ -142,7 +124,8 @@ void OnDiskFileIndex::for_each_filename(
     std::string filename;
     std::ifstream inf(db_base / files_fname, std::ifstream::binary);
     if (!inf) {
-        throw std::runtime_error("failed to open files list: " + files_fname);
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + files_fname);
     }
 
     while (std::getline(inf, filename)) {
@@ -151,6 +134,7 @@ void OnDiskFileIndex::for_each_filename(
         }
     }
     if (inf.bad()) {
-        throw std::runtime_error("failed to read files list: " + files_fname);
+        throw std::system_error(EIO, std::generic_category(),
+                                "Failed to read " + files_fname);
     }
 }

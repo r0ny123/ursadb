@@ -1,11 +1,13 @@
 #define CATCH_CONFIG_MAIN
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -15,12 +17,14 @@
 #include "libursa/BitmapIndexBuilder.h"
 #include "libursa/Database.h"
 #include "libursa/DatabaseSnapshot.h"
+#include "libursa/DatabaseUpgrader.h"
 #include "libursa/FlatIndexBuilder.h"
 #include "libursa/IndexBuilder.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/OnDiskIndex.h"
 #include "libursa/Query.h"
 #include "libursa/QueryParser.h"
+#include "libursa/RawFile.h"
 #include "libursa/ResultWriter.h"
 #include "libursa/Utils.h"
 
@@ -667,6 +671,47 @@ TEST_CASE("Test pick_common", "[pick_common]") {
             std::vector<FileId>{1, 2, 3});
 }
 
+namespace {
+
+class TemporaryDirectory {
+   public:
+    fs::path path;
+
+    TemporaryDirectory() {
+        auto pattern =
+            (fs::temp_directory_path() / "ursadb-test-XXXXXX").string();
+        REQUIRE(::mkdtemp(pattern.data()) != nullptr);
+        path = pattern;
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+template <typename Operation>
+void check_io_error_in_child(Operation operation) {
+    // Bound regressions that hang or terminate the process.
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        ::alarm(2);
+        try {
+            operation();
+        } catch (const std::runtime_error &) {
+            _exit(0);
+        }
+        _exit(1);
+    }
+
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    REQUIRE(status == 0);
+}
+
+}  // namespace
+
 // ---- iterator and namecache integrity ----
 
 #include <fstream>
@@ -700,6 +745,250 @@ DatabaseName make_iterator(const fs::path &dir,
 }
 
 }  // namespace
+
+TEST_CASE("pread reports an incomplete read at EOF", "[durability][b2]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "truncated";
+    std::ofstream(path) << "a";
+
+    check_io_error_in_child([&] {
+        RawFile file(path);
+        char bytes[2];
+        file.pread(bytes, sizeof(bytes), 0);
+    });
+}
+
+TEST_CASE("run writer reports a full disk without terminating",
+          "[durability][k2]") {
+    check_io_error_in_child([] {
+        RawFile file("/dev/full", O_WRONLY);
+        PosixRunWriter writer(file.get());
+        writer.write(0);
+        writer.flush();
+    });
+}
+
+TEST_CASE("dataset allocation reports an unusable directory",
+          "[durability][b3]") {
+    TemporaryDirectory tmp;
+    DatabaseSnapshot snapshot("db.ursa", tmp.path / "missing", {}, {}, {}, {});
+    check_io_error_in_child([&] { snapshot.allocate_name(); });
+
+    DatabaseSnapshot valid("db.ursa", tmp.path, {}, {}, {}, {});
+    const auto first = valid.allocate_name();
+    const auto second = valid.allocate_name();
+    CHECK(first.get_filename() != second.get_filename());
+    CHECK(fs::is_regular_file(first.get_full_path()));
+    CHECK(fs::is_regular_file(second.get_full_path()));
+}
+
+TEST_CASE("opening an index checks its footer", "[durability][b4]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "index";
+    constexpr uint64_t header_size = 16;
+    constexpr uint64_t file_size =
+        header_size + 1 + (NUM_TRIGRAMS + 1) * sizeof(uint64_t);
+    const uint32_t header[] = {DB_MAGIC, 6,
+                               static_cast<uint32_t>(IndexType::GRAM3), 0};
+    RawFile out(path, O_CREAT | O_RDWR, 0600);
+    out.write(header, 4);
+
+    SECTION("footer is missing") {
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("too small"));
+    }
+    SECTION("footer is zero filled") {
+        REQUIRE(::ftruncate(out.get(), file_size) == 0);
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("footer"));
+    }
+    SECTION("last offset extends into the footer") {
+        REQUIRE(::ftruncate(out.get(), file_size) == 0);
+        uint64_t first = header_size;
+        REQUIRE(::pwrite(out.get(), &first, sizeof(first), header_size + 1) ==
+                sizeof(first));
+        const uint64_t last = header_size + 2;
+        REQUIRE(::pwrite(out.get(), &last, sizeof(last),
+                         file_size - sizeof(last)) == sizeof(last));
+        REQUIRE_THROWS_WITH(OnDiskIndex{path}, Catch::Contains("footer"));
+    }
+}
+
+TEST_CASE("open skips a broken dataset and keeps its manifest entry",
+          "[durability][b13]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    const std::string good = "set.good.db.ursa";
+    const std::string bad = "set.bad.db.ursa";
+    Database::create(path);
+    {
+        Database db(path);
+        std::ofstream(tmp.path / "files.good") << "/sample\n";
+        store_dataset(tmp.path, good, {}, "files.good", std::nullopt, {});
+        db.commit_task(*db.allocate_task(), {{DbChangeType::Insert, good}});
+    }
+    json manifest;
+    std::ifstream(path) >> manifest;
+    manifest["datasets"].insert(manifest["datasets"].begin(), bad);
+    std::ofstream(path) << manifest;
+    std::ofstream(tmp.path / bad) << "{";
+
+    {
+        // Only one Database may hold the file lock, so close it first.
+        Database db(path);
+        REQUIRE(db.working_sets().size() == 1);
+        CHECK(db.working_sets().front()->get_name() == good);
+        db.save();
+        CHECK(fs::is_regular_file(tmp.path / bad));
+    }
+
+    std::ofstream(tmp.path / "files.bad") << "/repaired-sample\n";
+    store_dataset(tmp.path, bad, {}, "files.bad", std::nullopt, {});
+    Database repaired(path);
+    CHECK(repaired.working_sets().size() == 2);
+}
+
+TEST_CASE("upgrade preserves supported configuration", "[durability][b15]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    std::ofstream(path) << R"({"datasets":[],"config":{"database_workers":8,
+                               "max_mem_size":2147483648}})";
+    migrate_version(path.string());
+    Database db(path);
+    CHECK(db.config().get(ConfigKey::database_workers()) == 8);
+    CHECK(db.config().get_raw().count("max_mem_size") == 0);
+}
+
+TEST_CASE("iterator counts round trip at 64 bits", "[durability][b11]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    Database::create(path);
+    Database db(path);
+    auto snapshot = db.snapshot();
+    auto data = snapshot.allocate_name("iterator");
+    auto meta = snapshot.derive_name(data, "itermeta");
+    std::ofstream(data.get_full_path()) << "first\nsecond\n";
+
+    IteratorPopCommand cmd(meta.get_id(), 4294967297);
+    OnDiskIterator::construct(meta, data, cmd.elements_to_pop());
+    db.load_iterator(meta);
+
+    Task task(db.allocate_task());
+    std::vector<std::string> out;
+    uint64_t position = 0;
+    uint64_t total = 0;
+    CHECK(cmd.elements_to_pop() == 4294967297);
+    // The data file only holds two names, so pop just those.
+    db.snapshot().read_iterator(&task, meta.get_id(), 2, &out, &position,
+                                &total);
+    CHECK(total == 4294967297);
+    CHECK(position == 2);
+    CHECK(out == std::vector<std::string>{"first", "second"});
+}
+
+TEST_CASE("dataset metadata is replaced atomically", "[durability][b1]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "set.test.db.ursa";
+    const std::set<std::string> old_taints{"old"};
+    const std::set<std::string> new_taints{"new"};
+    std::ofstream(tmp.path / "files.test") << "/sample\n";
+    store_dataset(tmp.path, path.filename(), {}, "files.test", std::nullopt,
+                  old_taints);
+
+    SECTION("a reader that already opened the file sees the old metadata") {
+        std::ifstream old_file(path);
+        store_dataset(tmp.path, path.filename(), {}, "files.test", std::nullopt,
+                      new_taints);
+        json old_meta;
+        old_file >> old_meta;
+        CHECK(old_meta["taints"] == old_taints);
+
+        json new_meta;
+        std::ifstream(path) >> new_meta;
+        CHECK(new_meta["taints"] == new_taints);
+    }
+    SECTION("failed serialization leaves the previous metadata in place") {
+        REQUIRE_THROWS(store_dataset(tmp.path, path.filename(), {},
+                                     "files.test", std::nullopt, {"\xff"}));
+        json saved;
+        std::ifstream(path) >> saved;
+        CHECK(saved["taints"] == old_taints);
+    }
+}
+
+TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    const auto saved_path = tmp.path / "saved.ursa";
+    Database::create(path);
+    // Reopening needs the first handle closed (it holds the file lock).
+    std::optional<Database> holder(std::in_place, path);
+    Database &db = *holder;
+
+    SECTION("manifest replacement fails") {
+        const auto key = ConfigKey::database_workers();
+        const auto original = db.config().get(key);
+        fs::rename(path, saved_path);
+        fs::create_directory(path);
+
+        auto *task = db.allocate_task();
+        REQUIRE_THROWS(
+            db.commit_task(*task, {{DbChangeType::ConfigChange, key.key(),
+                                    std::to_string(original + 1)}}));
+        CHECK(db.config().get(key) == original);
+        CHECK(db.current_tasks().empty());
+
+        fs::remove(path);
+        fs::rename(saved_path, path);
+        db.commit_task(*db.allocate_task(),
+                       {{DbChangeType::ConfigChange, key.key(),
+                         std::to_string(original + 1)}});
+        holder.reset();
+        Database reopened(path);
+        CHECK(reopened.config().get(key) == original + 1);
+    }
+    SECTION("an invalid replacement follows a drop") {
+        const std::string dataset = "set.test.db.ursa";
+        std::ofstream(tmp.path / "files.test") << "/sample\n";
+        store_dataset(tmp.path, dataset, {}, "files.test", std::nullopt, {});
+        db.commit_task(*db.allocate_task(), {{DbChangeType::Insert, dataset}});
+
+        auto *task = db.allocate_task();
+        REQUIRE_THROWS(db.commit_task(
+            *task, {{DbChangeType::Drop, dataset},
+                    {DbChangeType::Insert, "set.missing.db.ursa"}}));
+        CHECK(db.working_sets().size() == 1);
+        CHECK(db.current_tasks().empty());
+        std::set<DatabaseSnapshot *> snapshots;
+        db.collect_garbage(snapshots);
+        CHECK(fs::is_regular_file(tmp.path / dataset));
+        holder.reset();
+        Database reopened(path);
+        CHECK(reopened.working_sets().size() == 1);
+    }
+    SECTION("a drained iterator survives a failed manifest replacement") {
+        auto snap = db.snapshot();
+        auto data = snap.allocate_name("iterator");
+        auto meta = snap.derive_name(data, "itermeta");
+        std::ofstream(data.get_full_path()) << "/sample\n";
+        OnDiskIterator::construct(meta, data, 1);
+        db.commit_task(*db.allocate_task(),
+                       {{DbChangeType::NewIterator, meta.get_filename()}});
+        fs::rename(path, saved_path);
+        fs::create_directory(path);
+
+        REQUIRE_THROWS(db.commit_task(
+            *db.allocate_task(),
+            {{DbChangeType::UpdateIterator, meta.get_filename(), "8:1"}}));
+        CHECK(db.current_tasks().empty());
+        CHECK(fs::is_regular_file(meta.get_full_path()));
+        CHECK(fs::is_regular_file(data.get_full_path()));
+
+        fs::remove(path);
+        fs::rename(saved_path, path);
+        holder.reset();
+        Database reopened(path);
+        CHECK(reopened.get_iterators().count(meta.get_id()) == 1);
+    }
+}
 
 TEST_CASE("iterator data name is the data file", "[iterator]") {
     fs::path dir = make_test_dir("c3");

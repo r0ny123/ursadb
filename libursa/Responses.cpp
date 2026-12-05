@@ -69,7 +69,8 @@ Response Response::error(const std::string &message, bool retry) {
     return r;
 }
 
-Response Response::topology(const std::vector<DatasetEntry> &datasets) {
+Response Response::topology(const std::vector<DatasetEntry> &datasets,
+                            const std::vector<std::string> &quarantined) {
     Response r("topology");
     json datasets_json = std::map<std::string, std::string>{};
     for (auto &dataset : datasets) {
@@ -86,10 +87,12 @@ Response Response::topology(const std::vector<DatasetEntry> &datasets) {
         datasets_json[dataset.id]["taints"] = dataset.taints;
     }
     r.content["result"]["datasets"] = datasets_json;
+    r.content["result"]["quarantined_datasets"] = quarantined;
     return r;
 }
 
-Response Response::status(const std::unordered_map<uint64_t, TaskSpec> &tasks) {
+Response Response::status(const std::unordered_map<uint64_t, TaskSpec> &tasks,
+                          const std::vector<std::string> &quarantined) {
     Response r("status");
     std::vector<json> tasks_json;
     for (auto &[k, task] : tasks) {
@@ -104,6 +107,7 @@ Response Response::status(const std::unordered_map<uint64_t, TaskSpec> &tasks) {
     }
     r.content["result"]["tasks"] = tasks_json;
     r.content["result"]["ursadb_version"] = std::string(ursadb_version_string);
+    r.content["result"]["quarantined_datasets"] = quarantined;
 
     return r;
 }

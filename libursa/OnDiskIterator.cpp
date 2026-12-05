@@ -1,8 +1,10 @@
 #include "OnDiskIterator.h"
 
 #include <fstream>
+#include <sstream>
 
 #include "Json.h"
+#include "Utils.h"
 #include "spdlog/spdlog.h"
 
 OnDiskIterator::OnDiskIterator(const DatabaseName &name,
@@ -19,11 +21,6 @@ OnDiskIterator::OnDiskIterator(const DatabaseName &name,
 void write_itermeta(const DatabaseName &target, uint64_t byte_offset,
                     uint64_t file_offset, uint64_t total_files,
                     const DatabaseName &backing_storage) {
-    DatabaseName tmp_name = target.derive_temporary();
-    std::ofstream iter_file;
-    iter_file.exceptions(std::ofstream::badbit);
-    iter_file.open(tmp_name.get_full_path(), std::ofstream::binary);
-
     json iter_json;
     iter_json["byte_offset"] = byte_offset;
     iter_json["file_offset"] = file_offset;
@@ -31,10 +28,9 @@ void write_itermeta(const DatabaseName &target, uint64_t byte_offset,
     iter_json["backing_storage"] = backing_storage.get_filename();
     iter_json["last_read_timestamp"] = std::time(nullptr);
 
-    iter_file << std::setw(4) << iter_json << std::endl;
-    iter_file.close();
-
-    fs::rename(tmp_name.get_full_path(), target.get_full_path());
+    std::stringstream out;
+    out << std::setw(4) << iter_json << '\n';
+    write_file_atomically(target.get_full_path(), out.str());
 }
 
 void OnDiskIterator::save() {
@@ -62,7 +58,7 @@ OnDiskIterator OnDiskIterator::load(const DatabaseName &name) {
                           file_offset, last_read_timestamp);
 }
 
-void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
+void OnDiskIterator::pop(uint64_t count, std::vector<std::string> *out) {
     // Every name in the data file is terminated by a newline, and the data
     // file holds exactly total_files names. Anything else means the file was
     // truncated, deleted or never fully written: fail loudly instead of
@@ -77,7 +73,7 @@ void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
         throw std::runtime_error("iterator data file is truncated");
     }
 
-    for (int i = 0; i < count && file_offset < total_files; i++) {
+    for (uint64_t i = 0; i < count && file_offset < total_files; i++) {
         std::string next;
         std::getline(reader, next);
         if (reader.fail() || reader.eof() || next.empty()) {
@@ -99,5 +95,6 @@ void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
 void OnDiskIterator::construct(const DatabaseName &location,
                                const DatabaseName &backing_storage,
                                uint64_t total_files) {
+    fsync_path(backing_storage.get_full_path());
     write_itermeta(location, 0, 0, total_files, backing_storage);
 }

@@ -1,6 +1,7 @@
 #include "DatabaseUpgrader.h"
 
 #include <fstream>
+#include <sstream>
 
 #include "Json.h"
 #include "Utils.h"
@@ -29,14 +30,9 @@ json read_json(const fs::path &root, std::string_view path) {
 
 void save_json(const fs::path &root, std::string_view filename,
                const json &dbjson) {
-    std::string tmp_db_name = root / ("upgrade." + random_hex_string(8));
-    std::ofstream db_file;
-    db_file.exceptions(std::ofstream::badbit);
-    db_file.open(tmp_db_name, std::ofstream::binary);
-    db_file << std::setw(4) << dbjson << std::endl;
-    db_file.flush();
-    db_file.close();
-    fs::rename(tmp_db_name, root / filename);
+    std::stringstream out;
+    out << std::setw(4) << dbjson << '\n';
+    write_file_atomically(root / filename, out.str());
 }
 
 // What changed: "max_mem_size" config options was removed, and
@@ -45,7 +41,7 @@ void upgrade_v1_0_0(json *dbjson) {
     json &db = *dbjson;
     db["version"] = "1.3.2";
 
-    if (db.find("config") != db.end()) {
+    if (db.find("config") == db.end()) {
         db["config"] = std::map<std::string, std::string>();
     }
 

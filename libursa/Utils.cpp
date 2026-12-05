@@ -1,11 +1,17 @@
 #include "Utils.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <set>
+#include <sstream>
+#include <system_error>
 
 #include "Json.h"
 #include "Version.h"
@@ -199,13 +205,12 @@ void RunWriter::write(FileId next) {
 
 PosixRunWriter::~PosixRunWriter() {
     if (!buffer_.empty()) {
-        // PosixRunWriter buffer not flushed, fatal error.
-        spdlog::error("PosixRunWriter not flushed before destructing");
-        std::terminate();
+        spdlog::error("PosixRunWriter destroyed with {} unflushed bytes",
+                      buffer_.size());
     }
 }
 
-// Arbitrary run buffer size for PosixRunWriter - 128kb.
+// Arbitrary run buffer size for PosixRunWriter - 128 MiB.
 const uint64_t RUN_BUFFER_SIZE = 128 * 1024 * 1024;
 
 void PosixRunWriter::write(FileId next) {
@@ -268,13 +273,22 @@ void PosixRunWriter::write_raw(FileId base, uint8_t *start,
 }
 
 void PosixRunWriter::flush() {
-    if (!buffer_.empty()) {
-        if (::write(fd_, buffer_.data(), buffer_.size()) !=
-            static_cast<int>(buffer_.size())) {
-            throw std::runtime_error("Failed to flush PosixRunWriter");
+    size_t written = 0;
+    while (written < buffer_.size()) {
+        const auto result =
+            ::write(fd_, buffer_.data() + written, buffer_.size() - written);
+        if (result < 0 && errno == EINTR) {
+            continue;
         }
-        buffer_.clear();
+        if (result <= 0) {
+            const int error = result == 0 ? EIO : errno;
+            buffer_.erase(buffer_.begin(), buffer_.begin() + written);
+            throw std::system_error(error, std::generic_category(),
+                                    "Failed to flush PosixRunWriter");
+        }
+        written += result;
     }
+    buffer_.clear();
 }
 
 uint64_t compress_run(const std::vector<FileId> &run, std::ostream &out) {
@@ -326,12 +340,120 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
         dataset["filename_cache"] = std::string(*fname_cache);
     }
 
-    std::ofstream o;
-    o.exceptions(std::ofstream::badbit);
-    o.open(db_base / fname, std::ofstream::binary);
+    std::stringstream out;
+    out << std::setw(4) << dataset << '\n';
 
-    o << std::setw(4) << dataset << std::endl;
-    o.flush();
+    // Data files must be durable before the metadata that refers to them.
+    for (const auto &index_name : index_names) {
+        fsync_path(db_base / index_name);
+    }
+    fsync_path(db_base / fname_list);
+    if (fname_cache && fs::exists(db_base / std::string(*fname_cache))) {
+        fsync_path(db_base / std::string(*fname_cache));
+    }
+
+    write_file_atomically(db_base / fname, out.str());
+}
+
+void fsync_path(const fs::path &path) {
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + path.string());
+    }
+    if (::fsync(fd) != 0) {
+        const int error = errno;
+        ::close(fd);
+        throw std::system_error(error, std::generic_category(),
+                                "Failed to fsync " + path.string());
+    }
+    ::close(fd);
+}
+
+void write_file_atomically(const fs::path &target, std::string_view contents) {
+    fs::path dir = target.parent_path();
+    if (dir.empty()) {
+        dir = ".";
+    }
+    const fs::path tmp = dir / ("tmp-" + random_hex_string(8) + "-" +
+                                target.filename().string());
+
+    // Open the directory before the rename, so running out of descriptors
+    // fails while the caller can still roll back.
+    int dir_fd;
+    do {
+        dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + dir.string());
+    }
+
+    int fd;
+    do {
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        const int error = errno;
+        ::close(dir_fd);
+        throw std::system_error(error, std::generic_category(),
+                                "Failed to create " + tmp.string());
+    }
+
+    try {
+        size_t written = 0;
+        while (written < contents.size()) {
+            const ssize_t result = ::write(fd, contents.data() + written,
+                                           contents.size() - written);
+            if (result < 0 && errno == EINTR) {
+                continue;
+            }
+            if (result <= 0) {
+                throw std::system_error(result == 0 ? EIO : errno,
+                                        std::generic_category(),
+                                        "Failed to write " + tmp.string());
+            }
+            written += result;
+        }
+        if (::fsync(fd) != 0) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "Failed to fsync " + tmp.string());
+        }
+        const int close_result = ::close(fd);
+        fd = -1;
+        if (close_result != 0) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "Failed to close " + tmp.string());
+        }
+        if (::rename(tmp.c_str(), target.c_str()) != 0) {
+            throw std::system_error(
+                errno, std::generic_category(),
+                "Failed to rename " + tmp.string() + " to " + target.string());
+        }
+    } catch (...) {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        ::unlink(tmp.c_str());
+        ::close(dir_fd);
+        throw;
+    }
+
+    // The new contents are already live, so the caller can't roll back
+    // anymore. If the rename can't be made durable, the state of the page
+    // cache is unknown and only a restart from disk is consistent.
+    if (::fsync(dir_fd) != 0) {
+        const int error = errno;
+        ::close(dir_fd);
+        spdlog::critical("{} was replaced but can't be made durable: {}",
+                         target.string(), std::strerror(error));
+        spdlog::default_logger()->flush();
+        std::abort();
+    }
+    ::close(dir_fd);
 }
 
 std::string bin_str_to_hex(const std::string &str) {

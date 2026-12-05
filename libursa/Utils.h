@@ -99,6 +99,8 @@ class PosixRunWriter {
 
     PosixRunWriter(const PosixRunWriter &other) = delete;
     PosixRunWriter(PosixRunWriter &&other) = default;
+    // Never throws. Unflushed data is discarded and logged: callers must
+    // call flush() on the normal path to learn about write errors.
     ~PosixRunWriter();
 
     // Writes next FileId to the output stream.
@@ -107,7 +109,8 @@ class PosixRunWriter {
     // Writes run of FileIds without decompressing them.
     void write_raw(FileId base, uint8_t *start, const uint8_t *end);
 
-    // Flush buffered changes to the backing fd.
+    // Flush buffered changes to the backing fd. Retries short writes and
+    // throws std::system_error when the data can't be written.
     void flush();
 
     // How many bytes were written by this RunWriter object so far
@@ -147,6 +150,19 @@ constexpr int get_b64_value(uint8_t character) {
         return -1;
     }
 }
+
+// Flushes a file (or a directory entry list) to stable storage.
+// Throws std::system_error on failure.
+void fsync_path(const fs::path &path);
+
+// Replaces `target` with `contents` so that after a crash the file holds
+// either the old or the new contents: the data is written to a temporary
+// file in the same directory, fsynced, renamed over the target, and then
+// the directory itself is fsynced.
+// Failures before the rename throw std::system_error and leave the target
+// untouched, so callers can roll back. A failure after the rename aborts the
+// process: the new contents are already visible but may not be durable.
+void write_file_atomically(const fs::path &target, std::string_view contents);
 
 void store_dataset(const fs::path &db_base, const std::string &fname,
                    const std::set<std::string> &index_names,

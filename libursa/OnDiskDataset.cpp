@@ -1,8 +1,10 @@
 #include "OnDiskDataset.h"
 
 #include <array>
+#include <cerrno>
 #include <fstream>
 #include <set>
+#include <system_error>
 #include <utility>
 
 #include "DatabaseName.h"
@@ -32,9 +34,26 @@ void OnDiskDataset::toggle_taint(const std::string &taint) {
 
 OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
     : name(std::move(fname)), db_base(db_base) {
+    if (!fs::is_regular_file(db_base / name)) {
+        throw std::runtime_error("Dataset metadata is not a regular file: " +
+                                 name);
+    }
     std::ifstream in(db_base / name, std::ifstream::binary);
+    if (!in) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open dataset metadata: " + name);
+    }
     json j;
-    in >> j;
+    try {
+        in >> j;
+    } catch (const json::exception &) {
+        // A read error shows up as a parse error, but it isn't corruption.
+        if (in.bad()) {
+            throw std::system_error(EIO, std::generic_category(),
+                                    "Failed to read dataset metadata: " + name);
+        }
+        throw;
+    }
 
     for (const std::string &index_fname : j["indices"]) {
         indices.emplace_back(db_base / index_fname);
@@ -45,6 +64,10 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
     }
 
     std::string files_fname = j["files"];
+    if (!fs::is_regular_file(db_base / files_fname)) {
+        throw std::runtime_error("Dataset file list is not a regular file: " +
+                                 files_fname);
+    }
     bool needs_save = false;
     std::string cache_fname;
     if (j.count("filename_cache") > 0) {
@@ -54,6 +77,11 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
         needs_save = true;
     }
 
+    if (fs::exists(db_base / cache_fname) &&
+        !fs::is_regular_file(db_base / cache_fname)) {
+        throw std::runtime_error("Dataset namecache is not a regular file: " +
+                                 cache_fname);
+    }
     files_index.emplace(db_base, files_fname, cache_fname);
 
     if (needs_save) {

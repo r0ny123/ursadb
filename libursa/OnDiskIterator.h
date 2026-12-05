@@ -20,7 +20,7 @@ class OnDiskIterator {
     const DatabaseName &get_name() const { return name; }
     const DatabaseName &get_data_name() const { return datafile_name; }
 
-    void pop(int count, std::vector<std::string> *out);
+    void pop(uint64_t count, std::vector<std::string> *out);
     void save();
     void drop();
 

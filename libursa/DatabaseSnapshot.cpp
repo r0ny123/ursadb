@@ -1,10 +1,14 @@
 #include "DatabaseSnapshot.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <fstream>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
-#include "ExclusiveFile.h"
 #include "Indexer.h"
 #include "Utils.h"
 #include "spdlog/spdlog.h"
@@ -13,13 +17,15 @@ DatabaseSnapshot::DatabaseSnapshot(
     fs::path db_name, fs::path db_base, DatabaseConfig config,
     std::map<std::string, OnDiskIterator> iterators,
     std::vector<const OnDiskDataset *> datasets,
-    std::unordered_map<uint64_t, TaskSpec> tasks)
+    std::unordered_map<uint64_t, TaskSpec> tasks,
+    std::vector<std::string> quarantined_datasets)
     : db_name(std::move(db_name)),
       db_base(std::move(db_base)),
       iterators(std::move(iterators)),
       config(std::move(config)),
       datasets(std::move(datasets)),
-      tasks(std::move(tasks)) {}
+      tasks(std::move(tasks)),
+      quarantined_datasets(std::move(quarantined_datasets)) {}
 
 const OnDiskDataset *DatabaseSnapshot::find_dataset(
     const std::string &name) const {
@@ -32,7 +38,8 @@ const OnDiskDataset *DatabaseSnapshot::find_dataset(
 }
 
 void DatabaseSnapshot::read_iterator(Task *task, const std::string &iterator_id,
-                                     int count, std::vector<std::string> *out,
+                                     uint64_t count,
+                                     std::vector<std::string> *out,
                                      uint64_t *out_iterator_position,
                                      uint64_t *out_iterator_files) const {
     *out_iterator_files = 0;
@@ -81,6 +88,16 @@ void DatabaseSnapshot::build_target_list(
 
 void DatabaseSnapshot::find_all_indexed_files(
     std::set<std::string> *existing_files) const {
+    if (!quarantined_datasets.empty()) {
+        std::string names;
+        for (const auto &name : quarantined_datasets) {
+            names += (names.empty() ? "" : ", ") + name;
+        }
+        throw std::runtime_error(
+            "Can't check for already indexed files, these datasets are "
+            "quarantined: " +
+            names + ". Repair or remove them and restart the database.");
+    }
     for (const auto &ds : datasets) {
         ds->for_each_filename([&existing_files](const std::string &fname) {
             existing_files->insert(fname);
@@ -192,19 +209,27 @@ void DatabaseSnapshot::reindex_dataset(Task *task,
 }
 
 DatabaseName DatabaseSnapshot::allocate_name(const std::string &type) const {
-    while (true) {
-        // TODO(unknown): limit this to some sane value (like 10000 etc),
-        // to avoid infinite loop in exceptional cases.
-
+    constexpr int max_attempts = 100;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
         std::stringstream ss;
         std::string id(random_hex_string(8));
         ss << type << "." << id << "." << db_name.string();
         std::string fname = ss.str();
-        ExclusiveFile lock(db_base / fname);
-        if (lock.is_ok()) {
+        const auto path = db_base / fname;
+        const int fd =
+            ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ::close(fd);
             return DatabaseName(db_base, type, id, fname);
         }
+        const int error = errno;
+        if (error != EEXIST && error != EINTR) {
+            throw std::system_error(error, std::generic_category(),
+                                    "Failed to reserve " + path.string());
+        }
     }
+    throw std::runtime_error("Could not reserve a unique " + type +
+                             " filename");
 }
 
 QueryCounters DatabaseSnapshot::execute(const Query &query,
