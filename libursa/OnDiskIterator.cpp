@@ -29,7 +29,7 @@ void write_itermeta(const DatabaseName &target, uint64_t byte_offset,
     iter_json["last_read_timestamp"] = std::time(nullptr);
 
     std::stringstream out;
-    out << std::setw(4) << iter_json << std::endl;
+    out << std::setw(4) << iter_json << '\n';
     write_file_atomically(target.get_full_path(), out.str());
 }
 

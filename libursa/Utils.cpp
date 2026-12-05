@@ -339,7 +339,7 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
     }
 
     std::stringstream out;
-    out << std::setw(4) << dataset << std::endl;
+    out << std::setw(4) << dataset << '\n';
 
     // Data files must be durable before the metadata that refers to them.
     for (const auto &index_name : index_names) {

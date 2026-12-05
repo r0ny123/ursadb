@@ -31,7 +31,7 @@ json read_json(const fs::path &root, std::string_view path) {
 void save_json(const fs::path &root, std::string_view filename,
                const json &dbjson) {
     std::stringstream out;
-    out << std::setw(4) << dbjson << std::endl;
+    out << std::setw(4) << dbjson << '\n';
     write_file_atomically(root / filename, out.str());
 }
 

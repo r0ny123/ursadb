@@ -129,7 +129,7 @@ void Database::save() {
     db_json["config"] = config_.get_raw();
 
     std::stringstream out;
-    out << std::setw(4) << db_json << std::endl;
+    out << std::setw(4) << db_json << '\n';
     write_file_atomically(db_base / db_name, out.str());
     spdlog::info("SAVE: {}", std::string(db_name));
 }
