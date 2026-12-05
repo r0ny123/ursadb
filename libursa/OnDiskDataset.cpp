@@ -85,7 +85,13 @@ OnDiskDataset::OnDiskDataset(const fs::path &db_base, std::string fname)
     files_index.emplace(db_base, files_fname, cache_fname);
 
     if (j.count("filesizes") > 0) {
-        sizes_fname = j["filesizes"].get<std::string>();
+        if (j["filesizes"].is_string()) {
+            sizes_fname = j["filesizes"].get<std::string>();
+        } else {
+            spdlog::warn("Ignoring file sizes of {}: bad metadata", name);
+        }
+    }
+    if (sizes_fname) {
         // Sizes only ever narrow a result, so a size file that is missing
         // or damaged costs speed, not correctness: carry on without it.
         try {

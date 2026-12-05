@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -180,7 +181,7 @@ TEST_CASE("size file round trip and validation", "[filesize]") {
     const std::vector<uint64_t> sizes = {0, 1, FileSizes::UNKNOWN, 1ULL << 40U,
                                          UINT64_MAX - 1};
     FileSizes::write(tmp.path / "sizes.x", sizes);
-    CHECK(fs::file_size(tmp.path / "sizes.x") == 16 + 8 * sizes.size());
+    CHECK(fs::file_size(tmp.path / "sizes.x") == 24 + 8 * sizes.size());
     {
         FileSizes loaded(tmp.path / "sizes.x", sizes.size());
         for (size_t i = 0; i < sizes.size(); i++) {
@@ -207,11 +208,14 @@ TEST_CASE("size file round trip and validation", "[filesize]") {
         CHECK_THROWS(FileSizes(tmp.path / "sizes.y", sizes.size()));
         fs::remove(tmp.path / "sizes.y");
     };
-    corrupt(0);  // magic
-    corrupt(4);  // version
-    corrupt(8);  // count
+    corrupt(0);           // magic
+    corrupt(4);           // version
+    corrupt(8);           // count
+    corrupt(16);          // checksum
+    corrupt(24);          // a value
+    corrupt(24 + 8 * 4);  // the last value
 
-    fs::resize_file(tmp.path / "sizes.x", 16 + 8 * sizes.size() - 1);
+    fs::resize_file(tmp.path / "sizes.x", 24 + 8 * sizes.size() - 1);
     CHECK_THROWS(FileSizes(tmp.path / "sizes.x", sizes.size()));
     fs::resize_file(tmp.path / "sizes.x", 3);
     CHECK_THROWS(FileSizes(tmp.path / "sizes.x", 0));
@@ -709,4 +713,91 @@ TEST_CASE("size leaf agrees with the true file lengths", "[filesize][diff]") {
     }
     // The test is only worth something if bounds do narrow results.
     CHECK(narrowed > 200);
+}
+
+namespace {
+
+// Rewrites a size file as version 1 (no checksum field).
+void downgrade_to_v1(const fs::path &path) {
+    std::string data;
+    {
+        std::ifstream in(path, std::ifstream::binary);
+        data.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    data.erase(16, 8);
+    const uint32_t version = 1;
+    data.replace(4, 4, reinterpret_cast<const char *>(&version), 4);
+    fs::remove(path);
+    std::ofstream(path, std::ofstream::binary) << data;
+}
+
+std::string sizes_path(const fs::path &dir, const std::string &name) {
+    json meta;
+    std::ifstream(dir / name) >> meta;
+    return (dir / meta["filesizes"].get<std::string>()).string();
+}
+
+}  // namespace
+
+TEST_CASE("rotten size values make every size unknown", "[filesize]") {
+    TempDir tmp;
+    std::string a = write_sample(tmp.path, "a", "abcdefghi");
+    std::string b = write_sample(tmp.path, "b", "abcdefghijklmnop");
+    std::string name = build(tmp.path, "a", {a, b});
+    {
+        OnDiskDataset ds(tmp.path, name);
+        CHECK(select(ds, "\"abcdef\" & filesize > 10") == Names{b});
+    }
+    // Flip one byte of a value, leaving the header alone: "a" now claims to
+    // be 4 bytes long.
+    {
+        std::fstream file(sizes_path(tmp.path, name), std::fstream::in |
+                                                          std::fstream::out |
+                                                          std::fstream::binary);
+        file.seekp(24);
+        file.put('\x04');
+    }
+    OnDiskDataset ds(tmp.path, name);
+    CHECK_FALSE(ds.has_file_sizes());
+    CHECK(ds.get_file_size(0) == FileSizes::UNKNOWN);
+    CHECK(select(ds, "\"abcdef\" & filesize > 10") == Names{a, b});
+    CHECK(select(ds, "\"abcdef\" & filesize < 5") == Names{a, b});
+}
+
+TEST_CASE("version 1 size files still load", "[filesize]") {
+    TempDir tmp;
+    std::string a = write_sample(tmp.path, "a", "abcdefghi");
+    std::string b = write_sample(tmp.path, "b", "abcdefghijklmnop");
+    std::string name = build(tmp.path, "a", {a, b});
+    downgrade_to_v1(sizes_path(tmp.path, name));
+    OnDiskDataset ds(tmp.path, name);
+    REQUIRE(ds.has_file_sizes());
+    CHECK(select(ds, "\"abcdef\" & filesize > 10") == Names{b});
+    CHECK(select(ds, "\"abcdef\" & filesize < 10") == Names{a});
+    // Merging writes a current version file.
+    std::string c = write_sample(tmp.path, "c", "abcdefghijklmnopqrstuvw");
+    std::string other = build(tmp.path, "c", {c});
+    std::string merged = merge(tmp.path, "b", {name, other});
+    OnDiskDataset out(tmp.path, merged);
+    REQUIRE(out.has_file_sizes());
+    CHECK(select(out, "\"abcdef\" & filesize > 10") == Names{b, c});
+    std::ifstream in(sizes_path(tmp.path, merged), std::ifstream::binary);
+    uint32_t version = 0;
+    in.seekg(4);
+    in.read(reinterpret_cast<char *>(&version), sizeof(version));
+    CHECK(version == FileSizes::VERSION);
+}
+
+TEST_CASE("a non-string filesizes key means unknown sizes", "[filesize]") {
+    TempDir tmp;
+    std::string a = write_sample(tmp.path, "a", "abcdefghi");
+    std::string b = write_sample(tmp.path, "b", "abcdefghijklmnop");
+    std::string name = build(tmp.path, "a", {a, b});
+    json meta;
+    std::ifstream(tmp.path / name) >> meta;
+    meta["filesizes"] = 7;
+    std::ofstream(tmp.path / name) << meta;
+    OnDiskDataset ds(tmp.path, name);
+    CHECK_FALSE(ds.has_file_sizes());
+    CHECK(select(ds, "\"abcdef\" & filesize > 100") == Names{a, b});
 }

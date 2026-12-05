@@ -13,9 +13,9 @@ def read_sizes(path: Path):
     raw = path.read_bytes()
     magic, version, count = struct.unpack("<4sIQ", raw[:16])
     assert magic == b"SIZE"
-    assert version == 1
-    assert len(raw) == 16 + 8 * count
-    return list(struct.unpack(f"<{count}Q", raw[16:]))
+    assert version == 2
+    assert len(raw) == 24 + 8 * count
+    return list(struct.unpack(f"<{count}Q", raw[24:]))
 
 
 def test_filesize_leaf(ursadb: UrsadbTestContext) -> None:
