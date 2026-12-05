@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <variant>
@@ -877,4 +878,197 @@ TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
         Database reopened(path);
         CHECK(reopened.get_iterators().count(meta.get_id()) == 1);
     }
+}
+
+uint64_t find_max_batch(const std::vector<IndexMergeHelper> &indexes,
+                        uint32_t trigram, uint64_t max_bytes);
+
+TEST_CASE("find_max_batch never exceeds the batch", "[merge]") {
+    // Two indexes, each with a 600-byte run for the last ngram only.
+    const uint64_t max_bytes = 1000;
+    std::vector<IndexMergeHelper> idx;
+    for (int k = 0; k < 2; k++) {
+        std::vector<uint64_t> off(NUM_TRIGRAMS + 1, 16);
+        off[NUM_TRIGRAMS] = 16 + 600;
+        idx.emplace_back(nullptr, 1000, std::move(off));
+    }
+    for (uint32_t start : {0U, NUM_TRIGRAMS - 2, NUM_TRIGRAMS - 1}) {
+        uint64_t n = find_max_batch(idx, start, max_bytes);
+        uint64_t bytes = 0;
+        for (auto &i : idx) {
+            bytes += i.run(start, n).size();
+        }
+        REQUIRE((bytes <= max_bytes));
+        REQUIRE((start + n <= NUM_TRIGRAMS));
+    }
+    // The last ngram alone does not fit: the caller must merge it unbatched.
+    REQUIRE((find_max_batch(idx, NUM_TRIGRAMS - 1, max_bytes) == 0));
+    // Everything fits: the batch runs to the end.
+    REQUIRE((find_max_batch(idx, 0, 1200) == NUM_TRIGRAMS));
+}
+
+namespace {
+
+std::string read_file(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+TEST_CASE("unbatched merge gives the same index as a batched one", "[merge]") {
+    fs::path dir = fs::temp_directory_path() /
+                   ("ursadb_test_merge_" + std::to_string(getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // Three small indexes with overlapping and distinct ngrams.
+    std::vector<std::vector<std::string>> sources = {
+        {"commonstring abc", "commonstring xyz", "unique one"},
+        {"commonstring def"},
+        {"another commonstring", "abcdef", "zzzz", "commonstring 123"},
+    };
+    std::vector<OnDiskIndex> indexes;
+    for (size_t i = 0; i < sources.size(); i++) {
+        FlatIndexBuilder builder(IndexType::GRAM3);
+        for (size_t f = 0; f < sources[i].size(); f++) {
+            const std::string &data = sources[i][f];
+            builder.add_file(f, reinterpret_cast<const uint8_t *>(data.data()),
+                             data.size());
+        }
+        fs::path fname = dir / ("gram3.in" + std::to_string(i));
+        builder.save(fname);
+        indexes.emplace_back(fname);
+    }
+
+    auto merge = [&](const std::string &name, uint64_t max_batch_bytes) {
+        std::vector<IndexMergeHelper> helpers;
+        for (size_t i = 0; i < indexes.size(); i++) {
+            helpers.emplace_back(&indexes[i], sources[i].size(),
+                                 indexes[i].read_run_offsets());
+        }
+        OnDiskIndex::on_disk_merge(dir, name, IndexType::GRAM3, helpers,
+                                   nullptr, max_batch_bytes);
+        return read_file(dir / name);
+    };
+
+    std::string normal = merge("gram3.normal", OnDiskIndex::MAX_BATCH_BYTES);
+    // With a 1-byte batch every non-empty ngram is merged unbatched.
+    std::string tiny = merge("gram3.tiny", 1);
+    // With a few bytes, small ngrams are batched and the common ones are not.
+    std::string small = merge("gram3.small", 4);
+    fs::remove_all(dir);
+
+    REQUIRE((normal.size() > 16));
+    REQUIRE((tiny == normal));
+    REQUIRE((small == normal));
+}
+
+TEST_CASE("numbers out of range are parse errors", "[queryparser]") {
+    REQUIRE_THROWS_AS(parse_command("iterator \"abc\" pop 99999999999999;"),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(
+        parse_command("iterator \"abc\" pop 99999999999999999999999;"),
+        std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command("config set \"merge_max_files\" "
+                                    "99999999999999999999999;"),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command("select min 99999999999 of (\"abc\");"),
+                      std::runtime_error);
+    REQUIRE((parse<IteratorPopCommand>("iterator \"abc\" pop 4000000000;")
+                 .elements_to_pop() == 4000000000ULL));
+}
+
+TEST_CASE("operator chains become one n-ary node", "[queryparser]") {
+    auto cmd = parse<SelectCommand>(R"(select "a" | "b" | "c";)");
+    std::vector<Query> expect_or;
+    expect_or.emplace_back(q(mqs("a")));
+    expect_or.emplace_back(q(mqs("b")));
+    expect_or.emplace_back(q(mqs("c")));
+    Query expected = q_or(std::move(expect_or));
+    REQUIRE((cmd.get_query() == expected));
+
+    // Operators still group to the right: a & b & (c | d | (e & f)).
+    cmd = parse<SelectCommand>(R"(select "a" & "b" & "c" | "d" | "e" & "f";)");
+    std::vector<Query> inner_and;
+    inner_and.emplace_back(q(mqs("e")));
+    inner_and.emplace_back(q(mqs("f")));
+    std::vector<Query> mid_or;
+    mid_or.emplace_back(q(mqs("c")));
+    mid_or.emplace_back(q(mqs("d")));
+    mid_or.emplace_back(q_and(std::move(inner_and)));
+    std::vector<Query> outer_and;
+    outer_and.emplace_back(q(mqs("a")));
+    outer_and.emplace_back(q(mqs("b")));
+    outer_and.emplace_back(q_or(std::move(mid_or)));
+    expected = q_and(std::move(outer_and));
+    REQUIRE((cmd.get_query() == expected));
+}
+
+namespace {
+
+std::string chain_query(int n, const std::string &op) {
+    std::string q = "select ";
+    for (int i = 0; i < n; i++) {
+        q += (i != 0 ? op : "") + "\"abcd\"";
+    }
+    return q + ";";
+}
+
+std::string alternating_query(int n) {
+    std::string q = "select ";
+    for (int i = 0; i < n; i++) {
+        q += (i == 0 ? "" : (i % 2 == 0 ? " | " : " & ")) + "\"abcd\""s;
+    }
+    return q + ";";
+}
+
+std::string nested_query(int n) {
+    return "select " + std::string(n, '(') + "\"abcd\"" + std::string(n, ')') +
+           ";";
+}
+
+std::string nested_min_of_query(int n) {
+    std::string q = "select ";
+    for (int i = 0; i < n; i++) {
+        q += "min 1 of (";
+    }
+    return q + "\"abcd\"" + std::string(n, ')') + ";";
+}
+
+}  // namespace
+
+TEST_CASE("deep queries are rejected, real ones accepted", "[queryparser]") {
+    // Chains of one operator are flat, however long.
+    REQUIRE((parse<SelectCommand>(chain_query(100000, " | "))
+                 .get_query()
+                 .as_queries()
+                 .size() == 100000));
+    parse<SelectCommand>(chain_query(100000, " & "));
+    // A big rule pack: thousands of bracketed rules OR-ed together.
+    std::string pack = "select (";
+    for (int r = 0; r < 4000; r++) {
+        pack += (r != 0 ? " | ((" : "((");
+        for (int i = 0; i < 512; i++) {
+            pack += (i != 0 ? " | " : "") + std::string("\"abcd\"");
+        }
+        pack += ") & min 1 of ((\"ab\" & \"cd\"), \"ef\" | \"gh\"))";
+    }
+    pack += ");";
+    parse<SelectCommand>(pack);
+    // Nesting up to the limit is fine.
+    parse<SelectCommand>(nested_query(999));
+    parse<SelectCommand>(nested_min_of_query(999));
+    parse<SelectCommand>(alternating_query(999));
+    // Operators inside strings and hex do not count.
+    parse<SelectCommand>("select \"" + std::string(20000, '(') + "\";");
+    parse<SelectCommand>("select {41 (42|43) 44};");
+    // Deeper input is rejected before it can overflow the stack.
+    REQUIRE_THROWS_AS(parse_command(nested_query(1001)), std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command(nested_min_of_query(1001)),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command(alternating_query(1003)),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(parse_command(nested_query(100000)), std::runtime_error);
 }

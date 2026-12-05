@@ -1,5 +1,7 @@
 #include "Responses.h"
 
+#include <cstdint>
+
 #include "Version.h"
 
 void Response::write_counters(
@@ -116,4 +118,89 @@ Response Response::config(std::unordered_map<std::string, uint64_t> values) {
     return r;
 }
 
-std::string Response::to_string() const { return content.dump(); }
+// Returns the length of the valid UTF-8 sequence at `pos`, or 0 if the bytes
+// there are not valid UTF-8 (including overlong forms and surrogates).
+static size_t utf8_sequence_length(const std::string &s, size_t pos) {
+    auto byte = [&](size_t i) -> uint8_t {
+        return i < s.size() ? static_cast<uint8_t>(s[i]) : 0;
+    };
+    auto cont = [&](size_t i, uint8_t lo, uint8_t hi) {
+        return byte(i) >= lo && byte(i) <= hi;
+    };
+    uint8_t b0 = byte(pos);
+    if (b0 < 0x80) {
+        return 1;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        return cont(pos + 1, 0x80, 0xBF) ? 2 : 0;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+        uint8_t lo = b0 == 0xE0 ? 0xA0 : 0x80;
+        uint8_t hi = b0 == 0xED ? 0x9F : 0xBF;
+        return cont(pos + 1, lo, hi) && cont(pos + 2, 0x80, 0xBF) ? 3 : 0;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+        uint8_t lo = b0 == 0xF0 ? 0x90 : 0x80;
+        uint8_t hi = b0 == 0xF4 ? 0x8F : 0xBF;
+        return cont(pos + 1, lo, hi) && cont(pos + 2, 0x80, 0xBF) &&
+                       cont(pos + 3, 0x80, 0xBF)
+                   ? 4
+                   : 0;
+    }
+    return 0;
+}
+
+// Replaces every byte that is not part of valid UTF-8 with the text `\xNN`,
+// the same escape that the query language uses for it.
+static std::string escape_invalid_utf8(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t pos = 0; pos < s.size();) {
+        size_t len = utf8_sequence_length(s, pos);
+        if (len == 0) {
+            const char *hex = "0123456789abcdef";
+            auto bad = static_cast<uint8_t>(s[pos]);
+            out += "\\x";
+            out += hex[bad >> 4U];
+            out += hex[bad & 0xFU];
+            pos += 1;
+        } else {
+            out.append(s, pos, len);
+            pos += len;
+        }
+    }
+    return out;
+}
+
+static json escape_invalid_utf8(const json &value) {
+    if (value.is_string()) {
+        return escape_invalid_utf8(value.get<std::string>());
+    }
+    if (value.is_array()) {
+        json out = json::array();
+        for (const auto &item : value) {
+            out.push_back(escape_invalid_utf8(item));
+        }
+        return out;
+    }
+    if (value.is_object()) {
+        json out = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            out[escape_invalid_utf8(it.key())] =
+                escape_invalid_utf8(it.value());
+        }
+        return out;
+    }
+    return value;
+}
+
+std::string Response::to_string() const {
+    try {
+        return content.dump();
+    } catch (const json::type_error &) {
+        // A string, usually a file name, is not valid UTF-8 and can't be put
+        // in JSON as it is. Escape the bad bytes rather than fail the whole
+        // response, so that no result is dropped.
+        return escape_invalid_utf8(content).dump();
+    }
+}
