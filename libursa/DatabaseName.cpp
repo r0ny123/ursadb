@@ -131,7 +131,7 @@ constexpr uintmax_t MAX_DB_FILE_SIZE = 16 * 1024 * 1024;
 static bool maybe_database_file(const fs::path &path) {
     std::error_code ec;
     const uintmax_t size = fs::file_size(path, ec);
-    if (ec || size > MAX_DB_FILE_SIZE) {
+    if (ec) {
         return true;
     }
     std::ifstream in(path, std::ifstream::binary);
@@ -149,6 +149,10 @@ static bool maybe_database_file(const fs::path &path) {
     }
     if (first != '{') {
         return false;
+    }
+    // Too big to parse cheaply. Keep it, it might be a huge db.ursa.
+    if (size > MAX_DB_FILE_SIZE) {
+        return true;
     }
     try {
         json parsed;

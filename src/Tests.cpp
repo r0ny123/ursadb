@@ -1729,6 +1729,16 @@ TEST_CASE("trim keeps files that may be databases", "[trim]") {
     // Unparseable JSON-looking files are kept.
     std::ofstream(dir / "set.44444444.db.ursa") << "{\"datasets\": [";
     REQUIRE_FALSE(is_safe_to_claim(dir, "set.44444444.db.ursa"));
+
+    // Size alone does not protect a file: a big orphan index is claimed,
+    // a big JSON-looking file is kept (it may be a huge database).
+    const uintmax_t big = 20 * 1024 * 1024;
+    std::ofstream(dir / "gram3.set.66666666.db.ursa") << "binary\x01\x02";
+    fs::resize_file(dir / "gram3.set.66666666.db.ursa", big);
+    REQUIRE(is_safe_to_claim(dir, "gram3.set.66666666.db.ursa"));
+    std::ofstream(dir / "set.77777777.db.ursa") << "\n{\"datasets\": [";
+    fs::resize_file(dir / "set.77777777.db.ursa", big);
+    REQUIRE_FALSE(is_safe_to_claim(dir, "set.77777777.db.ursa"));
     fs::remove_all(dir);
 }
 
