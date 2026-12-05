@@ -3,6 +3,7 @@
 #include <experimental/filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 
 #include "Core.h"
@@ -111,12 +112,6 @@ TaskSpec *Database::allocate_task(const std::string &request,
 TaskSpec *Database::allocate_task() { return allocate_task("N/A", "N/A", {}); }
 
 void Database::save() {
-    std::string tmp_db_name =
-        "tmp-" + random_hex_string(8) + "-" + db_name.string();
-    std::ofstream db_file;
-    db_file.exceptions(std::ofstream::badbit);
-    db_file.open(db_base / tmp_db_name, std::ofstream::binary);
-
     json db_json;
     auto dataset_names = quarantined_datasets;
     for (const auto *ds : working_datasets) {
@@ -133,11 +128,9 @@ void Database::save() {
 
     db_json["config"] = config_.get_raw();
 
-    db_file << std::setw(4) << db_json << std::endl;
-    db_file.flush();
-    db_file.close();
-
-    fs::rename(db_base / tmp_db_name, db_base / db_name);
+    std::stringstream out;
+    out << std::setw(4) << db_json << std::endl;
+    write_file_atomically(db_base / db_name, out.str());
     spdlog::info("SAVE: {}", std::string(db_name));
 }
 
@@ -153,7 +146,9 @@ void Database::load_dataset(const std::string &ds) {
 }
 
 void Database::update_iterator(const DatabaseName &name, uint64_t byte_offset,
-                               uint64_t file_offset) {
+                               uint64_t file_offset,
+                               std::vector<OnDiskIterator> *to_drop,
+                               std::set<std::string> *to_save) {
     auto it = iterators.find(name.get_id());
     if (it == iterators.end()) {
         spdlog::warn("Can't update invalid iterator {}", name.get_id());
@@ -161,11 +156,12 @@ void Database::update_iterator(const DatabaseName &name, uint64_t byte_offset,
     }
     OnDiskIterator &iter = it->second;
     if (file_offset >= iter.get_total_files()) {
-        iter.drop();
-        iterators.erase(name.get_id());
+        to_drop->push_back(iter);
+        to_save->erase(name.get_id());
+        iterators.erase(it);
     } else {
         iter.update_offset(byte_offset, file_offset);
-        iter.save();
+        to_save->insert(name.get_id());
     }
 }
 
@@ -216,13 +212,34 @@ void Database::collect_stale_iterators() {
         }
     }
 
+    if (iterator_drop_list.empty()) {
+        return;
+    }
+
+    // Remove the iterators from the db file first, and only then delete
+    // their files, so the db file never points to missing iterators.
+    const auto old_iterators = iterators;
+    std::vector<OnDiskIterator> dropped;
     for (const auto &itername : iterator_drop_list) {
-        iterators.at(itername).drop();
+        dropped.push_back(iterators.at(itername));
         iterators.erase(itername);
     }
 
-    if (!iterator_drop_list.empty()) {
+    try {
         save();
+    } catch (const std::exception &e) {
+        spdlog::error("Failed to collect stale iterators: {}", e.what());
+        iterators = old_iterators;
+        return;
+    }
+
+    for (auto &iter : dropped) {
+        try {
+            iter.drop();
+        } catch (const std::exception &e) {
+            spdlog::error("Failed to remove iterator {}: {}",
+                          iter.get_name().get_filename(), e.what());
+        }
     }
 }
 
@@ -259,61 +276,124 @@ void Database::commit_task(const TaskSpec &spec,
                            const std::vector<DBChange> &changes) {
     uint64_t task_id = spec.id();
 
-    for (const auto &change : changes) {
-        if (change.parameter.empty()) {
-            spdlog::info("CHANGE: {} {}", db_change_to_string(change.type),
-                         change.obj_name);
-        } else {
-            spdlog::info("CHANGE: {} {} ({})", db_change_to_string(change.type),
-                         change.obj_name, change.parameter);
-        }
-        if (change.type == DbChangeType::Insert) {
-            load_dataset(change.obj_name);
-        } else if (change.type == DbChangeType::Drop) {
-            drop_dataset(change.obj_name);
-        } else if (change.type == DbChangeType::Reload) {
-            drop_dataset(change.obj_name);
-            load_dataset(change.obj_name);
-        } else if (change.type == DbChangeType::ToggleTaint) {
-            OnDiskDataset *ds = find_working_dataset(change.obj_name);
-            if (ds == nullptr) {
-                spdlog::warn("ToggleTaint failed - nonexistent dataset");
-                continue;  // suspicious, but maybe task was delayed?
-            }
-            ds->toggle_taint(change.parameter);
-            ds->save();
-        } else if (change.type == DbChangeType::NewIterator) {
-            DatabaseName itname = DatabaseName::parse(db_base, change.obj_name);
-            load_iterator(itname);
-        } else if (change.type == DbChangeType::UpdateIterator) {
-            DatabaseName itname = DatabaseName::parse(db_base, change.obj_name);
-            std::string param = change.parameter;
-            size_t split_loc = param.find(':');
-            if (split_loc == std::string::npos) {
-                throw std::runtime_error("Invalid iterator update parameter");
-            }
-            uint64_t new_bytes = std::stoull(param.substr(0, split_loc));
-            uint64_t new_files = std::stoull(param.substr(split_loc + 1));
-            update_iterator(itname, new_bytes, new_files);
-        } else if (change.type == DbChangeType::ConfigChange) {
-            std::string keyname = change.obj_name;
-            uint64_t value = std::stoull(change.parameter);
-            auto key = ConfigKey::parse(keyname);
-            if (key) {
-                config_.set(*key, value);
-            } else {
-                spdlog::error("Invalid key name in DbChange - bug?");
-            }
-        } else {
-            throw std::runtime_error("unknown change type requested");
-        }
-    }
+    // Remember the in-memory state, so a failed commit can be rolled back
+    // and the database keeps matching what is on disk.
+    const auto old_working = working_datasets;
+    const auto old_loaded_count = loaded_datasets.size();
+    const auto old_iterators = iterators;
+    const auto old_config = config_;
+    std::vector<std::pair<OnDiskDataset *, std::string>> toggled_taints;
+    // Iterator files are only touched after the new db file is in place.
+    std::vector<OnDiskIterator> iterators_to_drop;
+    std::set<std::string> iterators_to_save;
 
-    if (!changes.empty()) {
-        save();
+    try {
+        for (const auto &change : changes) {
+            if (change.parameter.empty()) {
+                spdlog::info("CHANGE: {} {}", db_change_to_string(change.type),
+                             change.obj_name);
+            } else {
+                spdlog::info("CHANGE: {} {} ({})",
+                             db_change_to_string(change.type), change.obj_name,
+                             change.parameter);
+            }
+            if (change.type == DbChangeType::Insert) {
+                load_dataset(change.obj_name);
+            } else if (change.type == DbChangeType::Drop) {
+                drop_dataset(change.obj_name);
+            } else if (change.type == DbChangeType::Reload) {
+                drop_dataset(change.obj_name);
+                load_dataset(change.obj_name);
+            } else if (change.type == DbChangeType::ToggleTaint) {
+                OnDiskDataset *ds = find_working_dataset(change.obj_name);
+                if (ds == nullptr) {
+                    spdlog::warn("ToggleTaint failed - nonexistent dataset");
+                    continue;  // suspicious, but maybe task was delayed?
+                }
+                ds->toggle_taint(change.parameter);
+                toggled_taints.emplace_back(ds, change.parameter);
+                ds->save();
+            } else if (change.type == DbChangeType::NewIterator) {
+                DatabaseName itname =
+                    DatabaseName::parse(db_base, change.obj_name);
+                load_iterator(itname);
+            } else if (change.type == DbChangeType::UpdateIterator) {
+                DatabaseName itname =
+                    DatabaseName::parse(db_base, change.obj_name);
+                std::string param = change.parameter;
+                size_t split_loc = param.find(':');
+                if (split_loc == std::string::npos) {
+                    throw std::runtime_error(
+                        "Invalid iterator update parameter");
+                }
+                uint64_t new_bytes = std::stoull(param.substr(0, split_loc));
+                uint64_t new_files = std::stoull(param.substr(split_loc + 1));
+                update_iterator(itname, new_bytes, new_files,
+                                &iterators_to_drop, &iterators_to_save);
+            } else if (change.type == DbChangeType::ConfigChange) {
+                std::string keyname = change.obj_name;
+                uint64_t value = std::stoull(change.parameter);
+                auto key = ConfigKey::parse(keyname);
+                if (key) {
+                    config_.set(*key, value);
+                } else {
+                    spdlog::error("Invalid key name in DbChange - bug?");
+                }
+            } else {
+                throw std::runtime_error("unknown change type requested");
+            }
+        }
+
+        if (!changes.empty()) {
+            save();
+        }
+    } catch (...) {
+        spdlog::error("COMMIT: task {} failed, rolling back", task_id);
+        working_datasets = old_working;
+        // Forget datasets loaded by this task, but keep their files: they are
+        // not referenced by the db file and can be removed by ursadb_trim.
+        loaded_datasets.erase(loaded_datasets.begin() + old_loaded_count,
+                              loaded_datasets.end());
+        iterators = old_iterators;
+        config_ = old_config;
+        for (auto it = toggled_taints.rbegin(); it != toggled_taints.rend();
+             ++it) {
+            it->first->toggle_taint(it->second);
+            try {
+                it->first->save();
+            } catch (const std::exception &e) {
+                spdlog::error("Failed to restore {}: {}", it->first->get_name(),
+                              e.what());
+            }
+        }
+        erase_task(task_id);
+        throw;
     }
 
     erase_task(task_id);
+
+    for (auto &iter : iterators_to_drop) {
+        try {
+            iter.drop();
+        } catch (const std::exception &e) {
+            spdlog::error("Failed to remove iterator {}: {}",
+                          iter.get_name().get_filename(), e.what());
+        }
+    }
+
+    for (const auto &id : iterators_to_save) {
+        auto it = iterators.find(id);
+        if (it == iterators.end()) {
+            continue;
+        }
+        try {
+            it->second.save();
+        } catch (...) {
+            // Keep the in-memory iterator in sync with the file on disk.
+            it->second = old_iterators.at(id);
+            throw;
+        }
+    }
 }
 
 const TaskSpec &Database::get_task(uint64_t task_id) {

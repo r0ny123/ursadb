@@ -151,6 +151,16 @@ constexpr int get_b64_value(uint8_t character) {
     }
 }
 
+// Flushes a file (or a directory entry list) to stable storage.
+// Throws std::system_error on failure.
+void fsync_path(const fs::path &path);
+
+// Replaces `target` with `contents` so that after a crash the file holds
+// either the old or the new contents: the data is written to a temporary
+// file in the same directory, fsynced, renamed over the target, and then
+// the directory itself is fsynced.
+void write_file_atomically(const fs::path &target, std::string_view contents);
+
 void store_dataset(const fs::path &db_base, const std::string &fname,
                    const std::set<std::string> &index_names,
                    const std::string &fname_list,

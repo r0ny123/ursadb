@@ -1,5 +1,6 @@
 #include "Utils.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -7,6 +8,7 @@
 #include <iomanip>
 #include <random>
 #include <set>
+#include <sstream>
 #include <system_error>
 
 #include "Json.h"
@@ -336,12 +338,96 @@ void store_dataset(const fs::path &db_base, const std::string &fname,
         dataset["filename_cache"] = std::string(*fname_cache);
     }
 
-    std::ofstream o;
-    o.exceptions(std::ofstream::badbit);
-    o.open(db_base / fname, std::ofstream::binary);
+    std::stringstream out;
+    out << std::setw(4) << dataset << std::endl;
 
-    o << std::setw(4) << dataset << std::endl;
-    o.flush();
+    // Data files must be durable before the metadata that refers to them.
+    for (const auto &index_name : index_names) {
+        fsync_path(db_base / index_name);
+    }
+    fsync_path(db_base / fname_list);
+    if (fname_cache && fs::exists(db_base / std::string(*fname_cache))) {
+        fsync_path(db_base / std::string(*fname_cache));
+    }
+
+    write_file_atomically(db_base / fname, out.str());
+}
+
+void fsync_path(const fs::path &path) {
+    int fd;
+    do {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to open " + path.string());
+    }
+    if (::fsync(fd) != 0) {
+        const int error = errno;
+        ::close(fd);
+        throw std::system_error(error, std::generic_category(),
+                                "Failed to fsync " + path.string());
+    }
+    ::close(fd);
+}
+
+void write_file_atomically(const fs::path &target, std::string_view contents) {
+    fs::path dir = target.parent_path();
+    if (dir.empty()) {
+        dir = ".";
+    }
+    const fs::path tmp = dir / ("tmp-" + random_hex_string(8) + "-" +
+                                target.filename().string());
+
+    int fd;
+    do {
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "Failed to create " + tmp.string());
+    }
+
+    try {
+        size_t written = 0;
+        while (written < contents.size()) {
+            const ssize_t result = ::write(fd, contents.data() + written,
+                                           contents.size() - written);
+            if (result < 0 && errno == EINTR) {
+                continue;
+            }
+            if (result <= 0) {
+                throw std::system_error(result == 0 ? EIO : errno,
+                                        std::generic_category(),
+                                        "Failed to write " + tmp.string());
+            }
+            written += result;
+        }
+        if (::fsync(fd) != 0) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "Failed to fsync " + tmp.string());
+        }
+        const int close_result = ::close(fd);
+        fd = -1;
+        if (close_result != 0) {
+            throw std::system_error(errno, std::generic_category(),
+                                    "Failed to close " + tmp.string());
+        }
+        if (::rename(tmp.c_str(), target.c_str()) != 0) {
+            throw std::system_error(
+                errno, std::generic_category(),
+                "Failed to rename " + tmp.string() + " to " + target.string());
+        }
+    } catch (...) {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        ::unlink(tmp.c_str());
+        throw;
+    }
+
+    // The new contents are in place; make the rename itself durable.
+    fsync_path(dir);
 }
 
 std::string bin_str_to_hex(const std::string &str) {

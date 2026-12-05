@@ -14,6 +14,27 @@ def restart(ursadb: UrsadbTestContext) -> None:
     ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
 
 
+def test_failed_commit_replies_with_error(ursadb: UrsadbTestContext) -> None:
+    """A change that can't be saved must not be reported as a success"""
+    ursadb.check_request("ping;")  # make sure the database is loaded
+    saved = ursadb.db.with_name("saved.ursa")
+    ursadb.db.rename(saved)
+    ursadb.db.mkdir()
+
+    response = ursadb.request('config set "query_max_ngram" 32;')
+    assert "error" in response
+
+    # The daemon keeps serving, and the change was not applied.
+    ursadb.check_request(
+        'config get "query_max_ngram";', {"keys": {"query_max_ngram": 16}}
+    )
+
+    ursadb.db.rmdir()
+    saved.rename(ursadb.db)
+    ursadb.check_request('config set "query_max_ngram" 32;')
+    assert json.loads(ursadb.db.read_text())["config"]["query_max_ngram"] == 32
+
+
 def test_unreadable_dataset_is_quarantined(ursadb: UrsadbTestContext) -> None:
     """One broken dataset does not stop the rest of the database"""
     store_files(ursadb, "gram3", {"bad": b"abcdefgh"})

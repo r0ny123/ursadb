@@ -777,3 +777,104 @@ TEST_CASE("iterator counts round trip at 64 bits", "[durability][b11]") {
     CHECK(position == 2);
     CHECK(out == std::vector<std::string>{"first", "second"});
 }
+
+TEST_CASE("dataset metadata is replaced atomically", "[durability][b1]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "set.test.db.ursa";
+    const std::set<std::string> old_taints{"old"};
+    const std::set<std::string> new_taints{"new"};
+    std::ofstream(tmp.path / "files.test") << "/sample\n";
+    store_dataset(tmp.path, path.filename(), {}, "files.test", std::nullopt,
+                  old_taints);
+
+    SECTION("a reader that already opened the file sees the old metadata") {
+        std::ifstream old_file(path);
+        store_dataset(tmp.path, path.filename(), {}, "files.test", std::nullopt,
+                      new_taints);
+        json old_meta;
+        old_file >> old_meta;
+        CHECK(old_meta["taints"] == old_taints);
+
+        json new_meta;
+        std::ifstream(path) >> new_meta;
+        CHECK(new_meta["taints"] == new_taints);
+    }
+    SECTION("failed serialization leaves the previous metadata in place") {
+        REQUIRE_THROWS(store_dataset(tmp.path, path.filename(), {},
+                                     "files.test", std::nullopt, {"\xff"}));
+        json saved;
+        std::ifstream(path) >> saved;
+        CHECK(saved["taints"] == old_taints);
+    }
+}
+
+TEST_CASE("failed commit preserves the working database", "[durability][b1]") {
+    TemporaryDirectory tmp;
+    const auto path = tmp.path / "db.ursa";
+    const auto saved_path = tmp.path / "saved.ursa";
+    Database::create(path);
+    Database db(path);
+
+    SECTION("manifest replacement fails") {
+        const auto key = ConfigKey::database_workers();
+        const auto original = db.config().get(key);
+        fs::rename(path, saved_path);
+        fs::create_directory(path);
+
+        auto *task = db.allocate_task();
+        REQUIRE_THROWS(
+            db.commit_task(*task, {{DbChangeType::ConfigChange, key.key(),
+                                    std::to_string(original + 1)}}));
+        CHECK(db.config().get(key) == original);
+        CHECK(db.current_tasks().empty());
+
+        fs::remove(path);
+        fs::rename(saved_path, path);
+        db.commit_task(*db.allocate_task(),
+                       {{DbChangeType::ConfigChange, key.key(),
+                         std::to_string(original + 1)}});
+        Database reopened(path);
+        CHECK(reopened.config().get(key) == original + 1);
+    }
+    SECTION("an invalid replacement follows a drop") {
+        const std::string dataset = "set.test.db.ursa";
+        std::ofstream(tmp.path / "files.test") << "/sample\n";
+        store_dataset(tmp.path, dataset, {}, "files.test", std::nullopt, {});
+        db.commit_task(*db.allocate_task(), {{DbChangeType::Insert, dataset}});
+
+        auto *task = db.allocate_task();
+        REQUIRE_THROWS(db.commit_task(
+            *task, {{DbChangeType::Drop, dataset},
+                    {DbChangeType::Insert, "set.missing.db.ursa"}}));
+        CHECK(db.working_sets().size() == 1);
+        CHECK(db.current_tasks().empty());
+        std::set<DatabaseSnapshot *> snapshots;
+        db.collect_garbage(snapshots);
+        CHECK(fs::is_regular_file(tmp.path / dataset));
+        Database reopened(path);
+        CHECK(reopened.working_sets().size() == 1);
+    }
+    SECTION("a drained iterator survives a failed manifest replacement") {
+        auto snap = db.snapshot();
+        auto data = snap.allocate_name("iterator");
+        auto meta = snap.derive_name(data, "itermeta");
+        std::ofstream(data.get_full_path()) << "/sample\n";
+        OnDiskIterator::construct(meta, data, 1);
+        db.commit_task(*db.allocate_task(),
+                       {{DbChangeType::NewIterator, meta.get_filename()}});
+        fs::rename(path, saved_path);
+        fs::create_directory(path);
+
+        REQUIRE_THROWS(db.commit_task(
+            *db.allocate_task(),
+            {{DbChangeType::UpdateIterator, meta.get_filename(), "8:1"}}));
+        CHECK(db.current_tasks().empty());
+        CHECK(fs::is_regular_file(meta.get_full_path()));
+        CHECK(fs::is_regular_file(data.get_full_path()));
+
+        fs::remove(path);
+        fs::rename(saved_path, path);
+        Database reopened(path);
+        CHECK(reopened.get_iterators().count(meta.get_id()) == 1);
+    }
+}

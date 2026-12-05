@@ -101,11 +101,22 @@ void NetworkService::handle_response(WorkerContext *wctx) {
     s_recv_padding(&backend, ZMQTRACE);
 
     auto reply{s_recv<std::string>(&backend, ZMQTRACE)};
+
+    // The client may only learn about the result once the task's changes
+    // are durable. If they can't be committed, report an error instead.
+    try {
+        commit_task(wctx);
+    } catch (const std::exception &e) {
+        spdlog::error("TASK: commit failed [{}]: {}", wctx->task->spec().id(),
+                      e.what());
+        wctx->task = std::nullopt;
+        reply = Response::error(std::string("Commit failed: ") + e.what())
+                    .to_string();
+    }
+
     s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
     s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
     s_send(&frontend, reply, ZMQTRACE);
-
-    commit_task(wctx);
 
     std::set<DatabaseSnapshot *> working_snapshots;
 
@@ -115,7 +126,11 @@ void NetworkService::handle_response(WorkerContext *wctx) {
         }
     }
 
-    db.collect_garbage(working_snapshots);
+    try {
+        db.collect_garbage(working_snapshots);
+    } catch (const std::exception &e) {
+        spdlog::error("Garbage collection failed: {}", e.what());
+    }
 }
 
 void NetworkService::poll_backend() {
