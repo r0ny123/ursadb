@@ -496,13 +496,13 @@ TEST_CASE("wide8 plans require only grams indexed for the file",
             CAPTURE(sample, start, length);
             for (const auto &query : plan.as_queries()) {
                 const auto gram = query.as_ngram().trigram;
-                REQUIRE(std::find(indexed.begin(), indexed.end(), gram) !=
-                        indexed.end());
+                REQUIRE((std::find(indexed.begin(), indexed.end(), gram) !=
+                         indexed.end()));
                 ++required_grams;
             }
         }
     }
-    REQUIRE(required_grams > 0);
+    REQUIRE((required_grams > 0));
 }
 
 TEST_CASE("wide8 plans use known preceding bytes", "[ngrams][wide8]") {
@@ -520,8 +520,9 @@ TEST_CASE("wide8 plans use known preceding bytes", "[ngrams][wide8]") {
     for (const auto prefix : {"00 ", "01 ", "FF "}) {
         CAPTURE(prefix);
         const auto queries = plan(prefix + wide);
-        REQUIRE(queries.as_queries().size() == 1);
-        CHECK(queries.as_queries()[0].as_ngram().trigram == text4_pack("abcd"));
+        REQUIRE((queries.as_queries().size() == 1));
+        CHECK(
+            (queries.as_queries()[0].as_ngram().trigram == text4_pack("abcd")));
     }
 }
 
