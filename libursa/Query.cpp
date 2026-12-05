@@ -51,8 +51,9 @@ const SizeBound &Query::as_size_bound() const {
 }
 
 bool Query::operator==(const Query &other) const {
-    return type == other.type && value == other.value &&
-           queries == other.queries && size_bound == other.size_bound;
+    return type == other.type && value == other.value && ngram == other.ngram &&
+           count == other.count && queries == other.queries &&
+           size_bound == other.size_bound;
 }
 
 std::ostream &operator<<(std::ostream &os, const Query &query) {

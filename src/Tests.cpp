@@ -160,6 +160,26 @@ TEST_CASE("select literal with uppercase hex escapes", "[queryparser]") {
     REQUIRE(cmd.get_query() == q(std::move(mqs("MSM"))));
 }
 
+TEST_CASE("wide literal with hex escapes", "[queryparser][b16]") {
+    // YARA treats wide "\x41" exactly like wide "A": 41 00.
+    auto escaped = parse<SelectCommand>(R"(select w"\x41";)");
+    auto plain = parse<SelectCommand>(R"(select w"A";)");
+    REQUIRE(escaped.get_query() == plain.get_query());
+    REQUIRE(plain.get_query() == q(mqs("A\0"s)));
+
+    auto mixed = parse<SelectCommand>(R"(select w"\x41B\x43";)");
+    REQUIRE(mixed.get_query() == q(mqs("A\0B\0C\0"s)));
+
+    QString expect;
+    expect.emplace_back(QToken::wildcard());
+    expect.emplace_back(QToken::single('\0'));
+    expect.emplace_back(QToken::single('A'));
+    expect.emplace_back(QToken::single('\0'));
+    Query expected = q(std::move(expect));
+    auto wildcard = parse<SelectCommand>(R"(select w"\x??A";)");
+    REQUIRE(wildcard.get_query() == expected);
+}
+
 TEST_CASE("select char escapses", "[queryparser]") {
     auto cmd = parse<SelectCommand>(R"(select "\n\t\r\f\b\\\"";)");
     REQUIRE(cmd.get_query() == q(std::move(mqs("\n\t\r\f\b\\\""))));
@@ -209,6 +229,29 @@ TEST_CASE("select min .. of", "[queryparser]") {
     expect_min.emplace_back(q(std::move(mqs("hmm"))));
 
     REQUIRE(cmd.get_query() == q_min_of(2, std::move(expect_min)));
+}
+
+TEST_CASE("query equality looks at every field", "[queryparser][b19]") {
+    auto min_of = [](uint32_t count) {
+        std::vector<Query> subqueries;
+        subqueries.emplace_back(q(mqs("xyz")));
+        subqueries.emplace_back(q(mqs("cat")));
+        subqueries.emplace_back(q(mqs("hmm")));
+        return q_min_of(count, std::move(subqueries));
+    };
+    auto cmd =
+        parse<SelectCommand>(R"(select min 2 of ("xyz", "cat", "hmm");)");
+    REQUIRE(cmd.get_query() == min_of(2));
+    REQUIRE_FALSE(cmd.get_query() == min_of(3));
+
+    // Planned primitives have no text, only an ngram.
+    Query gram_a(PrimitiveQuery(IndexType::GRAM3, gram3_pack("abc")));
+    Query gram_b(PrimitiveQuery(IndexType::GRAM3, gram3_pack("abd")));
+    Query text_a(PrimitiveQuery(IndexType::TEXT4, gram3_pack("abc")));
+    REQUIRE(gram_a ==
+            Query(PrimitiveQuery(IndexType::GRAM3, gram3_pack("abc"))));
+    REQUIRE_FALSE(gram_a == gram_b);
+    REQUIRE_FALSE(gram_a == text_a);
 }
 
 TEST_CASE("select literal without iterator", "[queryparser]") {
@@ -298,6 +341,17 @@ TEST_CASE("index command with taints", "[queryparser]") {
     auto cmd = parse<IndexCommand>(R"(index "aaa" with taints ["kot"];)");
     REQUIRE(cmd.get_paths() == std::vector<std::string>{"aaa"});
     REQUIRE(cmd.taints() == std::set<std::string>{"kot"});
+}
+
+TEST_CASE("index command with types, taints and nocheck",
+          "[queryparser][b23]") {
+    auto cmd = parse<IndexCommand>(
+        R"(index "aaa" "bbb" with [text4, hash4] with taints ["kot"] nocheck;)");
+    REQUIRE(cmd.get_paths() == std::vector<std::string>{"aaa", "bbb"});
+    REQUIRE(cmd.get_index_types() ==
+            std::vector{IndexType::TEXT4, IndexType::HASH4});
+    REQUIRE(cmd.taints() == std::set<std::string>{"kot"});
+    REQUIRE(cmd.ensure_unique() == false);
 }
 
 TEST_CASE("index from command", "[queryparser]") {

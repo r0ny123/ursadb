@@ -61,6 +61,10 @@ class PrimitiveQuery {
     // We want to use PrimitiveQuery in STL containers, and this means they
     // must be comparable using <. Specific order doesn't matter.
     bool operator<(const PrimitiveQuery &rhs) const;
+
+    bool operator==(const PrimitiveQuery &rhs) const {
+        return itype == rhs.itype && trigram == rhs.trigram;
+    }
 };
 
 using QueryPrimitive =
@@ -83,7 +87,7 @@ using SizeFilter = std::function<void(const SizeBound &, QueryResult *result)>;
 class Query {
    public:
     explicit Query(PrimitiveQuery ngram)
-        : type(QueryType::PRIMITIVE), ngram(ngram), value() {}
+        : type(QueryType::PRIMITIVE), value(), ngram(ngram), count(0) {}
     explicit Query(QString &&qstr);
     explicit Query(uint32_t count, std::vector<Query> &&queries);
     explicit Query(const QueryType &type, std::vector<Query> &&queries);
