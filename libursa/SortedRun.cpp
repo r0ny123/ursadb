@@ -1,33 +1,11 @@
 #include "SortedRun.h"
 
 #include <algorithm>
-#include <numeric>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #include "Utils.h"
-
-// Read VLE integer stored under pos.
-uint32_t run_read(uint8_t *pos) {
-    uint64_t acc = 0;
-    uint32_t shift = 0;
-    for (uint8_t *it = pos;; it++) {
-        uint32_t next = *it;
-        acc += (next & 0x7FU) << shift;
-        shift += 7U;
-        if ((next & 0x80U) == 0) {
-            return acc + 1;
-        }
-    }
-}
-
-// Return a pointer to the next encoded integer.
-uint8_t *run_forward(uint8_t *pos) {
-    for (;; pos++) {
-        if ((*pos & 0x80) == 0) {
-            return pos + 1;
-        }
-    }
-}
 
 void SortedRun::validate_compression(bool expected) {
     if (!empty() && is_compressed() != expected) {
@@ -57,56 +35,72 @@ void SortedRun::do_or(SortedRun &other) {
 
 // Read VLE integer under run_it_ and do the intersection.
 void IntersectionHelper::step_single() {
-    uint32_t next = prev_ + run_read(run_it_);
+    const uint8_t *after = run_it_;
+    uint64_t next = next_run_id(next_min_, read_vle(&after, run_end_));
     if (next < *seq_it_) {
-        prev_ = next;
-        run_it_ = run_forward(run_it_);
+        next_min_ = next + 1;
+        run_it_ = after;
         return;
     }
     if (*seq_it_ == next) {
         *seq_out_++ = *seq_it_;
-        prev_ = next;
-        run_it_ = run_forward(run_it_);
+        next_min_ = next + 1;
+        run_it_ = after;
     }
     seq_it_++;
 }
 
 // Read 8 bytes under run_it_. If all are small, intersect them all.
-// Returns true if the method can continue, and false if a large int was found.
+// Returns true if the method can continue, and false if the batch has to go
+// through the slow path (a large int, or ids too close to the FileId limit).
 bool IntersectionHelper::step_by_8() {
     constexpr int BATCH_SIZE = 8;
     constexpr uint64_t VLE_MASK = 0x8080808080808080UL;
 
-    uint64_t *as_qword = (uint64_t *)run_it_;
-    uint64_t hit = (*as_qword & VLE_MASK);
-    if (hit != 0) {
+    // The run has no alignment, so load the bytes with memcpy.
+    uint64_t qword;
+    std::memcpy(&qword, run_it_, sizeof(qword));
+    if ((qword & VLE_MASK) != 0) {
         // A large byte (>0x80) was found, handle them in a slow path.
         return false;
     }
 
-    uint32_t after_batch = prev_ + BATCH_SIZE;
-    after_batch += std::accumulate(run_it_, run_it_ + BATCH_SIZE, 0);
+    // Every byte is a whole number here, the delta minus one, so the last
+    // element of the batch is next_min_ + 7 + sum of the bytes.
+    // Sum the bytes in the register: pairs into 16-bit lanes (each at most
+    // 254), then all four lanes with one multiply (at most 1016).
+    constexpr uint64_t EVEN_BYTES = 0x00FF00FF00FF00FFUL;
+    constexpr uint64_t LANES = 0x0001000100010001UL;
+    const uint64_t pairs = (qword & EVEN_BYTES) + ((qword >> 8U) & EVEN_BYTES);
+    const uint64_t byte_sum = (pairs * LANES) >> 48U;
+    uint64_t last_in_batch = next_min_ + BATCH_SIZE - 1 + byte_sum;
 
     // Fast-fast path. Maybe we can just add all 8 bytes and still are
     // below the next sequence byte (i.e. nothing to do in intersection).
-    if (after_batch < *seq_it_) {
+    // That also keeps every id of the batch within the FileId range.
+    if (last_in_batch < *seq_it_) {
         run_it_ += BATCH_SIZE;
-        prev_ = after_batch;
+        next_min_ = last_in_batch + 1;
         return true;
     }
 
+    if (last_in_batch > std::numeric_limits<FileId>::max()) {
+        // Let step_single check every element against the limit.
+        return false;
+    }
+
     // Regular batch: like step_single but we know are only dealing with bytes.
-    for (uint8_t *end = run_it_ + BATCH_SIZE;
+    for (const uint8_t *end = run_it_ + BATCH_SIZE;
          run_it_ < end && seq_it_ < seq_end_;) {
-        uint32_t next = prev_ + *run_it_ + 1;
+        uint64_t next = next_min_ + *run_it_;
         if (next < *seq_it_) {
-            prev_ = next;
+            next_min_ = next + 1;
             run_it_ += 1;
             continue;
         }
         if (*seq_it_ == next) {
             *seq_out_++ = *seq_it_;
-            prev_ = next;
+            next_min_ = next + 1;
             run_it_ += 1;
         }
         seq_it_++;
@@ -116,7 +110,9 @@ bool IntersectionHelper::step_by_8() {
 
 // Do the intersection in batches of 8 bytes at once.
 void IntersectionHelper::intersect_by_8() {
-    while (run_it_ < run_end_ - 8 && seq_it_ < seq_end_) {
+    // Compare lengths rather than run_end_ - 8, which points before the
+    // start of a short run.
+    while (run_end_ - run_it_ > 8 && seq_it_ < seq_end_) {
         if (step_by_8()) {
             continue;
         }

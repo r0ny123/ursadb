@@ -1,5 +1,6 @@
 #define CATCH_CONFIG_MAIN
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -7,8 +8,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
+#include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -16,16 +20,20 @@
 #include "catch/Catch.h"
 #include "libursa/BitmapIndexBuilder.h"
 #include "libursa/Database.h"
+#include "libursa/DatabaseName.h"
 #include "libursa/DatabaseSnapshot.h"
 #include "libursa/DatabaseUpgrader.h"
+#include "libursa/DatasetBuilder.h"
 #include "libursa/FlatIndexBuilder.h"
 #include "libursa/IndexBuilder.h"
+#include "libursa/Indexer.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/OnDiskIndex.h"
 #include "libursa/Query.h"
 #include "libursa/QueryParser.h"
 #include "libursa/RawFile.h"
 #include "libursa/ResultWriter.h"
+#include "libursa/SortedRun.h"
 #include "libursa/Utils.h"
 
 // For string literal ( "xxx"s ).
@@ -1361,4 +1369,210 @@ TEST_CASE("deep queries are rejected, real ones accepted", "[queryparser]") {
     REQUIRE_THROWS_AS(parse_command(alternating_query(1003)),
                       std::runtime_error);
     REQUIRE_THROWS_AS(parse_command(nested_query(100000)), std::runtime_error);
+}
+
+namespace {
+
+std::vector<uint8_t> compressed(const std::vector<FileId> &ids) {
+    std::stringstream ss;
+    compress_run(ids, ss);
+    std::string s = ss.str();
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+// Intersects `seq` with the compressed `run`, through IntersectionHelper.
+std::vector<FileId> and_compressed(std::vector<FileId> seq,
+                                   std::vector<uint8_t> run) {
+    SortedRun left(std::move(seq));
+    SortedRun right(std::move(run));
+    left.do_and(right);
+    return left.decompressed();
+}
+
+std::vector<FileId> decode(const std::vector<uint8_t> &run) {
+    return read_compressed_run(run.data(), run.data() + run.size());
+}
+
+}  // namespace
+
+TEST_CASE("truncated runs are errors and never read past the end", "[vle]") {
+    // The last number has its continuation bit set, so the run ends in the
+    // middle of it. The vectors are sized exactly, so a read past the end is
+    // a heap overflow under ASan.
+    std::vector<uint8_t> run{0x05, 0x80};
+    REQUIRE_THROWS_AS(and_compressed({100, 200}, run), std::runtime_error);
+    REQUIRE_THROWS_AS(decode(run), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({100, 200}, {0x80}), std::runtime_error);
+    // Long enough for the 8-byte fast path, truncated at the end.
+    std::vector<uint8_t> long_run(20, 0x01);
+    long_run.push_back(0xFF);
+    REQUIRE_THROWS_AS(decode(long_run), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1000}, long_run), std::runtime_error);
+}
+
+TEST_CASE("numbers longer than 64 bits are errors", "[vle]") {
+    // Eleven bytes: the shift would reach 70, which is undefined behaviour
+    // on a 32 or 64-bit integer.
+    std::vector<uint8_t> overlong(10, 0x80);
+    overlong.push_back(0x01);
+    REQUIRE_THROWS_AS(decode(overlong), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1}, overlong), std::runtime_error);
+    // Ten bytes, but the last one holds more than the 64th bit.
+    std::vector<uint8_t> too_big(9, 0xFF);
+    too_big.push_back(0x02);
+    REQUIRE_THROWS_AS(decode(too_big), std::runtime_error);
+    // A valid 64-bit number that isn't a valid FileId.
+    std::vector<uint8_t> max64(9, 0xFF);
+    max64.push_back(0x01);
+    REQUIRE_THROWS_AS(decode(max64), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1}, max64), std::runtime_error);
+    // Ids past the FileId range, reached through a sum of deltas.
+    std::vector<uint8_t> past_max = compressed({0xFFFFFFFFU});
+    past_max.push_back(0x00);
+    REQUIRE_THROWS_AS(decode(past_max), std::runtime_error);
+}
+
+TEST_CASE("ids at the top of the FileId range round trip", "[vle]") {
+    std::vector<FileId> ids{0, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFEU,
+                            0xFFFFFFFFU};
+    std::vector<uint8_t> run = compressed(ids);
+    REQUIRE(decode(run) == ids);
+    REQUIRE(and_compressed({0x7FFFFFFFU, 0xFFFFFFFFU}, run) ==
+            std::vector<FileId>{0x7FFFFFFFU, 0xFFFFFFFFU});
+    // Small deltas across 0x7fffffff go through the 8-byte fast path, which
+    // used to overflow a signed 32-bit counter there.
+    std::vector<FileId> dense;
+    for (FileId i = 0x7FFFFFF0U; i < 0x80000020U; i += 2) {
+        dense.push_back(i);
+    }
+    REQUIRE(and_compressed({0x7FFFFFFEU, 0x80000000U, 0x80000001U, 0x8000001EU},
+                           compressed(dense)) ==
+            std::vector<FileId>{0x7FFFFFFEU, 0x80000000U, 0x8000001EU});
+    // The same near the very top of the range.
+    std::vector<FileId> top;
+    for (uint64_t i = 0xFFFFFFE1U; i <= 0xFFFFFFFFU; i += 3) {
+        top.push_back(static_cast<FileId>(i));
+    }
+    REQUIRE(and_compressed({0xFFFFFFE0U, 0xFFFFFFE1U, 0xFFFFFFFFU},
+                           compressed(top)) ==
+            std::vector<FileId>{0xFFFFFFE1U, 0xFFFFFFFFU});
+}
+
+TEST_CASE("run writers refuse ids that don't increase", "[vle]") {
+    // This was an assert, compiled out in release builds, and the negative
+    // delta was written as a dangling continuation byte.
+    std::stringstream ss;
+    REQUIRE_THROWS_AS(compress_run({5, 5}, ss), std::runtime_error);
+    REQUIRE_THROWS_AS(compress_run({5, 3}, ss), std::runtime_error);
+
+    fs::path dir = make_test_dir("vle_writer");
+    RawFile out((dir / "out").string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    PosixRunWriter writer(out.get());
+    writer.write(7);
+    REQUIRE_THROWS_AS(writer.write(7), std::runtime_error);
+    REQUIRE_THROWS_AS(writer.write(1), std::runtime_error);
+    writer.flush();
+    fs::remove_all(dir);
+}
+
+TEST_CASE("write_raw rejects corrupted source runs", "[vle][merge]") {
+    fs::path dir = make_test_dir("vle_raw");
+    RawFile out((dir / "out").string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    PosixRunWriter writer(out.get());
+
+    // A good run is copied and rebased.
+    std::vector<uint8_t> good = compressed({1, 2, 300});
+    writer.write_raw(10, good.data(), good.data() + good.size());
+    writer.flush();
+    std::string bytes = read_file(dir / "out");
+    const auto *data = reinterpret_cast<const uint8_t *>(bytes.data());
+    REQUIRE(read_compressed_run(data, data + bytes.size()) ==
+            std::vector<FileId>{11, 12, 310});
+
+    // The first number is truncated. It used to be decoded with no end.
+    std::vector<uint8_t> trunc_first{0x80};
+    writer.reset();
+    REQUIRE_THROWS_AS(writer.write_raw(0, trunc_first.data(),
+                                       trunc_first.data() + trunc_first.size()),
+                      std::runtime_error);
+    // The run ends in the middle of a later number.
+    std::vector<uint8_t> trunc_last{0x01, 0x02, 0x81};
+    writer.reset();
+    REQUIRE_THROWS_AS(writer.write_raw(0, trunc_last.data(),
+                                       trunc_last.data() + trunc_last.size()),
+                      std::runtime_error);
+    // An overlong number in the middle of the run.
+    std::vector<uint8_t> overlong{0x01};
+    overlong.insert(overlong.end(), 10, 0x80);
+    overlong.push_back(0x01);
+    writer.reset();
+    REQUIRE_THROWS_AS(
+        writer.write_raw(0, overlong.data(), overlong.data() + overlong.size()),
+        std::runtime_error);
+    // Rebasing past the FileId range.
+    writer.reset();
+    std::vector<uint8_t> high = compressed({0xFFFFFFF0U});
+    REQUIRE_THROWS_AS(
+        writer.write_raw(0x100, high.data(), high.data() + high.size()),
+        std::runtime_error);
+    writer.flush();
+    fs::remove_all(dir);
+}
+
+TEST_CASE("intersection matches std::set_intersection on random runs",
+          "[vle][intersection]") {
+    std::mt19937_64 rng(20261205);
+    auto pick = [&rng](uint64_t lo, uint64_t hi) {
+        return std::uniform_int_distribution<uint64_t>(lo, hi)(rng);
+    };
+    const uint64_t max_id = std::numeric_limits<FileId>::max();
+    for (int iter = 0; iter < 20000; iter++) {
+        // Start anywhere, but often near the interesting edges.
+        uint64_t start;
+        switch (pick(0, 3)) {
+            case 0:
+                start = pick(0, 1000);
+                break;
+            case 1:
+                start = 0x7FFFFFFFU - pick(0, 3000);
+                break;
+            case 2:
+                start = max_id - pick(0, 30000);
+                break;
+            default:
+                start = pick(0, max_id);
+        }
+        // Mostly small gaps (the 8-byte fast path) with some big ones.
+        const uint64_t big_percent = pick(0, 30);
+        const uint64_t count = pick(0, 300);
+        std::vector<FileId> run_ids;
+        for (uint64_t id = start; run_ids.size() < count && id <= max_id;) {
+            run_ids.push_back(static_cast<FileId>(id));
+            uint64_t gap =
+                pick(0, 99) < big_percent ? pick(1, 1U << 20U) : pick(1, 128);
+            id += gap;
+        }
+        // The other side: some ids from the run, some around them.
+        std::set<FileId> seq_set;
+        const uint64_t seq_count = pick(0, 200);
+        for (uint64_t i = 0; i < seq_count; i++) {
+            if (!run_ids.empty() && pick(0, 1) == 0) {
+                seq_set.insert(run_ids[pick(0, run_ids.size() - 1)]);
+            } else {
+                uint64_t base = run_ids.empty() ? start : run_ids[0];
+                uint64_t v = base + pick(0, 200000);
+                if (v <= max_id) {
+                    seq_set.insert(static_cast<FileId>(v));
+                }
+            }
+        }
+        std::vector<FileId> seq(seq_set.begin(), seq_set.end());
+
+        std::vector<FileId> expected;
+        std::set_intersection(seq.begin(), seq.end(), run_ids.begin(),
+                              run_ids.end(), std::back_inserter(expected));
+        std::vector<uint8_t> run = compressed(run_ids);
+        REQUIRE(decode(run) == run_ids);
+        REQUIRE(and_compressed(seq, run) == expected);
+    }
 }

@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -191,7 +192,12 @@ void gen_h4grams(const uint8_t *mem, uint64_t size, const TrigramCallback &cb) {
 }
 
 void RunWriter::write(FileId next) {
-    assert(next > prev);
+    // A run must be strictly increasing, or the deltas below go negative and
+    // turn into huge numbers on disk. This used to be an assert, which is
+    // compiled out in release builds.
+    if (static_cast<int64_t>(next) <= prev) {
+        throw std::runtime_error("run is not strictly increasing");
+    }
     int64_t diff = (next - prev) - 1;
     while (diff >= 0x80U) {
         out_bytes++;
@@ -214,7 +220,9 @@ PosixRunWriter::~PosixRunWriter() {
 const uint64_t RUN_BUFFER_SIZE = 128 * 1024 * 1024;
 
 void PosixRunWriter::write(FileId next) {
-    assert(next > prev_);
+    if (static_cast<int64_t>(next) <= prev_) {
+        throw std::runtime_error("run is not strictly increasing");
+    }
     int64_t diff = (next - prev_) - 1;
     while (diff >= 0x80U) {
         out_bytes_++;
@@ -230,44 +238,34 @@ void PosixRunWriter::write(FileId next) {
     }
 }
 
-FileId decompress_single(uint8_t **ptrptr) {
-    uint32_t shift = 0;
-    uint8_t *&ptr = *ptrptr;
-    for (uint64_t acc = 0;; ptr++) {
-        acc += (*ptr & 0x7FU) << shift;
-        if ((*ptr & 0x80U) == 0) {
-            ptr++;
-            return acc;
-        }
-        shift += 7U;
-    }
-}
-
 void PosixRunWriter::write_raw(FileId base, uint8_t *start,
                                const uint8_t *end) {
     // Special case: when the range is empty, do nothing.
     if (end == start) {
         return;
     }
-    // Decompress the first element and write it.
-    uint64_t next = decompress_single(&start);
-    write(base + next);
+    // The first element is relative to -1, so it's rebased on `base` and
+    // written again.
+    const uint8_t *ptr = start;
+    write(next_run_id(base, read_vle(&ptr, end)));
 
-    // Write all the other bytes unchanged, and compute the new last element.
-    uint64_t acc = 0;
-    uint32_t shift = 0;
-    for (const uint8_t *ptr = start; ptr < end; ++ptr) {
-        out_bytes_++;
-        buffer_.push_back(*ptr);
+    // The other elements are relative to the previous one, so the bytes are
+    // copied unchanged. Decode them first anyway: that finds the new last
+    // element, and a corrupted source run fails here instead of being copied
+    // into the merged index.
+    const uint8_t *rest = ptr;
+    while (ptr < end) {
+        prev_ = next_run_id(prev_ + 1, read_vle(&ptr, end));
+    }
+    // Copy in pieces, so a huge run doesn't grow the buffer past the limit.
+    while (rest < end) {
+        auto chunk = static_cast<size_t>(
+            std::min<uint64_t>(end - rest, RUN_BUFFER_SIZE));
+        buffer_.insert(buffer_.end(), rest, rest + chunk);
+        out_bytes_ += chunk;
+        rest += chunk;
         if (buffer_.size() > RUN_BUFFER_SIZE) {
             flush();
-        }
-        acc += (*ptr & 0x7FU) << shift;
-        shift += 7U;
-        if ((*ptr & 0x80U) == 0) {
-            prev_ += acc + 1;
-            acc = 0;
-            shift = 0;
         }
     }
 }
@@ -301,24 +299,19 @@ uint64_t compress_run(const std::vector<FileId> &run, std::ostream &out) {
     return writer.written_bytes();
 }
 
+void throw_corrupted_run(const char *what) {
+    throw std::runtime_error(std::string("corrupted run: ") + what);
+}
+
 std::vector<FileId> read_compressed_run(const uint8_t *start,
                                         const uint8_t *end) {
     std::vector<FileId> res;
-    uint64_t acc = 0;
-    uint32_t shift = 0;
-    int64_t prev = -1;
+    uint64_t next_min = 0;
 
-    for (const uint8_t *ptr = start; ptr < end; ++ptr) {
-        uint32_t next = *ptr;
-
-        acc += (next & 0x7FU) << shift;
-        shift += 7U;
-        if ((next & 0x80U) == 0) {
-            prev += acc + 1;
-            res.push_back(prev);
-            acc = 0;
-            shift = 0;
-        }
+    for (const uint8_t *ptr = start; ptr < end;) {
+        FileId next = next_run_id(next_min, read_vle(&ptr, end));
+        res.push_back(next);
+        next_min = uint64_t{next} + 1;
     }
 
     return res;

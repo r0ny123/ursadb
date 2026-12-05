@@ -2,8 +2,10 @@
 
 #include <experimental/filesystem>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -128,8 +130,72 @@ class PosixRunWriter {
 // encoding that stores date more efficiently. Uncompressed format is a vector.
 // Functions here convert from one representation to another.
 uint64_t compress_run(const std::vector<FileId> &run, std::ostream &out);
+// Throws std::runtime_error when the bytes are not a valid run.
 std::vector<FileId> read_compressed_run(const uint8_t *start,
                                         const uint8_t *end);
+
+// Throws std::runtime_error("corrupted run: <what>"). Kept out of line, so
+// the hot decoding paths below stay small.
+[[noreturn]] void throw_corrupted_run(const char *what);
+
+// Reads one variable length integer from [*ptr, end) and moves *ptr past it.
+// Every byte holds 7 bits, lowest first, and the high bit says that more
+// bytes follow. A run ending in the middle of a number, or a number that
+// doesn't fit in 64 bits, is corrupted data: throw instead of reading past
+// the end or shifting by 64 or more.
+inline uint64_t read_vle(const uint8_t **ptr, const uint8_t *end) {
+    constexpr uint32_t LAST_SHIFT = 63;
+    const uint8_t *pos = *ptr;
+    // Most numbers in a run are one byte long.
+    if (pos < end && *pos < 0x80U) {
+        *ptr = pos + 1;
+        return *pos;
+    }
+    uint64_t acc = 0;
+    if (end - pos >= 10) {
+        // Far enough from the end that no number can run past it.
+        for (uint32_t shift = 0; shift < LAST_SHIFT; shift += 7) {
+            const uint64_t byte = *pos++;
+            acc |= (byte & 0x7FU) << shift;
+            if ((byte & 0x80U) == 0) {
+                *ptr = pos;
+                return acc;
+            }
+        }
+        if (*pos > 1) {
+            throw_corrupted_run("number exceeds 64 bits");
+        }
+        acc |= uint64_t{*pos} << LAST_SHIFT;
+        *ptr = pos + 1;
+        return acc;
+    }
+    for (uint32_t shift = 0; pos < end; shift += 7) {
+        const uint64_t byte = *pos++;
+        const uint64_t bits = byte & 0x7FU;
+        if (shift == LAST_SHIFT && (bits > 1 || (byte & 0x80U) != 0)) {
+            throw_corrupted_run("number exceeds 64 bits");
+        }
+        acc |= bits << shift;
+        if ((byte & 0x80U) == 0) {
+            *ptr = pos;
+            return acc;
+        }
+    }
+    throw_corrupted_run("truncated number");
+}
+
+// Returns the FileId that is `delta` above `next_min`, the smallest id the
+// next element of a run may have. Throws if it doesn't fit in a FileId.
+inline FileId next_run_id(uint64_t next_min, uint64_t delta) {
+    constexpr uint64_t MAX_ID = std::numeric_limits<FileId>::max();
+    // One check on the sum. next_min is at most 2^32, so if the 64-bit
+    // addition wraps the result is smaller than next_min.
+    const uint64_t next = next_min + delta;
+    if (next > MAX_ID || next < next_min) {
+        throw_corrupted_run("file id out of range");
+    }
+    return static_cast<FileId>(next);
+}
 
 std::string get_index_type_name(IndexType type);
 std::optional<IndexType> index_type_from_string(const std::string &type);
