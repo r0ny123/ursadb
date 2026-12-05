@@ -1,5 +1,6 @@
 #define CATCH_CONFIG_MAIN
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -7,8 +8,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
+#include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -16,16 +20,20 @@
 #include "catch/Catch.h"
 #include "libursa/BitmapIndexBuilder.h"
 #include "libursa/Database.h"
+#include "libursa/DatabaseName.h"
 #include "libursa/DatabaseSnapshot.h"
 #include "libursa/DatabaseUpgrader.h"
+#include "libursa/DatasetBuilder.h"
 #include "libursa/FlatIndexBuilder.h"
 #include "libursa/IndexBuilder.h"
+#include "libursa/Indexer.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/OnDiskIndex.h"
 #include "libursa/Query.h"
 #include "libursa/QueryParser.h"
 #include "libursa/RawFile.h"
 #include "libursa/ResultWriter.h"
+#include "libursa/SortedRun.h"
 #include "libursa/Utils.h"
 
 // For string literal ( "xxx"s ).
@@ -1361,4 +1369,448 @@ TEST_CASE("deep queries are rejected, real ones accepted", "[queryparser]") {
     REQUIRE_THROWS_AS(parse_command(alternating_query(1003)),
                       std::runtime_error);
     REQUIRE_THROWS_AS(parse_command(nested_query(100000)), std::runtime_error);
+}
+
+namespace {
+
+std::vector<uint8_t> compressed(const std::vector<FileId> &ids) {
+    std::stringstream ss;
+    compress_run(ids, ss);
+    std::string s = ss.str();
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+// Intersects `seq` with the compressed `run`, through IntersectionHelper.
+std::vector<FileId> and_compressed(std::vector<FileId> seq,
+                                   std::vector<uint8_t> run) {
+    SortedRun left(std::move(seq));
+    SortedRun right(std::move(run));
+    left.do_and(right);
+    return left.decompressed();
+}
+
+std::vector<FileId> decode(const std::vector<uint8_t> &run) {
+    return read_compressed_run(run.data(), run.data() + run.size());
+}
+
+}  // namespace
+
+TEST_CASE("truncated runs are errors and never read past the end", "[vle]") {
+    // The last number has its continuation bit set, so the run ends in the
+    // middle of it. The vectors are sized exactly, so a read past the end is
+    // a heap overflow under ASan.
+    std::vector<uint8_t> run{0x05, 0x80};
+    REQUIRE_THROWS_AS(and_compressed({100, 200}, run), std::runtime_error);
+    REQUIRE_THROWS_AS(decode(run), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({100, 200}, {0x80}), std::runtime_error);
+    // Long enough for the 8-byte fast path, truncated at the end.
+    std::vector<uint8_t> long_run(20, 0x01);
+    long_run.push_back(0xFF);
+    REQUIRE_THROWS_AS(decode(long_run), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1000}, long_run), std::runtime_error);
+}
+
+TEST_CASE("numbers longer than 64 bits are errors", "[vle]") {
+    // Eleven bytes: the shift would reach 70, which is undefined behaviour
+    // on a 32 or 64-bit integer.
+    std::vector<uint8_t> overlong(10, 0x80);
+    overlong.push_back(0x01);
+    REQUIRE_THROWS_AS(decode(overlong), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1}, overlong), std::runtime_error);
+    // Ten bytes, but the last one holds more than the 64th bit.
+    std::vector<uint8_t> too_big(9, 0xFF);
+    too_big.push_back(0x02);
+    REQUIRE_THROWS_AS(decode(too_big), std::runtime_error);
+    // A valid 64-bit number that isn't a valid FileId.
+    std::vector<uint8_t> max64(9, 0xFF);
+    max64.push_back(0x01);
+    REQUIRE_THROWS_AS(decode(max64), std::runtime_error);
+    REQUIRE_THROWS_AS(and_compressed({1}, max64), std::runtime_error);
+    // Ids past the FileId range, reached through a sum of deltas.
+    std::vector<uint8_t> past_max = compressed({0xFFFFFFFFU});
+    past_max.push_back(0x00);
+    REQUIRE_THROWS_AS(decode(past_max), std::runtime_error);
+}
+
+TEST_CASE("ids at the top of the FileId range round trip", "[vle]") {
+    std::vector<FileId> ids{0, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFEU,
+                            0xFFFFFFFFU};
+    std::vector<uint8_t> run = compressed(ids);
+    REQUIRE(decode(run) == ids);
+    REQUIRE(and_compressed({0x7FFFFFFFU, 0xFFFFFFFFU}, run) ==
+            std::vector<FileId>{0x7FFFFFFFU, 0xFFFFFFFFU});
+    // Small deltas across 0x7fffffff go through the 8-byte fast path, which
+    // used to overflow a signed 32-bit counter there.
+    std::vector<FileId> dense;
+    for (FileId i = 0x7FFFFFF0U; i < 0x80000020U; i += 2) {
+        dense.push_back(i);
+    }
+    REQUIRE(and_compressed({0x7FFFFFFEU, 0x80000000U, 0x80000001U, 0x8000001EU},
+                           compressed(dense)) ==
+            std::vector<FileId>{0x7FFFFFFEU, 0x80000000U, 0x8000001EU});
+    // The same near the very top of the range.
+    std::vector<FileId> top;
+    for (uint64_t i = 0xFFFFFFE1U; i <= 0xFFFFFFFFU; i += 3) {
+        top.push_back(static_cast<FileId>(i));
+    }
+    REQUIRE(and_compressed({0xFFFFFFE0U, 0xFFFFFFE1U, 0xFFFFFFFFU},
+                           compressed(top)) ==
+            std::vector<FileId>{0xFFFFFFE1U, 0xFFFFFFFFU});
+}
+
+TEST_CASE("run writers refuse ids that don't increase", "[vle]") {
+    // This was an assert, compiled out in release builds, and the negative
+    // delta was written as a dangling continuation byte.
+    std::stringstream ss;
+    REQUIRE_THROWS_AS(compress_run({5, 5}, ss), std::runtime_error);
+    REQUIRE_THROWS_AS(compress_run({5, 3}, ss), std::runtime_error);
+
+    fs::path dir = make_test_dir("vle_writer");
+    RawFile out((dir / "out").string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    PosixRunWriter writer(out.get());
+    writer.write(7);
+    REQUIRE_THROWS_AS(writer.write(7), std::runtime_error);
+    REQUIRE_THROWS_AS(writer.write(1), std::runtime_error);
+    writer.flush();
+    fs::remove_all(dir);
+}
+
+TEST_CASE("write_raw rejects corrupted source runs", "[vle][merge]") {
+    fs::path dir = make_test_dir("vle_raw");
+    RawFile out((dir / "out").string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    PosixRunWriter writer(out.get());
+
+    // A good run is copied and rebased.
+    std::vector<uint8_t> good = compressed({1, 2, 300});
+    writer.write_raw(10, good.data(), good.data() + good.size());
+    writer.flush();
+    std::string bytes = read_file(dir / "out");
+    const auto *data = reinterpret_cast<const uint8_t *>(bytes.data());
+    REQUIRE(read_compressed_run(data, data + bytes.size()) ==
+            std::vector<FileId>{11, 12, 310});
+
+    // The first number is truncated. It used to be decoded with no end.
+    std::vector<uint8_t> trunc_first{0x80};
+    writer.reset();
+    REQUIRE_THROWS_AS(writer.write_raw(0, trunc_first.data(),
+                                       trunc_first.data() + trunc_first.size()),
+                      std::runtime_error);
+    // The run ends in the middle of a later number.
+    std::vector<uint8_t> trunc_last{0x01, 0x02, 0x81};
+    writer.reset();
+    REQUIRE_THROWS_AS(writer.write_raw(0, trunc_last.data(),
+                                       trunc_last.data() + trunc_last.size()),
+                      std::runtime_error);
+    // An overlong number in the middle of the run.
+    std::vector<uint8_t> overlong{0x01};
+    overlong.insert(overlong.end(), 10, 0x80);
+    overlong.push_back(0x01);
+    writer.reset();
+    REQUIRE_THROWS_AS(
+        writer.write_raw(0, overlong.data(), overlong.data() + overlong.size()),
+        std::runtime_error);
+    // Rebasing past the FileId range.
+    writer.reset();
+    std::vector<uint8_t> high = compressed({0xFFFFFFF0U});
+    REQUIRE_THROWS_AS(
+        writer.write_raw(0x100, high.data(), high.data() + high.size()),
+        std::runtime_error);
+    writer.flush();
+    fs::remove_all(dir);
+}
+
+TEST_CASE("intersection matches std::set_intersection on random runs",
+          "[vle][intersection]") {
+    std::mt19937_64 rng(20261205);
+    auto pick = [&rng](uint64_t lo, uint64_t hi) {
+        return std::uniform_int_distribution<uint64_t>(lo, hi)(rng);
+    };
+    const uint64_t max_id = std::numeric_limits<FileId>::max();
+    for (int iter = 0; iter < 20000; iter++) {
+        // Start anywhere, but often near the interesting edges.
+        uint64_t start;
+        switch (pick(0, 3)) {
+            case 0:
+                start = pick(0, 1000);
+                break;
+            case 1:
+                start = 0x7FFFFFFFU - pick(0, 3000);
+                break;
+            case 2:
+                start = max_id - pick(0, 30000);
+                break;
+            default:
+                start = pick(0, max_id);
+        }
+        // Mostly small gaps (the 8-byte fast path) with some big ones.
+        const uint64_t big_percent = pick(0, 30);
+        const uint64_t count = pick(0, 300);
+        std::vector<FileId> run_ids;
+        for (uint64_t id = start; run_ids.size() < count && id <= max_id;) {
+            run_ids.push_back(static_cast<FileId>(id));
+            uint64_t gap =
+                pick(0, 99) < big_percent ? pick(1, 1U << 20U) : pick(1, 128);
+            id += gap;
+        }
+        // The other side: some ids from the run, some around them.
+        std::set<FileId> seq_set;
+        const uint64_t seq_count = pick(0, 200);
+        for (uint64_t i = 0; i < seq_count; i++) {
+            if (!run_ids.empty() && pick(0, 1) == 0) {
+                seq_set.insert(run_ids[pick(0, run_ids.size() - 1)]);
+            } else {
+                uint64_t base = run_ids.empty() ? start : run_ids[0];
+                uint64_t v = base + pick(0, 200000);
+                if (v <= max_id) {
+                    seq_set.insert(static_cast<FileId>(v));
+                }
+            }
+        }
+        std::vector<FileId> seq(seq_set.begin(), seq_set.end());
+
+        std::vector<FileId> expected;
+        std::set_intersection(seq.begin(), seq.end(), run_ids.begin(),
+                              run_ids.end(), std::back_inserter(expected));
+        std::vector<uint8_t> run = compressed(run_ids);
+        REQUIRE(decode(run) == run_ids);
+        REQUIRE(and_compressed(seq, run) == expected);
+    }
+}
+
+TEST_CASE("flat index offsets above 2 GiB", "[flat][offsets]") {
+    fs::path dir = make_test_dir("flat_offsets");
+    // Three ngrams, with runs of 1, 2 and 4 bytes.
+    std::vector<uint64_t> records{
+        (uint64_t{1} << 40U) | 5,
+        (uint64_t{2} << 40U) | 300,
+        (uint64_t{7} << 40U) | 1,
+        (uint64_t{7} << 40U) | 70000,
+    };
+    for (uint64_t start : {uint64_t{16}, (uint64_t{1} << 31U) - 2,
+                           (uint64_t{1} << 32U) - 1, uint64_t{1} << 40U}) {
+        fs::path fname = dir / ("ndx" + std::to_string(start));
+        RawFile out(fname.string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        std::vector<uint64_t> offsets(NUM_TRIGRAMS + 1);
+        uint64_t end = write_flat_runs(records, out.get(), start, &offsets);
+        REQUIRE(end == start + 7);
+        REQUIRE(offsets[0] == start);
+        REQUIRE(offsets[1] == start);
+        REQUIRE(offsets[2] == start + 1);
+        REQUIRE(offsets[3] == start + 3);
+        REQUIRE(offsets[7] == start + 3);
+        REQUIRE(offsets[8] == start + 7);
+        REQUIRE(offsets[NUM_TRIGRAMS] == start + 7);
+        REQUIRE(fs::file_size(fname) == 7);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("trim classifies every file ursadb creates", "[trim]") {
+    const std::string db = "db.ursa";
+    REQUIRE(classify_db_file("db.ursa", db) == DbFileKind::Database);
+    REQUIRE(classify_db_file("db.ursa.lock", db) == DbFileKind::Lock);
+    for (const char *name :
+         {"set.0123abcd.db.ursa", "gram3.set.0123abcd.db.ursa",
+          "text4.set.0123abcd.db.ursa", "hash4.set.0123abcd.db.ursa",
+          "wide8.set.0123abcd.db.ursa", "files.set.0123abcd.db.ursa",
+          "namecache.files.set.0123abcd.db.ursa", "iterator.0123abcd.db.ursa",
+          "itermeta.0123abcd.db.ursa", "tmp.0123abcd.db.ursa",
+          "tmp.0123abcd.namecache.files.set.11112222.db.ursa",
+          "tmp.0123abcd.set.11112222.db.ursa", "tmp-0123abcd-db.ursa",
+          "tmp-0123abcd-itermeta.11112222.db.ursa"}) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, db) == DbFileKind::Owned);
+    }
+    for (const char *name :
+         {"other.ursa", "x.db.ursa", "set.0123abcd.x.db.ursa",
+          "gram3.set.0123abcd.x.db.ursa", "tmp.0123abcd.x.db.ursa",
+          "tmp-0123abcd-x.db.ursa", "set.0123abcd.other.ursa",
+          "set.0123ABCD.db.ursa", "set.0123abc.db.ursa",
+          "gram3.0123abcd.db.ursa", "tmp-xyz-db.ursa", "tmp-0123abcd.db.ursa",
+          "db.ursa.bak", "temp.0123abcd.ursa", "xdb.ursa",
+          "tmp.0123abcd.x.ursa"}) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, db) == DbFileKind::Foreign);
+    }
+}
+
+TEST_CASE("trim never claims another database's files", "[trim]") {
+    // Two databases in one folder, where one name ends with the other.
+    fs::path dir = make_test_dir("two_dbs");
+    Database::create((dir / "db.ursa").string());
+    Database::create((dir / "x.db.ursa").string());
+    { Database a((dir / "db.ursa").string()); }
+    { Database b((dir / "x.db.ursa").string()); }
+    std::vector<std::string> ours{"set.aaaaaaaa.db.ursa",
+                                  "gram3.set.aaaaaaaa.db.ursa",
+                                  "tmp.bbbbbbbb.db.ursa"};
+    std::vector<std::string> theirs{
+        "set.cccccccc.x.db.ursa",       "gram3.set.cccccccc.x.db.ursa",
+        "files.set.cccccccc.x.db.ursa", "itermeta.dddddddd.x.db.ursa",
+        "tmp.eeeeeeee.x.db.ursa",       "tmp-eeeeeeee-x.db.ursa"};
+    for (const auto &name : ours) {
+        std::ofstream(dir / name).flush();
+    }
+    for (const auto &name : theirs) {
+        std::ofstream(dir / name).flush();
+    }
+
+    auto others = find_other_databases(dir, "db.ursa");
+    REQUIRE(others == std::set<std::string>{"x.db.ursa"});
+    REQUIRE(find_other_databases(dir, "x.db.ursa") ==
+            std::set<std::string>{"db.ursa"});
+    for (const auto &name : ours) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, "db.ursa", others) == DbFileKind::Owned);
+        REQUIRE(classify_db_file(name, "x.db.ursa", {"db.ursa"}) ==
+                DbFileKind::Foreign);
+    }
+    for (const auto &name : theirs) {
+        INFO(name);
+        REQUIRE(classify_db_file(name, "db.ursa", others) ==
+                DbFileKind::Foreign);
+        REQUIRE(classify_db_file(name, "x.db.ursa", {"db.ursa"}) ==
+                DbFileKind::Owned);
+    }
+    REQUIRE(classify_db_file("x.db.ursa", "db.ursa", others) ==
+            DbFileKind::Foreign);
+    REQUIRE(classify_db_file("x.db.ursa.lock", "db.ursa", others) ==
+            DbFileKind::Foreign);
+
+    // A database named like a dataset of another one: its files are never
+    // claimed by that other database.
+    const std::string odd = "set.12345678.db.ursa";
+    REQUIRE(classify_db_file(odd, "db.ursa", {odd}) == DbFileKind::Foreign);
+    REQUIRE(classify_db_file("tmp.0123abcd.set.12345678.db.ursa", "db.ursa",
+                             {odd}) == DbFileKind::Foreign);
+    REQUIRE(classify_db_file(odd, "db.ursa") == DbFileKind::Owned);
+    fs::remove_all(dir);
+}
+
+namespace {
+
+std::set<std::string> files_in(const fs::path &dir) {
+    std::set<std::string> names;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        if (fs::is_regular_file(entry.path())) {
+            names.insert(entry.path().filename().string());
+        }
+    }
+    return names;
+}
+
+void build_dataset(const fs::path &dir, const std::string &name,
+                   const std::vector<std::string> &contents) {
+    fs::create_directories(dir / "samples");
+    DatasetBuilder builder(BuilderType::FLAT, {IndexType::GRAM3});
+    for (size_t i = 0; i < contents.size(); i++) {
+        fs::path sample = dir / "samples" / (name + std::to_string(i));
+        std::ofstream(sample, std::ios::binary) << contents[i];
+        builder.index(sample.string());
+    }
+    std::ofstream(dir / name).flush();  // reserved, as allocate_name does
+    builder.save(dir, name);
+}
+
+}  // namespace
+
+TEST_CASE("a failed merge leaves no files behind", "[merge][orphans]") {
+    fs::path dir = make_test_dir("merge_orphans");
+    build_dataset(dir, "set.aaaaaaaa.db.ursa", {"first sample", "second one"});
+    build_dataset(dir, "set.bbbbbbbb.db.ursa", {"third sample", "fourth"});
+
+    // Corrupt one run of the second index: its last number never ends.
+    {
+        fs::path ndx = dir / "gram3.set.bbbbbbbb.db.ursa";
+        std::vector<uint64_t> offsets;
+        {
+            OnDiskIndex index(ndx.string());
+            offsets = index.read_run_offsets();
+        }
+        uint64_t last_byte = 0;
+        for (uint32_t i = 0; i < NUM_TRIGRAMS && last_byte == 0; i++) {
+            if (offsets[i + 1] > offsets[i]) {
+                last_byte = offsets[i + 1] - 1;
+            }
+        }
+        REQUIRE(last_byte != 0);
+        std::fstream f(ndx, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(last_byte);
+        char c;
+        f.get(c);
+        f.seekp(last_byte);
+        f.put(static_cast<char>(c | 0x80));
+    }
+
+    std::set<std::string> before = files_in(dir);
+    {
+        OnDiskDataset a(dir, "set.aaaaaaaa.db.ursa");
+        OnDiskDataset b(dir, "set.bbbbbbbb.db.ursa");
+        std::ofstream(dir / "set.cccccccc.db.ursa").flush();
+        REQUIRE_THROWS_AS(OnDiskDataset::merge(dir, "set.cccccccc.db.ursa",
+                                               {&a, &b}, nullptr),
+                          std::runtime_error);
+    }
+    std::set<std::string> after = files_in(dir);
+    for (const auto &name : after) {
+        INFO(name);
+        REQUIRE(name.find("cccccccc") == std::string::npos);
+    }
+    // Loading the datasets may add namecaches, nothing else changes.
+    for (const auto &name : before) {
+        REQUIRE(after.count(name) == 1);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("indexing that never finishes leaves no datasets behind",
+          "[indexer][orphans]") {
+    fs::path dir = make_test_dir("indexer_orphans");
+    std::string db_path = (dir / "db.ursa").string();
+    Database::create(db_path);
+    // Files over 20 MiB go to the bitmap builder, which spills a dataset
+    // every 8 files. Sparse files keep this cheap.
+    fs::create_directories(dir / "samples");
+    std::vector<std::string> samples;
+    for (int i = 0; i < 9; i++) {
+        fs::path sample = dir / "samples" / ("big" + std::to_string(i));
+        std::ofstream(sample, std::ios::binary) << "sample " << i;
+        fs::resize_file(sample, 21 * 1024 * 1024);
+        samples.push_back(sample.string());
+    }
+    std::set<std::string> before = files_in(dir);
+
+    SECTION("dropped before finalize, as when a task fails") {
+        Database db(db_path);
+        DatabaseSnapshot snap = db.snapshot();
+        {
+            Indexer indexer(&snap, {IndexType::GRAM3});
+            for (const auto &sample : samples) {
+                indexer.index(sample);
+            }
+            // The ninth file made the first eight spill into a dataset.
+            REQUIRE(files_in(dir).size() > before.size());
+        }
+        REQUIRE(files_in(dir) == before);
+    }
+    SECTION("finalized datasets are kept") {
+        Database db(db_path);
+        DatabaseSnapshot snap = db.snapshot();
+        std::vector<std::string> names;
+        {
+            Indexer indexer(&snap, {IndexType::GRAM3});
+            for (const auto &sample : samples) {
+                indexer.index(sample);
+            }
+            for (const auto *ds : indexer.finalize()) {
+                names.push_back(ds->get_name());
+            }
+        }
+        REQUIRE(names.size() == 2);
+        for (const auto &name : names) {
+            REQUIRE(fs::exists(dir / name));
+            REQUIRE(fs::exists(dir / ("gram3." + name)));
+        }
+    }
+    fs::remove_all(dir);
 }

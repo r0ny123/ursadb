@@ -11,6 +11,20 @@ Indexer::Indexer(const DatabaseSnapshot *snap,
       flat_builder(BuilderType::FLAT, types),
       bitmap_builder(BuilderType::BITMAP, types) {}
 
+Indexer::~Indexer() {
+    if (finalized) {
+        return;
+    }
+    for (auto &ds : created_datasets) {
+        spdlog::warn("Indexing failed, removing {}", ds->get_name());
+        // remove_files never throws, and one file it can't remove doesn't
+        // stop it from removing the rest.
+        const std::string name = ds->get_name();
+        ds.reset();  // close the index files first
+        OnDiskDataset::remove_files(snap->db_base, name);
+    }
+}
+
 void Indexer::index(const std::string &target) {
     DatasetBuilder *builder = &flat_builder;
 
@@ -64,8 +78,13 @@ void Indexer::remove_dataset(const OnDiskDataset *dataset_ptr) {
 void Indexer::make_spill(DatasetBuilder &builder) {
     auto dataset_name = snap->allocate_name().get_filename();
     spdlog::debug("New dataset: {}", dataset_name);
-    builder.save(snap->db_base, dataset_name);
-    register_dataset(dataset_name);
+    try {
+        builder.save(snap->db_base, dataset_name);
+        register_dataset(dataset_name);
+    } catch (...) {
+        OnDiskDataset::remove_files(snap->db_base, dataset_name);
+        throw;
+    }
     bool stop = false;
 
     while (!stop) {
@@ -77,10 +96,16 @@ void Indexer::make_spill(DatasetBuilder &builder) {
             std::string merged_name = snap->allocate_name().get_filename();
             OnDiskDataset::merge(snap->db_base, merged_name, candidates,
                                  nullptr);
+            try {
+                register_dataset(merged_name);
+            } catch (...) {
+                OnDiskDataset::remove_files(snap->db_base, merged_name);
+                throw;
+            }
+            // remove_dataset compares pointers, the new one isn't a candidate.
             for (const auto *ds : candidates) {
                 remove_dataset(ds);
             }
-            register_dataset(merged_name);
         } else {
             spdlog::debug("{} datasets, not merging", candidates.size());
             stop = true;
@@ -99,5 +124,6 @@ std::vector<const OnDiskDataset *> Indexer::finalize() {
         make_spill(bitmap_builder);
     }
 
+    finalized = true;
     return created_dataset_ptrs();
 }

@@ -160,6 +160,35 @@ std::string OnDiskDataset::get_id() const {
 void OnDiskDataset::merge(const fs::path &db_base, const std::string &outname,
                           const std::vector<const OnDiskDataset *> &datasets,
                           TaskSpec *task) {
+    try {
+        merge_files(db_base, outname, datasets, task);
+    } catch (...) {
+        remove_files(db_base, outname);
+        throw;
+    }
+}
+
+void OnDiskDataset::remove_files(const fs::path &db_base,
+                                 const std::string &name) {
+    std::vector<std::string> fnames{name, "files." + name,
+                                    "namecache.files." + name};
+    for (auto type : {IndexType::GRAM3, IndexType::TEXT4, IndexType::HASH4,
+                      IndexType::WIDE8}) {
+        fnames.push_back(get_index_type_name(type) + "." + name);
+    }
+    for (const auto &fname : fnames) {
+        std::error_code ec;
+        if (fs::remove(db_base / fname, ec)) {
+            spdlog::info("Removed {} after a failed operation", fname);
+        } else if (ec) {
+            spdlog::warn("Can't remove {}: {}", fname, ec.message());
+        }
+    }
+}
+
+void OnDiskDataset::merge_files(
+    const fs::path &db_base, const std::string &outname,
+    const std::vector<const OnDiskDataset *> &datasets, TaskSpec *task) {
     std::set<IndexType> index_types;
 
     if (datasets.size() < 2) {

@@ -2,6 +2,7 @@
 #include <fstream>
 #include <iostream>
 #include <list>
+#include <set>
 #include <stack>
 #include <utility>
 #include <variant>
@@ -11,15 +12,11 @@
 #include "Environment.h"
 #include "libursa/Command.h"
 #include "libursa/Database.h"
+#include "libursa/DatabaseName.h"
 #include "libursa/DatasetBuilder.h"
 #include "libursa/OnDiskDataset.h"
 #include "libursa/QueryParser.h"
 #include "spdlog/spdlog.h"
-
-static bool endswith(const std::string &str, const std::string &suffix) {
-    return str.size() >= suffix.size() &&
-           0 == str.compare(str.size() - suffix.size(), suffix.size(), suffix);
-}
 
 int main(int argc, char *argv[]) {
     bool dry_run = true;
@@ -67,22 +64,26 @@ int main(int argc, char *argv[]) {
 
     fs::directory_iterator end;
     uint32_t legit_files = 0;
+    const std::set<std::string> other_dbs =
+        find_other_databases(db.get_base(), db.get_name().string());
 
     for (fs::directory_iterator dir(db.get_base()); dir != end; ++dir) {
         if (fs::is_regular_file(dir->path())) {
             fs::path fn = dir->path().filename();
 
-            if (fn != db.get_name() &&
-                !endswith(fn.string(), "." + db.get_name().string())) {
-                spdlog::warn("Unexpected: {}", fn.string());
+            // Anything the database refers to is ours, whatever its name.
+            if (db_files.find(fn.string()) != db_files.end()) {
+                legit_files++;
                 continue;
             }
 
-            if (db_files.find(fn.string()) == db_files.end()) {
+            DbFileKind kind = classify_db_file(
+                fn.string(), db.get_name().string(), other_dbs);
+            if (kind == DbFileKind::Owned) {
                 spdlog::info("Orphan: {}", fn.string());
                 remove_list.push_back(dir->path());
-            } else {
-                legit_files++;
+            } else if (kind == DbFileKind::Foreign) {
+                spdlog::warn("Unexpected: {}", fn.string());
             }
         }
     }

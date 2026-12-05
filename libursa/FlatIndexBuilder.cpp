@@ -88,9 +88,6 @@ void FlatIndexBuilder::save(const std::string &fname) {
     fd.write<uint32_t>(&ndx_type, 1);
     fd.write<uint32_t>(&reserved, 1);
 
-    auto offset = 16;
-    std::vector<uint64_t> offsets(NUM_TRIGRAMS + 1);
-    offsets[0] = offset;
     // Sort raw_data by trigrams (higher part of raw_data contains the
     // trigram value and lower part has the file ID).
     // According to benchmarks, this is the slowest part of save() method.
@@ -100,9 +97,18 @@ void FlatIndexBuilder::save(const std::string &fname) {
     raw_data.erase(std::unique(raw_data.begin(), raw_data.end()),
                    raw_data.end());
 
+    std::vector<uint64_t> offsets(NUM_TRIGRAMS + 1);
+    write_flat_runs(raw_data, fd.get(), 16, &offsets);
+    fd.write(offsets.data(), offsets.size());
+}
+
+uint64_t write_flat_runs(const std::vector<uint64_t> &records, int fd,
+                         uint64_t offset, std::vector<uint64_t> *offsets) {
+    // Offsets are 64-bit all the way: an index can grow past 2 GiB.
+    (*offsets)[0] = offset;
     TriGram last_trigram = 0;
-    PosixRunWriter writer(fd.get());
-    for (uint64_t d : raw_data) {
+    PosixRunWriter writer(fd);
+    for (uint64_t d : records) {
         TriGram val = (d >> 40ULL) & 0xFFFFFFU;
         FileId next = d & 0xFFFFFFFFFFULL;
 
@@ -110,7 +116,7 @@ void FlatIndexBuilder::save(const std::string &fname) {
         if (last_trigram != val) {
             offset += writer.bytes_written();
             for (TriGram v = last_trigram + 1; v <= val; v++) {
-                offsets[v] = offset;
+                (*offsets)[v] = offset;
             }
             writer.reset();
             last_trigram = val;
@@ -122,10 +128,9 @@ void FlatIndexBuilder::save(const std::string &fname) {
     writer.flush();
 
     for (TriGram v = last_trigram + 1; v <= NUM_TRIGRAMS; v++) {
-        offsets[v] = offset;
+        (*offsets)[v] = offset;
     }
-
-    fd.write(offsets.data(), (NUM_TRIGRAMS + 1));
+    return offset;
 }
 
 void FlatIndexBuilder::add_file(FileId fid, const uint8_t *data, size_t size) {

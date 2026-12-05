@@ -1,16 +1,16 @@
 #pragma once
 
-#include <emmintrin.h>
+#include <cstdint>
+#include <vector>
 
 #include "Core.h"
 
-uint32_t run_read(uint8_t *pos);
-uint8_t *run_forward(uint8_t *pos);
-
 class IntersectionHelper {
-    uint8_t *run_it_;
-    uint8_t *run_end_;
-    int32_t prev_;
+    const uint8_t *run_it_;
+    const uint8_t *run_end_;
+    // The smallest FileId the next element of the run can have, that is the
+    // previous element plus one. Unsigned and 64-bit, so it can't overflow.
+    uint64_t next_min_;
     uint32_t *seq_start_;
     uint32_t *seq_it_;
     uint32_t *seq_end_;
@@ -24,7 +24,7 @@ class IntersectionHelper {
     IntersectionHelper(std::vector<uint32_t> *seq, std::vector<uint8_t> *run)
         : run_it_(run->data()),
           run_end_(run->data() + run->size()),
-          prev_(-1),
+          next_min_(0),
           seq_start_(seq->data()),
           seq_it_(seq->data()),
           seq_end_(seq->data() + seq->size()),
