@@ -666,3 +666,17 @@ TEST_CASE("run writer reports a full disk without terminating",
         writer.flush();
     });
 }
+
+TEST_CASE("dataset allocation reports an unusable directory",
+          "[durability][b3]") {
+    TemporaryDirectory tmp;
+    DatabaseSnapshot snapshot("db.ursa", tmp.path / "missing", {}, {}, {}, {});
+    check_io_error_in_child([&] { snapshot.allocate_name(); });
+
+    DatabaseSnapshot valid("db.ursa", tmp.path, {}, {}, {}, {});
+    const auto first = valid.allocate_name();
+    const auto second = valid.allocate_name();
+    CHECK(first.get_filename() != second.get_filename());
+    CHECK(fs::is_regular_file(first.get_full_path()));
+    CHECK(fs::is_regular_file(second.get_full_path()));
+}

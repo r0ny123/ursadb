@@ -1,10 +1,14 @@
 #include "DatabaseSnapshot.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <fstream>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
-#include "ExclusiveFile.h"
 #include "Indexer.h"
 #include "Utils.h"
 #include "spdlog/spdlog.h"
@@ -192,19 +196,27 @@ void DatabaseSnapshot::reindex_dataset(Task *task,
 }
 
 DatabaseName DatabaseSnapshot::allocate_name(const std::string &type) const {
-    while (true) {
-        // TODO(unknown): limit this to some sane value (like 10000 etc),
-        // to avoid infinite loop in exceptional cases.
-
+    constexpr int max_attempts = 100;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
         std::stringstream ss;
         std::string id(random_hex_string(8));
         ss << type << "." << id << "." << db_name.string();
         std::string fname = ss.str();
-        ExclusiveFile lock(db_base / fname);
-        if (lock.is_ok()) {
+        const auto path = db_base / fname;
+        const int fd =
+            ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            ::close(fd);
             return DatabaseName(db_base, type, id, fname);
         }
+        const int error = errno;
+        if (error != EEXIST && error != EINTR) {
+            throw std::system_error(error, std::generic_category(),
+                                    "Failed to reserve " + path.string());
+        }
     }
+    throw std::runtime_error("Could not reserve a unique " + type +
+                             " filename");
 }
 
 QueryCounters DatabaseSnapshot::execute(const Query &query,
