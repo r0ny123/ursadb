@@ -20,6 +20,7 @@ class OnDiskFileIndex {
     std::optional<RawFile> cache_file;
 
     void generate_namecache_file();
+    bool namecache_is_valid() const;
 
    public:
     OnDiskFileIndex(const fs::path &db_base, const std::string &files_fname,
