@@ -23,3 +23,10 @@ class FlatIndexBuilder : public IndexBuilder {
     void save(const std::string &fname);
     bool can_still_add(uint64_t bytes, int file_count) const;
 };
+
+// Writes `records` ([trigram: 24 bits] [file_id: 40 bits], sorted and
+// deduplicated) to `fd` as one run per trigram, and fills `offsets`
+// (NUM_TRIGRAMS + 1 entries) with the file offset of every run, the first one
+// starting at `offset`. Returns the offset just past the last run.
+uint64_t write_flat_runs(const std::vector<uint64_t> &records, int fd,
+                         uint64_t offset, std::vector<uint64_t> *offsets);

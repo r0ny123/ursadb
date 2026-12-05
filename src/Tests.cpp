@@ -1576,3 +1576,31 @@ TEST_CASE("intersection matches std::set_intersection on random runs",
         REQUIRE(and_compressed(seq, run) == expected);
     }
 }
+
+TEST_CASE("flat index offsets above 2 GiB", "[flat][offsets]") {
+    fs::path dir = make_test_dir("flat_offsets");
+    // Three ngrams, with runs of 1, 2 and 4 bytes.
+    std::vector<uint64_t> records{
+        (uint64_t{1} << 40U) | 5,
+        (uint64_t{2} << 40U) | 300,
+        (uint64_t{7} << 40U) | 1,
+        (uint64_t{7} << 40U) | 70000,
+    };
+    for (uint64_t start : {uint64_t{16}, (uint64_t{1} << 31U) - 2,
+                           (uint64_t{1} << 32U) - 1, uint64_t{1} << 40U}) {
+        fs::path fname = dir / ("ndx" + std::to_string(start));
+        RawFile out(fname.string(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        std::vector<uint64_t> offsets(NUM_TRIGRAMS + 1);
+        uint64_t end = write_flat_runs(records, out.get(), start, &offsets);
+        REQUIRE(end == start + 7);
+        REQUIRE(offsets[0] == start);
+        REQUIRE(offsets[1] == start);
+        REQUIRE(offsets[2] == start + 1);
+        REQUIRE(offsets[3] == start + 3);
+        REQUIRE(offsets[7] == start + 3);
+        REQUIRE(offsets[8] == start + 7);
+        REQUIRE(offsets[NUM_TRIGRAMS] == start + 7);
+        REQUIRE(fs::file_size(fname) == 7);
+    }
+    fs::remove_all(dir);
+}
