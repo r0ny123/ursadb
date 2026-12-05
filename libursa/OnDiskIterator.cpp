@@ -98,6 +98,6 @@ void OnDiskIterator::pop(int count, std::vector<std::string> *out) {
 
 void OnDiskIterator::construct(const DatabaseName &location,
                                const DatabaseName &backing_storage,
-                               int total_files) {
+                               uint64_t total_files) {
     write_itermeta(location, 0, 0, total_files, backing_storage);
 }

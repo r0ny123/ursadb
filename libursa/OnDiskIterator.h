@@ -40,5 +40,6 @@ class OnDiskIterator {
     static OnDiskIterator load(const DatabaseName &name);
 
     static void construct(const DatabaseName &location,
-                          const DatabaseName &backing_storage, int total_files);
+                          const DatabaseName &backing_storage,
+                          uint64_t total_files);
 };
