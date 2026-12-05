@@ -58,6 +58,7 @@ struct config_token : TAO_PEGTL_STRING("config") {};
 struct get_token : TAO_PEGTL_STRING("get") {};
 struct set_token : TAO_PEGTL_STRING("set") {};
 struct drop_token : TAO_PEGTL_STRING("drop") {};
+struct filesize_token : TAO_PEGTL_STRING("filesize") {};  // NOLINT(bugprone-sizeof-expression)
 
 // literals
 
@@ -153,7 +154,11 @@ struct argument_tuple : seq<open_bracket, seq<expression, star<seq<comma, expres
 struct min_of_expr : seq<min_token, plus<space>, number, plus<space>, of_token, star<space>, argument_tuple> {};
 // A chain like `a & b | c` is a flat list of operands and operators, so long
 // chains don't make the parser recurse. See transform_chain() for grouping.
-struct operand : sor<value, min_of_expr> {};
+// example: filesize < 4096
+// example: filesize >= 100
+struct size_op : seq<one<'<', '>'>, opt<one<'='>>> {};
+struct filesize_expr : seq<filesize_token, star<space>, size_op, star<space>, number> {};
+struct operand : sor<value, min_of_expr, filesize_expr> {};
 struct expression : seq<operand, star<sor<op_and, op_or>, operand>> {};
 struct comma : seq<star<space>, comma_token, star<space>> {};
 struct plaintext_list : seq<open_square, opt<list<plaintext, comma>>, close_square> {};
@@ -244,6 +249,8 @@ template <> struct store<wide8_token> : std::true_type {};
 template <> struct store<all_token> : std::true_type {};
 template <> struct store<smart_token> : std::true_type {};
 template <> struct store<min_of_expr> : std::true_type {};
+template <> struct store<filesize_expr> : std::true_type {};
+template <> struct store<size_op> : std::true_type {};
 template <> struct store<paths_construct> : std::true_type {};
 template <> struct store<from_list_construct> : std::true_type {};
 template <> struct store<select_body> : std::true_type {};
@@ -463,6 +470,24 @@ Query transform(const parse_tree::node &n) {
         }
 
         return Query(counti, std::move(subq));
+    }
+    if (n.is<filesize_expr>()) {
+        const std::string &op = n.children[0]->content();
+        uint64_t bound =
+            parse_number(n.children[1]->content(), UINT64_MAX, "'filesize'");
+        if (op == "<") {
+            return q_filesize(SizeOp::LT, bound);
+        }
+        if (op == "<=") {
+            return q_filesize(SizeOp::LE, bound);
+        }
+        if (op == ">") {
+            return q_filesize(SizeOp::GT, bound);
+        }
+        if (op == ">=") {
+            return q_filesize(SizeOp::GE, bound);
+        }
+        throw std::runtime_error("unknown filesize operator");
     }
     if (n.is<expression>()) {
         return transform_chain(n);

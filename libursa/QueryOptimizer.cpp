@@ -178,6 +178,9 @@ uint32_t query_heuristic_cost(const Query &q) {
             // OR is the worst operation, since it always needs to scan
             // all of its arguments (no chance of early exit).
             return 6 << 24;
+        case QueryType::FILESIZE:
+            // Size bounds are applied after everything else anyway.
+            return 7 << 24;
     }
     throw std::runtime_error("Unexpected query/index type.");
 }
@@ -199,7 +202,8 @@ Query reorder_subqueries(Query &&q) {
 }
 
 Query q_optimize(Query &&q) {
-    if (q.get_type() == QueryType::PRIMITIVE) {
+    if (q.get_type() == QueryType::PRIMITIVE ||
+        q.get_type() == QueryType::FILESIZE) {
         // Nothing to improve here.
         return std::move(q);
     }

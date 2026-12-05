@@ -134,6 +134,10 @@ bool oracle_match(const Query &plan,
             }
             return hits >= plan.as_count();
         }
+        case QueryType::FILESIZE:
+            // These tests don't generate size bounds, and the oracle only
+            // knows ngrams. Size bounds have their own tests.
+            break;
     }
     throw std::runtime_error("unexpected query type");
 }
