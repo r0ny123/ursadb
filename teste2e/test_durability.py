@@ -1,6 +1,13 @@
 import json
+import os
+import shutil
+import signal
 import subprocess
+import tempfile
 from pathlib import Path
+from typing import Dict
+
+import pytest
 
 from .util import UrsadbTestContext, store_files, check_query
 from .util import ursadb  # noqa
@@ -12,6 +19,46 @@ def restart(ursadb: UrsadbTestContext) -> None:
     ursadb.ursadb.terminate()
     ursadb.ursadb.wait()
     ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
+
+
+@pytest.fixture(scope="module")
+def faultshim():
+    """Builds the LD_PRELOAD library that injects I/O errors"""
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no C compiler to build the fault injection library")
+    outdir = Path(tempfile.mkdtemp())
+    shim = outdir / "faultshim.so"
+    source = Path(__file__).parent / "faultshim.c"
+    subprocess.check_call([cc, "-shared", "-fPIC", "-o", shim, source, "-ldl"])
+    yield shim
+    shutil.rmtree(outdir)
+
+
+def run_with_fault(
+    ursadb: UrsadbTestContext, shim: Path, fault: Dict[str, str]
+) -> subprocess.Popen:
+    marker = ursadb.tmpdir() / "fired"
+    env = dict(os.environ, LD_PRELOAD=str(shim), FAULT_MARKER=str(marker))
+    # A sanitizer runtime must come first in the library list otherwise.
+    env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":verify_asan_link_order=0"
+    env.update(fault)
+    process = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend], env=env)
+    process.fault_marker = marker
+    return process
+
+
+def check_fault_fired(process: subprocess.Popen) -> None:
+    if not process.fault_marker.exists():
+        pytest.skip("the fault injection library is not used by this build")
+
+
+def wait_for_exit(process: subprocess.Popen) -> int:
+    try:
+        return process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        check_fault_fired(process)
+        raise
 
 
 def test_failed_commit_replies_with_error(ursadb: UrsadbTestContext) -> None:
@@ -73,3 +120,28 @@ def test_unreadable_dataset_is_quarantined(ursadb: UrsadbTestContext) -> None:
 
     ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
     check_query(ursadb, '"abcdefgh"', ["good1", "good2"])
+
+
+def test_failure_after_rename_stops_the_daemon(
+    ursadb: UrsadbTestContext, faultshim: Path
+) -> None:
+    """If the new db file is in place but not durable, the daemon stops"""
+    ursadb.check_request("ping;")
+    ursadb.ursadb.terminate()
+    ursadb.ursadb.wait()
+
+    # Fail the fsync of the directory, after the db file was renamed.
+    ursadb.ursadb = run_with_fault(
+        ursadb, faultshim, {"FAULT_FSYNC_MATCH": str(ursadb.ursadb_dir)}
+    )
+    ursadb.check_request("ping;")
+    sock = ursadb.start_request('config set "query_max_ngram" 32;')
+    assert wait_for_exit(ursadb.ursadb) == -signal.SIGABRT
+    sock.close()
+
+    # The db file on disk is the only state, and it has the change.
+    assert json.loads(ursadb.db.read_text())["config"]["query_max_ngram"] == 32
+    ursadb.ursadb = subprocess.Popen([BUILD / "ursadb", ursadb.db, ursadb.backend])
+    ursadb.check_request(
+        'config get "query_max_ngram";', {"keys": {"query_max_ngram": 32}}
+    )

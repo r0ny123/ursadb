@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <random>
@@ -426,8 +427,17 @@ void write_file_atomically(const fs::path &target, std::string_view contents) {
         throw;
     }
 
-    // The new contents are in place; make the rename itself durable.
-    fsync_path(dir);
+    // The new contents are already live, so the caller can't roll back
+    // anymore. If the rename can't be made durable, the state of the page
+    // cache is unknown and only a restart from disk is consistent.
+    try {
+        fsync_path(dir);
+    } catch (const std::exception &e) {
+        spdlog::critical("{} was replaced but can't be made durable: {}",
+                         target.string(), e.what());
+        spdlog::shutdown();
+        std::abort();
+    }
 }
 
 std::string bin_str_to_hex(const std::string &str) {

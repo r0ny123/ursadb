@@ -159,6 +159,9 @@ void fsync_path(const fs::path &path);
 // either the old or the new contents: the data is written to a temporary
 // file in the same directory, fsynced, renamed over the target, and then
 // the directory itself is fsynced.
+// Failures before the rename throw std::system_error and leave the target
+// untouched, so callers can roll back. A failure after the rename aborts the
+// process: the new contents are already visible but may not be durable.
 void write_file_atomically(const fs::path &target, std::string_view contents);
 
 void store_dataset(const fs::path &db_base, const std::string &fname,
