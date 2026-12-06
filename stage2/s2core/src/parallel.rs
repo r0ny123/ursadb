@@ -193,7 +193,9 @@ impl Scratch {
         // A crash can cut the last line short; drop it.
         let text = &text[..text.rfind('\n').map_or(0, |at| at + 1)];
         if !text.starts_with(&header) {
-            return Err(Error::Invalid("scratch directory belongs to another build"));
+            return Err(Error::Invalid(
+                "scratch directory belongs to another build; delete it to start over",
+            ));
         }
         let manifest = OpenOptions::new().append(true).open(&path)?;
         manifest.set_len(text.len() as u64)?;

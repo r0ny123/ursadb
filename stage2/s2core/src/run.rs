@@ -202,13 +202,16 @@ pub(crate) struct RunReader {
     count: usize,
 }
 
+/// The offset of a reader that has not been moved to a partition yet.
+const UNSEEKED: u64 = u64::MAX;
+
 impl RunReader {
-    /// Starts empty until the first seek.
+    /// Reads nothing until the first seek, and refuses to be read before it.
     pub fn new(file: Arc<File>, first_id: u32) -> Self {
         Self {
             file,
             first_id,
-            offset: 0,
+            offset: UNSEEKED,
             next: [END, 0, 0],
             key: 0,
             raw: Vec::new(),
@@ -237,7 +240,7 @@ impl RunReader {
     /// Moves on to the partition `key`. Partitions must be visited in order
     /// and each read to its end.
     pub fn enter(&mut self, key: u32) -> io::Result<()> {
-        if self.pos != self.raw.len() || self.next[0] < key {
+        if self.offset == UNSEEKED || self.pos != self.raw.len() || self.next[0] < key {
             return Err(corrupt());
         }
         (self.key, self.gram) = (key, first_gram(key));
@@ -315,5 +318,17 @@ impl RunReader {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_must_be_moved_to_a_partition_first() {
+        let file = Arc::new(tempfile::tempfile().unwrap());
+        let mut reader = RunReader::new(file, 0);
+        assert!(reader.enter(1).is_err());
     }
 }
