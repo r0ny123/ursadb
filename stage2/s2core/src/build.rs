@@ -42,7 +42,7 @@ impl Builder {
 
     /// Writes the segment to `path`, which must not exist yet.
     pub fn finish(self, path: &Path) -> Result<()> {
-        let mut writer = SegmentWriter::create(path, self.caps, &self.files)?;
+        let mut writer = SegmentWriter::create(path, self.caps, self.files.len() as u32)?;
         let mut ids = Vec::new();
         for (kind, mut pairs) in Kind::ALL.into_iter().zip(self.pairs) {
             if self.caps & kind.cap() == 0 {
@@ -55,6 +55,6 @@ impl Builder {
                 writer.push(kind, (list[0] >> 32) as u32, &ids)?;
             }
         }
-        writer.finish()
+        writer.finish(self.files)
     }
 }

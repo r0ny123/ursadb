@@ -5,29 +5,35 @@
 //! integers are little-endian.
 //!
 //! ```text
-//! header (232 bytes)
+//! header
 //!     0  magic "URS2SEG\0"
 //!     8  major version, u16 (1)
-//!    10  reserved, u16 (0)
+//!    10  section count, u16
 //!    12  capability bits, u32 (CAP_*)
 //!    16  file count, u64
 //!    24  file length, u64
-//!    32  section table: 8 entries of
-//!            offset u64, length u64, crc32c u32, reserved u32 (0)
-//!        in the order g4 postings, g4 directory, w4 postings, w4 directory,
-//!        g3 postings, g3 directory, sizes, file ids
-//!   224  reserved, u32 (0)
-//!   228  crc32c of bytes 0..228, u32
-//! sizes       u64 per file                          (CAP_SIZE)
-//! file ids    catalog id u64 + sha256 per file
-//! postings    one list per gram, ascending by gram  (per gram kind)
-//! directory   gram -> offset of its list            (per gram kind)
+//!    32  section table, one entry per section, ascending by id:
+//!            id u32, crc32c u32, offset u64, length u64
+//!     .  reserved, u32 (0)
+//!     .  crc32c of the header up to here, u32
+//! postings    one list per gram, ascending by gram  (ids 0, 2, 4: g4, w4, g3)
+//! directory   gram -> offset of its list            (ids 1, 3, 5: g4, w4, g3)
+//! file ids    catalog id u64 + sha256 per file      (id 7)
+//! sizes       u64 per file                          (id 6, CAP_SIZE)
 //! trailer     magic again
 //! ```
 //!
-//! A capability bit that is not set leaves its sections empty. Readers refuse
-//! any other major version and any capability bit they do not know: a reader
-//! that skipped an unknown index could return fewer files than it should.
+//! Sections follow the header back to back, in any order, and fill the file
+//! up to the trailer. A section exists if and only if its capability bit is
+//! set; the file ids always exist.
+//!
+//! Compatibility. Readers refuse any other major version. The low 16
+//! capability bits are required: a reader refuses a segment with one it does
+//! not know, because skipping an index it cannot read could return fewer
+//! files than it should. The high 16 bits are optional: they mark additions
+//! that do not change what the known sections mean, and unknown ones are
+//! ignored, as are sections with unknown ids. So v1 can grow new sections
+//! without a new major version.
 //!
 //! Posting lists are described in `codec.rs`. A directory finds a list in
 //! three steps, splitting the gram into 10 + 10 + 12 bits:
@@ -68,9 +74,19 @@ pub const CAP_G3: u32 = 4;
 pub const CAP_SIZE: u32 = 8;
 pub const CAP_ALL: u32 = CAP_G4 | CAP_W4 | CAP_G3 | CAP_SIZE;
 
-pub(crate) const HEADER_LEN: usize = 232;
-pub(crate) const HEADER_CRC_AT: usize = 228;
+/// Capability bits a reader must know to open a segment; the rest are optional.
+pub const CAP_REQUIRED_MASK: u32 = 0xffff;
+
+/// Builders that split the key space do it with [`Kind::partition`].
+pub const PARTITION_BITS: u32 = 12;
+
 pub(crate) const SECTION_TABLE_AT: usize = 32;
+pub(crate) const SECTION_ENTRY_LEN: usize = 24;
+
+pub(crate) fn header_len(sections: usize) -> usize {
+    SECTION_TABLE_AT + SECTION_ENTRY_LEN * sections + 8
+}
+
 pub(crate) const SECTION_SIZES: usize = 6;
 pub(crate) const SECTION_FILE_IDS: usize = 7;
 pub(crate) const FILE_ID_LEN: usize = 40;
@@ -107,6 +123,18 @@ impl Kind {
 
     pub fn name(self) -> &'static str {
         ["g4", "w4", "g3"][self as usize]
+    }
+
+    /// Width of this kind's keys: g3 grams are 24-bit numbers.
+    pub fn key_bits(self) -> u32 {
+        [32, 32, 24][self as usize]
+    }
+
+    /// The partition of `gram`, out of `1 << PARTITION_BITS`: the top bits of
+    /// its key. Partitions are per kind and ordered like the keys, so a
+    /// kind's partitions written one after another are in gram order.
+    pub fn partition(self, gram: u32) -> u32 {
+        gram >> (self.key_bits() - PARTITION_BITS)
     }
 
     pub(crate) fn postings_section(self) -> usize {

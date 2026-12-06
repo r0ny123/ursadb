@@ -1,6 +1,6 @@
 use s2core::{
     Builder, Error, FileEntry, Kind, Segment, SegmentWriter, CAP_ALL, CAP_G4, CAP_SIZE,
-    SECTION_NAMES,
+    PARTITION_BITS, SECTION_NAMES,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,19 @@ fn postings_equal_direct_enumeration() {
     let files = corpus();
     let (_dir, path) = build(&files, CAP_ALL);
     assert_matches(&Segment::open(&path).unwrap(), &files);
+    // A second pin on the format's bytes: unlike the small checked-in
+    // segment, this one has bitmap blocks and many Elias-Fano lists.
+    let digest = Sha256::digest(std::fs::read(&path).unwrap());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, "bbf9c82978de294942a1950491134a982b51063de81c4e2750b1b00e0548cadb");
+}
+
+#[test]
+fn partitions_follow_each_kinds_key_width() {
+    assert_eq!(Kind::G4.partition(0xabcd_ef01), 0xabc);
+    assert_eq!(Kind::W4.partition(0x7e7e_7e7e), 0x7e7);
+    assert_eq!(Kind::G3.partition(0x00ab_cdef), 0xabc);
+    assert_eq!(Kind::G3.partition(0x00ff_ffff), (1 << PARTITION_BITS) - 1);
 }
 
 /// Set `S2_CORPUS` to a directory of real files to run this; it reads them, nothing more.
@@ -162,9 +175,157 @@ fn open(bytes: &[u8]) -> Result<Segment, Error> {
     Segment::open(&path)
 }
 
+fn u64_at(bytes: &[u8], at: usize) -> usize {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+}
+
+/// Length of the header: 32 fixed bytes, 24 per section, reserved word, checksum.
+fn header_len(bytes: &[u8]) -> usize {
+    32 + 24 * u16::from_le_bytes([bytes[10], bytes[11]]) as usize + 8
+}
+
+/// Recomputes every checksum, so that damage reaches the decoder.
 fn reseal(bytes: &mut [u8]) {
-    let crc = crc32c::crc32c(&bytes[..228]);
-    bytes[228..232].copy_from_slice(&crc.to_le_bytes());
+    let header_len = header_len(bytes);
+    for entry in (32..header_len - 8).step_by(24) {
+        let (offset, len) = (u64_at(bytes, entry + 8), u64_at(bytes, entry + 16));
+        if let Some(section) = offset.checked_add(len).and_then(|end| bytes.get(offset..end)) {
+            let crc = crc32c::crc32c(section);
+            bytes[entry + 4..entry + 8].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+    let crc = crc32c::crc32c(&bytes[..header_len - 4]);
+    bytes[header_len - 4..header_len].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Every lookup must return what the cursor walk returns.
+fn assert_lookups_match_cursor(segment: &Segment) {
+    for kind in Kind::ALL {
+        let mut cursor = segment.cursor(kind).unwrap();
+        while let Some((gram, list)) = cursor.next().unwrap() {
+            let found = segment.postings(kind, gram).unwrap().map(|list| list.to_vec().unwrap());
+            assert_eq!(found, Some(list.to_vec().unwrap()), "{kind:?} {gram:08x}");
+        }
+    }
+}
+
+/// A segment with four files and the given g4 lists, as bytes.
+fn written(lists: &[(u32, &[u32])]) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let mut writer = SegmentWriter::create(&path, CAP_ALL, 4).unwrap();
+    for &(gram, ids) in lists {
+        writer.push(Kind::G4, gram, ids).unwrap();
+    }
+    writer.finish((0..4).map(|i| FileEntry { catalog_id: i, size: i, sha256: [0; 32] })).unwrap();
+    std::fs::read(&path).unwrap()
+}
+
+/// The g4 directory section of a segment.
+fn g4_directory(bytes: &[u8]) -> usize {
+    open(bytes).unwrap().sections()[1].unwrap().offset
+}
+
+// The next two segments have valid checksums and a cursor walk that decodes
+// cleanly, but a directory that sends lookups elsewhere.
+
+#[test]
+fn verify_refuses_a_block_whose_grams_are_out_of_order() {
+    let mut bytes = written(&[(0x7700_0001, &[0, 1]), (0x7700_0002, &[2, 3])]);
+    let grams = g4_directory(&bytes) + 14; // one block: 14-byte header, then the grams
+    assert_eq!(bytes[grams..grams + 3], [0x01, 0x10, 0x00]); // low parts of [1, 2]
+    bytes[grams..grams + 3].copy_from_slice(&[0x02, 0x08, 0x00]); // now [2, 1]
+    reseal(&mut bytes);
+    assert!(matches!(open(&bytes).unwrap().verify(), Err(Error::Corrupt(_))));
+}
+
+#[test]
+fn verify_refuses_a_block_that_points_at_another_list() {
+    let mut bytes = written(&[(0x1000_0000, &[0, 1]), (0x2000_0000, &[2, 3])]);
+    let block = g4_directory(&bytes) + 18 + 136; // after the first block and its mid node
+    assert_eq!(bytes[block..block + 8], 3u64.to_le_bytes()); // posting base of the second list
+    bytes[block] = 0;
+    reseal(&mut bytes);
+    assert!(matches!(open(&bytes).unwrap().verify(), Err(Error::Corrupt(_))));
+}
+
+/// Random damage with all checksums recomputed: whatever still verifies must
+/// answer lookups exactly as the cursor walk does, and nothing may panic.
+#[test]
+fn verified_mutants_answer_lookups_like_the_cursor() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    // Small, so that hundreds of full walks stay quick, but with all three
+    // kinds, both list codings and several blocks per directory.
+    let mut files: Vec<_> = (0..12).map(|i| rng.bytes(40 + 8 * i, b"abcdef")).collect();
+    files.push(rng.bytes(64, b"ab").iter().flat_map(|&c| [c, 0]).collect());
+    let (_dir, path) = build(&files, CAP_ALL);
+    let good = std::fs::read(&path).unwrap();
+    let sections = *open(&good).unwrap().sections();
+    let mut verified = 0;
+    for round in 0..600 {
+        let mut bytes = good.clone();
+        for _ in 0..1 + rng.next() % 4 {
+            // Mostly postings and directories, now and then the section table.
+            let (start, len) = match sections[rng.next() as usize % 6] {
+                _ if round % 16 == 0 => (32, header_len(&good) - 40),
+                Some(section) => (section.offset, section.len),
+                None => unreachable!(),
+            };
+            bytes[start + rng.next() as usize % len] ^= 1 << (rng.next() % 8);
+        }
+        reseal(&mut bytes);
+        let Ok(segment) = open(&bytes) else { continue };
+        for kind in Kind::ALL {
+            // Unverified segments may be wrong, but must fail cleanly.
+            let Ok(mut cursor) = segment.cursor(kind) else { continue };
+            while let Ok(Some((gram, list))) = cursor.next() {
+                let _ =
+                    (list.to_vec(), segment.postings(kind, gram).map(|l| l.map(|l| l.to_vec())));
+            }
+        }
+        if segment.verify().is_ok() {
+            assert_lookups_match_cursor(&segment);
+            verified += 1;
+        }
+    }
+    // Only damage that turns one valid segment into another survives, e.g. a changed file id.
+    println!("{verified} of 600 mutants verified");
+}
+
+/// v1 readers accept sections and optional capability bits they do not know.
+#[test]
+fn unknown_sections_and_optional_capabilities_are_ignored() {
+    let (_dir, path) = build(&small(), CAP_ALL);
+    let good = std::fs::read(&path).unwrap();
+    let (old_header, body_end) = (header_len(&good), good.len() - 8);
+    let payload = b"extra";
+
+    let mut bytes = good[..old_header - 8].to_vec();
+    let count = u16::from_le_bytes([good[10], good[11]]) + 1;
+    bytes[10..12].copy_from_slice(&count.to_le_bytes());
+    bytes[14] |= 1; // capability bit 16, the first optional one
+    bytes[24..32].copy_from_slice(&((good.len() + 24 + payload.len()) as u64).to_le_bytes());
+    for entry in (32..old_header - 8).step_by(24) {
+        let offset = u64_at(&good, entry + 8) as u64 + 24;
+        bytes[entry + 8..entry + 16].copy_from_slice(&offset.to_le_bytes());
+    }
+    bytes.extend(100u32.to_le_bytes()); // a section id no reader knows
+    bytes.extend([0; 4]);
+    bytes.extend(((body_end + 24) as u64).to_le_bytes());
+    bytes.extend((payload.len() as u64).to_le_bytes());
+    bytes.extend([0; 8]); // reserved word and checksum
+    bytes.extend(&good[old_header..body_end]);
+    bytes.extend(payload);
+    bytes.extend(&good[body_end..]);
+    reseal(&mut bytes);
+
+    let segment = open(&bytes).unwrap();
+    assert_eq!(segment.capabilities(), CAP_ALL | 1 << 16);
+    assert_matches(&segment, &small());
+
+    let end = bytes.len() - 9;
+    bytes[end] ^= 1; // the unknown section is still covered by its checksum
+    assert!(matches!(open(&bytes).unwrap().verify(), Err(Error::Checksum("unknown section"))));
 }
 
 #[test]
@@ -173,7 +334,7 @@ fn damaged_segments_are_refused() {
     let good = std::fs::read(&path).unwrap();
     open(&good).unwrap().verify().unwrap();
 
-    for len in [0, 7, 8, 231, 232, good.len() / 2, good.len() - 1] {
+    for len in [0, 7, 8, 31, 32, 231, 232, good.len() / 2, good.len() - 1] {
         assert!(open(&good[..len]).is_err(), "truncated to {len} bytes");
     }
     let mut longer = good.clone();
@@ -199,16 +360,30 @@ fn damaged_segments_are_refused() {
     reseal(&mut bytes);
     assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x10))));
 
-    // Any header byte, including the reserved ones and the checksum itself.
-    for at in [10, 12, 16, 24, 32, 100, 224, 228, 231] {
+    // Any header byte, including the reserved word and the checksum itself.
+    let header_len = header_len(&good);
+    assert_eq!(header_len, 32 + 24 * 8 + 8);
+    for at in [10, 12, 14, 16, 24, 32, 100, header_len - 8, header_len - 4, header_len - 1] {
         let mut bytes = good.clone();
         bytes[at] ^= 0x40;
         assert!(open(&bytes).is_err(), "header byte {at}");
     }
 
+    // A well-sealed header is still refused if its reserved word is set, or
+    // if its sections overlap, leave a gap or do not match the capabilities.
+    for (at, what) in
+        [(header_len - 8, "reserved"), (32 + 8, "offset"), (32 + 16, "length"), (12, "capability")]
+    {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        reseal(&mut bytes);
+        assert!(matches!(open(&bytes), Err(Error::Corrupt(_))), "{what}");
+    }
+
     // One flipped bit in each section passes the cheap open and fails verify.
     let sections = *open(&good).unwrap().sections();
     for (name, section) in SECTION_NAMES.iter().zip(sections) {
+        let section = section.expect(name);
         assert!(section.len > 0, "{name} is empty");
         for at in [section.offset, section.offset + section.len - 1] {
             let mut bytes = good.clone();
@@ -245,11 +420,20 @@ fn writer_rejects_bad_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segment");
     let files = vec![FileEntry { catalog_id: 7, size: 1, sha256: [0; 32] }; 2];
+    let entries = || std::fs::read_dir(dir.path()).unwrap().count();
     assert!(matches!(
-        SegmentWriter::create(&path, 0x100, &files),
+        SegmentWriter::create(&path, 0x100, 2),
         Err(Error::UnknownCapabilities(0x100))
     ));
-    let mut writer = SegmentWriter::create(&path, CAP_ALL & !CAP_SIZE, &files).unwrap();
+
+    // A file table of the wrong length is refused, and a writer that does
+    // not finish leaves nothing behind.
+    let writer = SegmentWriter::create(&path, CAP_ALL, 2).unwrap();
+    assert!(matches!(writer.finish(files[..1].to_vec()), Err(Error::Invalid(_))));
+    drop(SegmentWriter::create(&path, CAP_ALL, 2).unwrap());
+    assert_eq!(entries(), 0);
+
+    let mut writer = SegmentWriter::create(&path, CAP_ALL & !CAP_SIZE, 2).unwrap();
     writer.push(Kind::G4, 5, &[0, 1]).unwrap();
     for (kind, gram, ids) in [
         (Kind::G4, 5, &[0][..]), // gram repeated
@@ -264,14 +448,17 @@ fn writer_rejects_bad_input() {
     writer.push(Kind::G3, 9, &[1]).unwrap();
     assert!(matches!(writer.push(Kind::W4, 9, &[1]), Err(Error::Invalid(_))), "kind going back");
     assert!(!path.exists(), "nothing is published before finish");
-    writer.finish().unwrap();
+    // A second writer for the same path does not disturb the first.
+    drop(SegmentWriter::create(&path, CAP_ALL, 2).unwrap());
+    writer.finish(files).unwrap();
+    assert_eq!(entries(), 1, "only the segment remains");
 
     let segment = Segment::open(&path).unwrap();
     segment.verify().unwrap();
     assert_eq!(segment.postings(Kind::G4, 5).unwrap().unwrap().to_vec().unwrap(), [0, 1]);
     assert!(segment.cursor(Kind::W4).unwrap().next().unwrap().is_none());
     assert_eq!(segment.postings(Kind::G3, 9).unwrap().unwrap().to_vec().unwrap(), [1]);
-    assert!(SegmentWriter::create(&path, CAP_ALL, &files).is_err(), "segments are never replaced");
+    assert!(SegmentWriter::create(&path, CAP_ALL, 2).is_err(), "segments are never replaced");
 }
 
 /// The checked-in segment pins format v1 byte for byte. If this fails, the

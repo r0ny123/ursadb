@@ -2,13 +2,15 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, HEADER_CRC_AT, HEADER_LEN,
-    MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
+    header_len, Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, MAGIC,
+    SECTION_FILE_IDS, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
 };
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One row of the file-id map and the size column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,11 +21,18 @@ pub struct FileEntry {
     pub sha256: [u8; 32],
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Span {
     offset: u64,
     len: u64,
     crc: u32,
+}
+
+/// Where directory bytes go: a file when writing, a comparison when verifying.
+pub(crate) trait Out {
+    /// Offset of the next byte within the current section.
+    fn offset(&self) -> u64;
+    fn write(&mut self, bytes: &[u8]) -> Result<()>;
 }
 
 /// A buffered file that tracks the checksum and extent of the section being written.
@@ -35,21 +44,10 @@ struct Sink {
 }
 
 impl Sink {
+    /// Creates `path`, which must not exist, readable so it can be copied back.
     fn create(path: &Path) -> io::Result<Self> {
-        let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
-        Ok(Self { file, pos: 0, start: 0, crc: 0 })
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.write_all(bytes)?;
-        self.crc = crc32c::crc32c_append(self.crc, bytes);
-        self.pos += bytes.len() as u64;
-        Ok(())
-    }
-
-    /// Offset of the next byte within the current section.
-    fn offset(&self) -> u64 {
-        self.pos - self.start
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        Ok(Self { file: BufWriter::with_capacity(1 << 20, file), pos: 0, start: 0, crc: 0 })
     }
 
     /// Closes the current section and starts the next one.
@@ -58,6 +56,30 @@ impl Sink {
         self.start = self.pos;
         self.crc = 0;
         span
+    }
+
+    /// Moves everything written so far to the end of `out` and empties this file.
+    fn drain_into(&mut self, out: &mut Sink) -> io::Result<()> {
+        self.file.flush()?;
+        let file = self.file.get_mut();
+        file.rewind()?;
+        out.pos += io::copy(file, &mut out.file)?;
+        out.end_section();
+        file.set_len(0)?;
+        file.rewind()
+    }
+}
+
+impl Out for Sink {
+    fn offset(&self) -> u64 {
+        self.pos - self.start
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.file.write_all(bytes)?;
+        self.crc = crc32c::crc32c_append(self.crc, bytes);
+        self.pos += bytes.len() as u64;
+        Ok(())
     }
 }
 
@@ -78,7 +100,7 @@ impl Node {
     }
 
     /// Writes the node, empties it and returns where it went.
-    fn flush(&mut self, out: &mut Sink) -> io::Result<u64> {
+    fn flush(&mut self, out: &mut impl Out) -> Result<u64> {
         let offset = out.offset();
         for word in self.bitmap.iter().chain(&self.children) {
             out.write(&word.to_le_bytes())?;
@@ -89,7 +111,7 @@ impl Node {
 }
 
 /// Builds one gram kind's directory from (gram, posting offset) pairs in gram order.
-struct Directory {
+pub(crate) struct Directory {
     root: Node,
     mid: Node,
     /// The gram's top 20 bits for the block being filled.
@@ -101,7 +123,7 @@ struct Directory {
 }
 
 impl Directory {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             root: Node::new(),
             mid: Node::new(),
@@ -112,7 +134,7 @@ impl Directory {
         }
     }
 
-    fn add(&mut self, gram: u32, offset: u64, out: &mut Sink) -> io::Result<()> {
+    pub(crate) fn add(&mut self, gram: u32, offset: u64, out: &mut impl Out) -> Result<()> {
         let block = gram >> BLOCK_BITS;
         if block != self.block {
             self.flush_block(out)?;
@@ -126,7 +148,7 @@ impl Directory {
         Ok(())
     }
 
-    fn flush_block(&mut self, out: &mut Sink) -> io::Result<()> {
+    fn flush_block(&mut self, out: &mut impl Out) -> Result<()> {
         let (Some(&base), Some(&last)) = (self.offsets.first(), self.offsets.last()) else {
             return Ok(());
         };
@@ -156,7 +178,7 @@ impl Directory {
         Ok(())
     }
 
-    fn flush_mid(&mut self, out: &mut Sink) -> io::Result<()> {
+    fn flush_mid(&mut self, out: &mut impl Out) -> Result<()> {
         if !self.mid.children.is_empty() {
             let offset = self.mid.flush(out)?;
             self.root.add(self.block >> 10, offset);
@@ -164,7 +186,7 @@ impl Directory {
         Ok(())
     }
 
-    fn finish(&mut self, out: &mut Sink) -> io::Result<()> {
+    pub(crate) fn finish(&mut self, out: &mut impl Out) -> Result<()> {
         self.flush_block(out)?;
         self.flush_mid(out)?;
         let root = self.root.flush(out)?;
@@ -173,78 +195,91 @@ impl Directory {
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+/// `path` with a suffix no other writer uses, ending in `.tmp`.
+fn temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = OsString::from(path);
-    name.push(suffix);
+    name.push(format!(".{}-{nanos:08x}-{unique}.tmp", std::process::id()));
     name.into()
 }
 
 /// Writes a segment from posting lists that arrive already sorted.
 ///
-/// The file table is given up front. Lists are then pushed one gram at a
-/// time: all g4 grams, then all w4, then all g3, each kind in ascending gram
-/// order, so a builder can feed the writer one sorted partition after another
-/// without holding more than a list. Nothing appears at the final path until
-/// [`finish`](Self::finish), which publishes the synced file with a hard link
-/// and so never replaces an existing segment.
+/// Only the number of files is needed up front. Lists are then pushed one
+/// gram at a time: all g4 grams, then all w4, then all g3, each kind in
+/// ascending gram order, so a builder can feed the writer one sorted
+/// partition after another. The file table is streamed in at
+/// [`finish`](Self::finish). The writer holds one list and a few directory
+/// nodes, whatever the size of the segment.
+///
+/// The segment is written to `<path>.<unique>.tmp` and appears at `path` only
+/// when `finish` succeeds: the synced file is published with a hard link, so
+/// an existing segment is never replaced and concurrent writers cannot
+/// damage each other. (This needs a filesystem with hard links.) The
+/// temporary file is removed when the writer is dropped; only a killed
+/// process leaves one behind.
 pub struct SegmentWriter {
     path: PathBuf,
     tmp: PathBuf,
-    spool_path: PathBuf,
     out: Sink,
-    /// Directories are spooled beside the output and appended at the end.
+    /// Holds the directories, then the size column, until they can be
+    /// appended to `out`. It is unlinked as soon as it is created.
     spool: Sink,
     caps: u32,
     files: u64,
-    spans: [Span; 8],
+    /// The finished sections, by section id.
+    spans: Vec<(usize, Span)>,
     kind: Kind,
     last_gram: Option<u32>,
     directory: Directory,
     encoded: Vec<u8>,
 }
 
+impl Drop for SegmentWriter {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
 impl SegmentWriter {
-    pub fn create(path: &Path, caps: u32, files: &[FileEntry]) -> Result<Self> {
+    /// Starts a segment for `file_count` files with the capabilities `caps`.
+    pub fn create(path: &Path, caps: u32, file_count: u32) -> Result<Self> {
         if caps & !CAP_ALL != 0 {
             return Err(Error::UnknownCapabilities(caps & !CAP_ALL));
-        }
-        if u32::try_from(files.len()).is_err() {
-            return Err(Error::Invalid("too many files for one segment"));
         }
         if path.try_exists()? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        let (tmp, spool_path) = (with_suffix(path, ".tmp"), with_suffix(path, ".dir.tmp"));
-        let mut out = Sink::create(&tmp)?;
+        let spool_path = temp_path(path);
         let spool = Sink::create(&spool_path)?;
-        let mut spans = [Span::default(); 8];
-        out.write(&[0; HEADER_LEN])?;
-        out.end_section();
-        if caps & CAP_SIZE != 0 {
-            for file in files {
-                out.write(&file.size.to_le_bytes())?;
-            }
-            spans[SECTION_SIZES] = out.end_section();
-        }
-        for file in files {
-            out.write(&file.catalog_id.to_le_bytes())?;
-            out.write(&file.sha256)?;
-        }
-        spans[SECTION_FILE_IDS] = out.end_section();
-        Ok(Self {
+        fs::remove_file(&spool_path)?;
+        let tmp = temp_path(path);
+        let out = Sink::create(&tmp)?;
+        let mut writer = Self {
             path: path.into(),
             tmp,
-            spool_path,
             out,
             spool,
             caps,
-            files: files.len() as u64,
-            spans,
+            files: u64::from(file_count),
+            spans: Vec::new(),
             kind: Kind::G4,
             last_gram: None,
             directory: Directory::new(),
             encoded: Vec::new(),
-        })
+        };
+        // The header is written last; leave room for it.
+        writer.out.write(&vec![0; header_len(writer.section_count())])?;
+        writer.out.end_section();
+        Ok(writer)
+    }
+
+    fn section_count(&self) -> usize {
+        // File ids, the size column, and postings plus directory per gram kind.
+        1 + (self.caps & CAP_SIZE).count_ones() as usize
+            + 2 * (self.caps & !CAP_SIZE).count_ones() as usize
     }
 
     /// Adds the posting list of `gram`: non-empty, strictly ascending file ids.
@@ -255,8 +290,8 @@ impl SegmentWriter {
         if kind < self.kind || (kind == self.kind && self.last_gram.is_some_and(|g| g >= gram)) {
             return Err(Error::Invalid("grams out of order"));
         }
-        if kind == Kind::G3 && gram >> 24 != 0 {
-            return Err(Error::Invalid("g3 gram wider than 24 bits"));
+        if u64::from(gram) >> kind.key_bits() != 0 {
+            return Err(Error::Invalid("gram wider than its kind's keys"));
         }
         let ascending = ids.windows(2).all(|pair| pair[0] < pair[1]);
         if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= self.files) {
@@ -270,60 +305,117 @@ impl SegmentWriter {
         self.directory.add(gram, self.out.offset(), &mut self.spool)?;
         self.encoded.clear();
         put_list(&mut self.encoded, ids, self.files);
-        self.out.write(&self.encoded)?;
-        Ok(())
+        self.out.write(&self.encoded)
     }
 
-    fn end_kind(&mut self) -> io::Result<()> {
+    fn end_kind(&mut self) -> Result<()> {
         if self.caps & self.kind.cap() != 0 {
             self.directory.finish(&mut self.spool)?;
-            self.spans[self.kind.postings_section()] = self.out.end_section();
-            self.spans[self.kind.directory_section()] = self.spool.end_section();
+            self.spans.push((self.kind.postings_section(), self.out.end_section()));
+            self.spans.push((self.kind.directory_section(), self.spool.end_section()));
         }
         self.last_gram = None;
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
+    /// Writes the file table and publishes the segment. `files` must yield
+    /// exactly the `file_count` given to [`create`](Self::create), in file-id
+    /// order.
+    pub fn finish(mut self, files: impl IntoIterator<Item = FileEntry>) -> Result<()> {
         for kind in Kind::ALL {
             if kind >= self.kind {
                 self.kind = kind;
                 self.end_kind()?;
             }
         }
+        // Directories (the odd ids so far) were spooled at offsets from zero; they land here.
         let directories = self.out.pos;
-        self.spool.file.flush()?;
-        drop(self.spool);
-        io::copy(&mut File::open(&self.spool_path)?, &mut self.out.file)?;
-        self.out.file.write_all(&MAGIC)?;
-        let mut file = self.out.file.into_inner().map_err(io::Error::from)?;
-        let len = file.stream_position()?;
-
-        let mut header = [0; HEADER_LEN];
-        header[..8].copy_from_slice(&MAGIC);
-        header[8..10].copy_from_slice(&VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&self.caps.to_le_bytes());
-        header[16..24].copy_from_slice(&self.files.to_le_bytes());
-        header[24..32].copy_from_slice(&len.to_le_bytes());
-        for (i, span) in self.spans.iter().enumerate() {
-            let is_directory = i < SECTION_SIZES && i % 2 == 1 && span.len != 0;
-            let offset = span.offset + if is_directory { directories } else { 0 };
-            let entry = &mut header[SECTION_TABLE_AT + 24 * i..][..24];
-            entry[..8].copy_from_slice(&offset.to_le_bytes());
-            entry[8..16].copy_from_slice(&span.len.to_le_bytes());
-            entry[16..20].copy_from_slice(&span.crc.to_le_bytes());
+        for (id, span) in &mut self.spans {
+            if *id % 2 == 1 {
+                span.offset += directories;
+            }
         }
-        let crc = crc32c::crc32c(&header[..HEADER_CRC_AT]);
-        header[HEADER_CRC_AT..][..4].copy_from_slice(&crc.to_le_bytes());
+        self.spool.drain_into(&mut self.out)?;
+
+        // File ids go straight out; the sizes wait in the spool and follow.
+        let mut count = 0;
+        for file in files {
+            self.out.write(&file.catalog_id.to_le_bytes())?;
+            self.out.write(&file.sha256)?;
+            if self.caps & CAP_SIZE != 0 {
+                self.spool.write(&file.size.to_le_bytes())?;
+            }
+            count += 1;
+        }
+        if count != self.files {
+            return Err(Error::Invalid("file table length differs from the file count"));
+        }
+        self.spans.push((SECTION_FILE_IDS, self.out.end_section()));
+        if self.caps & CAP_SIZE != 0 {
+            let sizes = Span { offset: self.out.pos, ..self.spool.end_section() };
+            self.spans.push((SECTION_SIZES, sizes));
+            self.spool.drain_into(&mut self.out)?;
+        }
+        self.out.file.write_all(&MAGIC)?;
+        self.out.file.flush()?;
+        let len = self.out.pos + MAGIC.len() as u64;
+
+        self.spans.sort_by_key(|&(id, _)| id);
+        let mut header = Vec::with_capacity(header_len(self.spans.len()));
+        header.extend(MAGIC);
+        header.extend(VERSION.to_le_bytes());
+        header.extend((self.spans.len() as u16).to_le_bytes());
+        header.extend(self.caps.to_le_bytes());
+        header.extend(self.files.to_le_bytes());
+        header.extend(len.to_le_bytes());
+        debug_assert_eq!(header.len(), SECTION_TABLE_AT);
+        for (id, span) in &self.spans {
+            header.extend((*id as u32).to_le_bytes());
+            header.extend(span.crc.to_le_bytes());
+            header.extend(span.offset.to_le_bytes());
+            header.extend(span.len.to_le_bytes());
+        }
+        header.extend([0; 4]);
+        header.extend(crc32c::crc32c(&header).to_le_bytes());
+        let file = self.out.file.get_mut();
         file.rewind()?;
         file.write_all(&header)?;
         file.sync_all()?;
 
         fs::hard_link(&self.tmp, &self.path)?;
-        fs::remove_file(&self.tmp)?;
-        fs::remove_file(&self.spool_path)?;
         let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
         File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Out for Vec<u8> {
+        fn offset(&self) -> u64 {
+            self.len() as u64
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<()> {
+            self.extend(bytes);
+            Ok(())
+        }
+    }
+
+    /// Which gram coding a block uses is part of the format: the bitmap only
+    /// when Elias-Fano is strictly larger than its 512 bytes.
+    #[test]
+    fn block_coding_ties_go_to_elias_fano() {
+        for (grams, bitmap) in [(1024, false), (1025, true)] {
+            assert_eq!(Ef::new(grams, 4096).byte_len() > 512, bitmap);
+            let (mut directory, mut out) = (Directory::new(), Vec::new());
+            for gram in 0..grams as u32 {
+                directory.add(gram, 2 * u64::from(gram), &mut out).unwrap();
+            }
+            directory.finish(&mut out).unwrap();
+            assert_eq!(out[8..11], [grams as u8, (grams >> 8) as u8, u8::from(bitmap)]);
+        }
     }
 }

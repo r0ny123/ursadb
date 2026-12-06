@@ -71,6 +71,48 @@ impl Ef {
             high[bit / 8] |= 1 << (bit % 8);
         }
     }
+
+    /// Decodes at most `n` values from `data`, which must be `byte_len()` long.
+    pub fn values(self, data: &[u8], n: usize) -> impl Iterator<Item = u64> + '_ {
+        let (low, high) = data.split_at(self.low_bytes);
+        set_bits(high).take(n).enumerate().map(move |(i, bit)| {
+            ((bit - i) as u64) << self.low_bits | read_low(low, i, self.low_bits)
+        })
+    }
+
+    /// The index of `value` among the `n` coded values, if it is one of them.
+    pub fn position(self, data: &[u8], n: usize, value: u64) -> Option<usize> {
+        let (low, high) = data.split_at(self.low_bytes);
+        let bucket = (value >> self.low_bits) as usize;
+        let wanted = value & ((1 << self.low_bits) - 1);
+        // In the high vector a value is a one, preceded by as many zeros as its high part.
+        let (mut zeros, mut rank) = (0, 0);
+        for &byte in high {
+            let ones = byte.count_ones() as usize;
+            if zeros + 8 - ones < bucket {
+                zeros += 8 - ones;
+                rank += ones;
+                continue;
+            }
+            for bit in 0..8 {
+                if byte >> bit & 1 == 0 {
+                    if zeros == bucket {
+                        return None;
+                    }
+                    zeros += 1;
+                    continue;
+                }
+                if zeros == bucket {
+                    let found = (rank < n).then(|| read_low(low, rank, self.low_bits))?;
+                    if found >= wanted {
+                        return (found == wanted).then_some(rank);
+                    }
+                }
+                rank += 1;
+            }
+        }
+        None
+    }
 }
 
 /// The `index`-th `width`-bit low part (`width <= 56`); `low` must hold it.
@@ -116,50 +158,6 @@ pub fn bitmap_rank(bitmap: &[u8], slot: usize) -> Option<usize> {
     let byte = *bitmap.get(slot / 8)?;
     let before = bitmap[..slot / 8].iter().map(|b| b.count_ones()).sum::<u32>();
     (byte & bit != 0).then(|| (before + (byte & (bit - 1)).count_ones()) as usize)
-}
-
-impl Ef {
-    /// Decodes at most `n` values from `data`, which must be `byte_len()` long.
-    pub fn values(self, data: &[u8], n: usize) -> impl Iterator<Item = u64> + '_ {
-        let (low, high) = data.split_at(self.low_bytes);
-        set_bits(high).take(n).enumerate().map(move |(i, bit)| {
-            ((bit - i) as u64) << self.low_bits | read_low(low, i, self.low_bits)
-        })
-    }
-
-    /// The index of `value` among the `n` coded values, if it is one of them.
-    pub fn position(self, data: &[u8], n: usize, value: u64) -> Option<usize> {
-        let (low, high) = data.split_at(self.low_bytes);
-        let bucket = (value >> self.low_bits) as usize;
-        let wanted = value & ((1 << self.low_bits) - 1);
-        // In the high vector a value is a one, preceded by as many zeros as its high part.
-        let (mut zeros, mut rank) = (0, 0);
-        for &byte in high {
-            let ones = byte.count_ones() as usize;
-            if zeros + 8 - ones < bucket {
-                zeros += 8 - ones;
-                rank += ones;
-                continue;
-            }
-            for bit in 0..8 {
-                if byte >> bit & 1 == 0 {
-                    if zeros == bucket {
-                        return None;
-                    }
-                    zeros += 1;
-                    continue;
-                }
-                if zeros == bucket {
-                    let found = (rank < n).then(|| read_low(low, rank, self.low_bits))?;
-                    if found >= wanted {
-                        return (found == wanted).then_some(rank);
-                    }
-                }
-                rank += 1;
-            }
-        }
-        None
-    }
 }
 
 fn gaps(ids: &[u32]) -> impl Iterator<Item = u64> + '_ {
@@ -236,6 +234,8 @@ impl<'a> Postings<'a> {
             for i in 0..self.count {
                 let (gap, len) = get_vlq(&self.body[pos..])?;
                 id += gap;
+                // The range check must come before the cast below: gaps are
+                // up to 35 bits, ids must fit the 32-bit universe.
                 if (i > 0 && gap == 0) || id >= self.universe {
                     return Err(Error::Corrupt("posting ids not ascending or out of range"));
                 }
@@ -308,6 +308,22 @@ mod tests {
         assert_eq!(set_bits(&bitmap).collect::<Vec<_>>(), [0, 7, 17]);
         assert_eq!((bitmap_rank(&bitmap, 7), bitmap_rank(&bitmap, 17)), (Some(1), Some(2)));
         assert_eq!((bitmap_rank(&bitmap, 8), bitmap_rank(&bitmap, 99)), (None, None));
+    }
+
+    /// Which coding wins is part of the format: Elias-Fano only when strictly smaller.
+    #[test]
+    fn list_coding_ties_go_to_varints() {
+        let encode = |ids: &[u32]| {
+            let mut bytes = Vec::new();
+            put_list(&mut bytes, ids, 16);
+            bytes
+        };
+        // Two ids below 16: two bytes either way.
+        assert_eq!(Ef::new(2, 16).byte_len(), 2);
+        assert_eq!(encode(&[3, 9]), [2 << 1, 3, 6]);
+        // Three ids: Elias-Fano needs two bytes, varints three.
+        assert_eq!(Ef::new(3, 16).byte_len(), 2);
+        assert_eq!(encode(&[3, 9, 10]), [3 << 1 | 1, 0b10_01_11, 0b1_1001]);
     }
 
     #[test]

@@ -32,12 +32,16 @@ fn info(segment: &Segment) -> Result<()> {
     println!("capabilities\t{}", names.join(","));
     println!("files\t{}", segment.file_count());
     println!("bytes\t{}", segment.byte_len());
-    for (kind, pair) in Kind::ALL.iter().zip(segment.sections().chunks(2)) {
-        println!("{}\tpostings {}\tdirectory {}", kind.name(), pair[0].len, pair[1].len);
+    let len = |id: usize| segment.sections()[id].map_or(0, |section| section.len);
+    for kind in Kind::ALL {
+        let id = 2 * kind as usize;
+        println!("{}\tpostings {}\tdirectory {}", kind.name(), len(id), len(id + 1));
     }
     println!("section\toffset\tbytes\tcrc32c");
     for (name, section) in SECTION_NAMES.iter().zip(segment.sections()) {
-        println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
+        if let Some(section) = section {
+            println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
+        }
     }
     Ok(())
 }

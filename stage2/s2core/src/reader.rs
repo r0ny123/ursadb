@@ -1,18 +1,20 @@
 //! Memory-mapped segment reader.
 
-use crate::codec::{bitmap_rank, read_low, select, set_bits, Ef, Postings};
+use crate::codec::{bitmap_rank, put_list, read_low, select, set_bits, Ef, Postings};
+use crate::writer::{Directory, Out};
 use crate::{
-    Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN, CAP_ALL, CAP_SIZE, FILE_ID_LEN,
-    HEADER_CRC_AT, HEADER_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_FILE_IDS, SECTION_NAMES,
-    SECTION_SIZES, SECTION_TABLE_AT, VERSION,
+    header_len, Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN, CAP_ALL,
+    CAP_REQUIRED_MASK, CAP_SIZE, FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN,
+    SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
 };
 use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 
 /// One section-table entry.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Section {
+    pub id: u32,
     pub offset: usize,
     pub len: usize,
     pub crc: u32,
@@ -23,7 +25,30 @@ pub struct Segment {
     map: Mmap,
     caps: u32,
     files: u32,
-    sections: [Section; 8],
+    /// Every section in the table, including ones with ids this reader does not know.
+    table: Vec<Section>,
+    /// The known sections, by id.
+    sections: [Option<Section>; 8],
+}
+
+/// Checks that the bytes written to it are exactly `data`.
+struct Expect<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Out for Expect<'_> {
+    fn offset(&self) -> u64 {
+        self.pos as u64
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.data.get(self.pos..self.pos + bytes.len()) != Some(bytes) {
+            return Err(Error::Corrupt("directory is not what a writer produces"));
+        }
+        self.pos += bytes.len();
+        Ok(())
+    }
 }
 
 fn slice(bytes: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
@@ -125,62 +150,121 @@ impl Segment {
         if map[..8] != MAGIC {
             return Err(Error::BadMagic);
         }
-        if map.len() < HEADER_LEN + MAGIC.len() {
+        if map.len() < SECTION_TABLE_AT {
             return Err(Error::Truncated);
         }
         let version = u16::from_le_bytes(map[8..10].try_into().unwrap());
         if version != VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
-        let crc = u32::from_le_bytes(map[HEADER_CRC_AT..][..4].try_into().unwrap());
-        if crc != crc32c::crc32c(&map[..HEADER_CRC_AT]) {
+        let count = u16::from_le_bytes(map[10..12].try_into().unwrap()) as usize;
+        let header_len = header_len(count);
+        if map.len() < header_len + MAGIC.len() {
+            return Err(Error::Truncated);
+        }
+        let (header, crc) = map[..header_len].split_at(header_len - 4);
+        if crc != crc32c::crc32c(header).to_le_bytes() {
             return Err(Error::Checksum("header"));
         }
         let caps = u32::from_le_bytes(map[12..16].try_into().unwrap());
-        if caps & !CAP_ALL != 0 {
-            return Err(Error::UnknownCapabilities(caps & !CAP_ALL));
+        if caps & CAP_REQUIRED_MASK & !CAP_ALL != 0 {
+            return Err(Error::UnknownCapabilities(caps & CAP_REQUIRED_MASK & !CAP_ALL));
         }
         let body_end = map.len() - MAGIC.len();
         if u64_at(&map, 24)? != map.len() as u64 || map[body_end..] != MAGIC {
             return Err(Error::Truncated);
         }
+        if header[header_len - 8..] != [0; 4] {
+            return Err(Error::Corrupt("reserved header field is not zero"));
+        }
         let files =
             u32::try_from(u64_at(&map, 16)?).map_err(|_| Error::Corrupt("file count too large"))?;
-        let mut sections = [Section::default(); 8];
-        for (i, section) in sections.iter_mut().enumerate() {
-            let entry = SECTION_TABLE_AT + 24 * i;
-            section.offset = offset_at(&map, entry)?;
-            section.len = offset_at(&map, entry + 8)?;
-            section.crc = u32::from_le_bytes(map[entry + 16..][..4].try_into().unwrap());
-            let end = section.offset.checked_add(section.len);
-            if end.is_none_or(|end| end > body_end)
-                || (section.len != 0 && section.offset < HEADER_LEN)
-            {
-                return Err(Error::Corrupt("section outside file"));
+
+        let mut table = Vec::with_capacity(count);
+        let mut sections = [None; 8];
+        for entry in header[SECTION_TABLE_AT..header_len - 8].chunks(SECTION_ENTRY_LEN) {
+            let section = Section {
+                id: u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                crc: u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+                offset: offset_at(entry, 8)?,
+                len: offset_at(entry, 16)?,
+            };
+            if table.last().is_some_and(|last: &Section| last.id >= section.id) {
+                return Err(Error::Corrupt("section ids not ascending"));
+            }
+            if let Some(known) = sections.get_mut(section.id as usize) {
+                *known = Some(section);
+            }
+            table.push(section);
+        }
+        // Sections tile the file between header and trailer: no gaps, no overlaps.
+        let mut by_offset = table.clone();
+        by_offset.sort_by_key(|section| (section.offset, section.len));
+        let mut end = Some(header_len);
+        for section in by_offset {
+            end = end
+                .filter(|&end| end == section.offset)
+                .and(section.offset.checked_add(section.len));
+        }
+        if end != Some(body_end) {
+            return Err(Error::Corrupt("sections do not tile the file"));
+        }
+        // A section exists exactly when its capability does, with the file table's lengths.
+        let expected = |id: usize| match id {
+            SECTION_SIZES => (caps & CAP_SIZE != 0).then_some(8 * files as usize),
+            SECTION_FILE_IDS => Some(FILE_ID_LEN * files as usize),
+            _ => (caps & Kind::ALL[id / 2].cap() != 0).then_some(0),
+        };
+        for (id, section) in sections.iter().enumerate() {
+            let found = section.map(|section| if id < SECTION_SIZES { 0 } else { section.len });
+            if found != expected(id) {
+                return Err(Error::Corrupt("sections do not match the capabilities"));
             }
         }
-        let sizes = if caps & CAP_SIZE != 0 { 8 * files as usize } else { 0 };
-        if sections[SECTION_SIZES].len != sizes
-            || sections[SECTION_FILE_IDS].len != FILE_ID_LEN * files as usize
-        {
-            return Err(Error::Corrupt("file table length"));
-        }
-        Ok(Self { map, caps, files, sections })
+        Ok(Self { map, caps, files, table, sections })
     }
 
-    /// Reads the whole segment: checks every section checksum, then walks
-    /// every posting list of every directory.
+    /// Reads the whole segment and accepts it only if it is, byte for byte,
+    /// what a writer produces for its contents: every section checksum holds,
+    /// every posting list is in its one valid encoding, and every directory
+    /// is the one a writer builds for those lists. After this, lookups and
+    /// [`cursor`](Self::cursor) cannot disagree. Run it before publishing.
     pub fn verify(&self) -> Result<()> {
-        for (i, name) in SECTION_NAMES.iter().enumerate() {
-            if crc32c::crc32c(self.section(i)) != self.sections[i].crc {
-                return Err(Error::Checksum(name));
+        for section in &self.table {
+            if crc32c::crc32c(&self.map[section.offset..section.offset + section.len])
+                != section.crc
+            {
+                let name = SECTION_NAMES.get(section.id as usize);
+                return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
             }
         }
-        let mut ids = Vec::new();
+        let (mut ids, mut encoded) = (Vec::new(), Vec::new());
         for kind in Kind::ALL.into_iter().filter(|kind| self.caps & kind.cap() != 0) {
+            let (dir, postings) = self.index(kind)?;
             let mut cursor = self.cursor(kind)?;
-            while let Some((_, postings)) = cursor.next()? {
-                postings.decode(&mut ids)?;
+            let mut expect = Expect { data: dir, pos: 0 };
+            let mut directory = Directory::new();
+            let mut previous = None;
+            loop {
+                let pos = cursor.pos;
+                let Some((gram, list)) = cursor.next()? else {
+                    break;
+                };
+                if previous >= Some(gram) || u64::from(gram) >> kind.key_bits() != 0 {
+                    return Err(Error::Corrupt("grams not ascending or out of range"));
+                }
+                previous = Some(gram);
+                list.decode(&mut ids)?;
+                encoded.clear();
+                put_list(&mut encoded, &ids, u64::from(self.files));
+                if postings[pos..cursor.pos] != encoded {
+                    return Err(Error::Corrupt("posting list is not what a writer produces"));
+                }
+                directory.add(gram, pos as u64, &mut expect)?;
+            }
+            directory.finish(&mut expect)?;
+            if expect.pos != dir.len() {
+                return Err(Error::Corrupt("directory is not what a writer produces"));
             }
         }
         Ok(())
@@ -199,13 +283,13 @@ impl Segment {
         self.map.len()
     }
 
-    pub fn sections(&self) -> &[Section; 8] {
+    /// The known sections, indexed like [`SECTION_NAMES`]; `None` if absent.
+    pub fn sections(&self) -> &[Option<Section>; 8] {
         &self.sections
     }
 
     fn section(&self, index: usize) -> &[u8] {
-        let section = self.sections[index];
-        &self.map[section.offset..section.offset + section.len]
+        self.sections[index].map_or(&[], |s| &self.map[s.offset..s.offset + s.len])
     }
 
     /// The size in bytes of file `id`.
