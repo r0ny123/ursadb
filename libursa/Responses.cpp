@@ -114,6 +114,11 @@ Response Response::status(const std::unordered_map<uint64_t, TaskSpec> &tasks,
     r.content["result"]["tasks"] = tasks_json;
     r.content["result"]["ursadb_version"] = std::string(ursadb_version_string);
     r.content["result"]["quarantined_datasets"] = quarantined;
+    // Features clients can rely on: empty files are indexed (size 0), the
+    // filesize column and leaf exist, and select/iterator/pop replies carry
+    // quarantined_datasets.
+    r.content["result"]["capabilities"] = {"empty_files", "filesize",
+                                           "quarantine_flag"};
 
     return r;
 }

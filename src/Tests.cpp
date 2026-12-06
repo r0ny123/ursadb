@@ -808,6 +808,34 @@ DatabaseName make_iterator(const fs::path &dir,
 
 }  // namespace
 
+TEST_CASE("iterator remembers the datasets it skipped", "[iterator]") {
+    TemporaryDirectory tmp;
+    DatabaseName data(tmp.path, "iterator", "abcd", "iterator.abcd.db.ursa");
+    DatabaseName meta(tmp.path, "itermeta", "abcd", "itermeta.abcd.db.ursa");
+    std::ofstream(data.get_full_path()) << "first\n";
+
+    SECTION("the list survives a save and a reload") {
+        OnDiskIterator::construct(meta, data, 1, {"set.bad.db.ursa"});
+        auto loaded = OnDiskIterator::load(meta);
+        CHECK(loaded.get_quarantined() ==
+              std::vector<std::string>{"set.bad.db.ursa"});
+        loaded.save();
+        CHECK(OnDiskIterator::load(meta).get_quarantined() ==
+              std::vector<std::string>{"set.bad.db.ursa"});
+    }
+
+    SECTION("metadata without the key reads as an empty list") {
+        OnDiskIterator::construct(meta, data, 1);
+        std::ifstream in(meta.get_full_path());
+        json j;
+        in >> j;
+        in.close();
+        j.erase("quarantined_datasets");
+        std::ofstream(meta.get_full_path()) << j.dump();
+        CHECK(OnDiskIterator::load(meta).get_quarantined().empty());
+    }
+}
+
 TEST_CASE("pread reports an incomplete read at EOF", "[durability][b2]") {
     TemporaryDirectory tmp;
     const auto path = tmp.path / "truncated";

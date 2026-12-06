@@ -2,6 +2,7 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <iostream>
@@ -40,7 +41,8 @@ Response execute_command(const SelectCommand &cmd, Task *task,
                                   task, &writer);
             writer.finish();
             OnDiskIterator::construct(meta_filename, data_filename,
-                                      writer.get_file_count());
+                                      writer.get_file_count(),
+                                      snap->get_quarantined_datasets());
         } catch (...) {
             // Nothing refers to the iterator yet, so don't leave its files.
             std::error_code ec;
@@ -52,6 +54,8 @@ Response execute_command(const SelectCommand &cmd, Task *task,
             DBChange(DbChangeType::NewIterator, meta_filename.get_filename()));
         auto response = Response::select_iterator(
             meta_filename.get_id(), writer.get_file_count(), stats.counters());
+        // See the note on the plain select below: this is deliberately all
+        // quarantined datasets, not just those the query touched.
         response.mark_quarantined(snap->get_quarantined_datasets());
         return response;
     }
@@ -59,6 +63,10 @@ Response execute_command(const SelectCommand &cmd, Task *task,
     auto stats = snap->execute(cmd.get_query(), cmd.taints(), cmd.datasets(),
                                task, &writer);
     auto response = Response::select(writer.get(), stats.counters());
+    // Deliberately lists ALL quarantined datasets, even when the query names
+    // only healthy ones. mquery selects one dataset at a time and topology
+    // only lists healthy datasets, so a flag scoped to the query would never
+    // fire.
     response.mark_quarantined(snap->get_quarantined_datasets());
     return response;
 }
@@ -68,12 +76,28 @@ Response execute_command(const IteratorPopCommand &cmd, Task *task,
     std::vector<std::string> out;
     uint64_t iterator_position;
     uint64_t total_files;
+    std::vector<std::string> iterator_quarantined;
     snap->read_iterator(task, cmd.get_iterator_id(), cmd.elements_to_pop(),
-                        &out, &iterator_position, &total_files);
+                        &out, &iterator_position, &total_files,
+                        &iterator_quarantined);
 
     auto response =
         Response::select_from_iterator(out, iterator_position, total_files);
-    response.mark_quarantined(snap->get_quarantined_datasets());
+    // Deliberately lists ALL quarantined datasets, even when the query names
+    // only healthy ones. mquery selects one dataset at a time and topology
+    // only lists healthy datasets, so a flag scoped to the query would never
+    // fire.
+    // On pop, also report what the iterator itself missed when it was created
+    // (it may have been repaired and restarted since), merged with the
+    // current list.
+    auto quarantined = iterator_quarantined;
+    for (const auto &name : snap->get_quarantined_datasets()) {
+        if (std::find(quarantined.begin(), quarantined.end(), name) ==
+            quarantined.end()) {
+            quarantined.push_back(name);
+        }
+    }
+    response.mark_quarantined(quarantined);
     return response;
 }
 

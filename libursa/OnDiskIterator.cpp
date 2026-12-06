@@ -10,23 +10,28 @@
 OnDiskIterator::OnDiskIterator(const DatabaseName &name,
                                const DatabaseName &datafile_name,
                                uint64_t total_files, uint64_t byte_offset,
-                               uint64_t file_offset, std::time_t last_read_time)
+                               uint64_t file_offset, std::time_t last_read_time,
+                               std::vector<std::string> quarantined)
     : name(name),
       datafile_name(datafile_name),
       total_files(total_files),
       byte_offset(byte_offset),
       file_offset(file_offset),
-      last_read_time(last_read_time) {}
+      last_read_time(last_read_time),
+      quarantined(std::make_shared<const std::vector<std::string>>(
+          std::move(quarantined))) {}
 
 void write_itermeta(const DatabaseName &target, uint64_t byte_offset,
                     uint64_t file_offset, uint64_t total_files,
-                    const DatabaseName &backing_storage) {
+                    const DatabaseName &backing_storage,
+                    const std::vector<std::string> &quarantined) {
     json iter_json;
     iter_json["byte_offset"] = byte_offset;
     iter_json["file_offset"] = file_offset;
     iter_json["total_files"] = total_files;
     iter_json["backing_storage"] = backing_storage.get_filename();
     iter_json["last_read_timestamp"] = std::time(nullptr);
+    iter_json["quarantined_datasets"] = quarantined;
 
     std::stringstream out;
     out << std::setw(4) << iter_json << '\n';
@@ -34,7 +39,8 @@ void write_itermeta(const DatabaseName &target, uint64_t byte_offset,
 }
 
 void OnDiskIterator::save() {
-    write_itermeta(name, byte_offset, file_offset, total_files, datafile_name);
+    write_itermeta(name, byte_offset, file_offset, total_files, datafile_name,
+                   *quarantined);
     spdlog::info("SAVE: {}", name.get_filename());
 }
 
@@ -53,9 +59,13 @@ OnDiskIterator OnDiskIterator::load(const DatabaseName &name) {
     uint64_t total_files = j["total_files"];
     auto datafile_name = name.derive("iterator", j["backing_storage"]);
     uint64_t last_read_timestamp = j["last_read_timestamp"];
+    // Metadata written by older versions has no such key: nothing was recorded.
+    std::vector<std::string> quarantined =
+        j.value("quarantined_datasets", std::vector<std::string>{});
 
     return OnDiskIterator(name, datafile_name, total_files, byte_offset,
-                          file_offset, last_read_timestamp);
+                          file_offset, last_read_timestamp,
+                          std::move(quarantined));
 }
 
 void OnDiskIterator::pop(uint64_t count, std::vector<std::string> *out) {
@@ -94,7 +104,8 @@ void OnDiskIterator::pop(uint64_t count, std::vector<std::string> *out) {
 
 void OnDiskIterator::construct(const DatabaseName &location,
                                const DatabaseName &backing_storage,
-                               uint64_t total_files) {
+                               uint64_t total_files,
+                               const std::vector<std::string> &quarantined) {
     fsync_path(backing_storage.get_full_path());
-    write_itermeta(location, 0, 0, total_files, backing_storage);
+    write_itermeta(location, 0, 0, total_files, backing_storage, quarantined);
 }

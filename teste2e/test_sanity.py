@@ -22,5 +22,10 @@ def test_topology(ursadb: UrsadbTestContext):
 def test_status(ursadb: UrsadbTestContext):
     ursadb.check_request(
         "status;",
-        {"tasks": [], "ursadb_version": "#UNK#", "quarantined_datasets": []},
+        {
+            "tasks": [],
+            "ursadb_version": "#UNK#",
+            "quarantined_datasets": [],
+            "capabilities": ["empty_files", "filesize", "quarantine_flag"],
+        },
     )

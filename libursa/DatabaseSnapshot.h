@@ -70,10 +70,11 @@ class DatabaseSnapshot {
         return DatabaseName(db_base, type, original.get_id(), fname);
     }
 
-    void read_iterator(Task *task, const std::string &iterator_id,
-                       uint64_t count, std::vector<std::string> *out,
-                       uint64_t *out_iterator_position,
-                       uint64_t *out_iterator_files) const;
+    void read_iterator(
+        Task *task, const std::string &iterator_id, uint64_t count,
+        std::vector<std::string> *out, uint64_t *out_iterator_position,
+        uint64_t *out_iterator_files,
+        std::vector<std::string> *out_quarantined = nullptr) const;
 
     // Recursively indexes files under paths in `filepaths`. Ensures that no
     // file will be indexed twice - this may be a very memory-heavy operation

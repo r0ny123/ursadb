@@ -166,6 +166,50 @@ def test_select_reports_quarantined_datasets(ursadb: UrsadbTestContext) -> None:
     assert popped["result"]["quarantined_datasets"] == [bad]
 
 
+def test_pop_reports_datasets_missed_by_the_iterator(
+    ursadb: UrsadbTestContext,
+) -> None:
+    """The iterator remembers what it skipped, even after a repair"""
+    store_files(ursadb, "gram3", {"bad": b"abcdefgh"})
+    (bad,) = json.loads(ursadb.db.read_text())["datasets"]
+    store_files(ursadb, "gram3", {"good1": b"abcdefgh"})
+    store_files(ursadb, "gram3", {"good2": b"abcdefgh"})
+
+    bad_meta = json.loads((ursadb.ursadb_dir / bad).read_text())
+    (bad_index,) = bad_meta["indices"]
+    index_path = ursadb.ursadb_dir / bad_index
+    good_bytes = index_path.read_bytes()
+    with open(index_path, "r+b") as f:
+        f.truncate(100)
+    restart(ursadb)
+
+    it = ursadb.check_request('select into iterator "abcdefgh";')
+    assert it["result"]["quarantined_datasets"] == [bad]
+    iterator = it["result"]["iterator"]
+
+    # Repair the dataset and restart: nothing is quarantined any more...
+    index_path.write_bytes(good_bytes)
+    restart(ursadb)
+    assert ursadb.check_request("status;")["result"]["quarantined_datasets"] == []
+
+    # ...but the iterator was built without it, and the pop says so. The
+    # first pop only partly drains it, so its metadata gets rewritten.
+    popped = ursadb.check_request(f'iterator "{iterator}" pop 1;')
+    assert len(popped["result"]["files"]) == 1
+    assert popped["result"]["quarantined_datasets"] == [bad]
+
+    # The list survives the rewrite and another restart.
+    restart(ursadb)
+    popped = ursadb.check_request(f'iterator "{iterator}" pop 1;')
+    assert len(popped["result"]["files"]) == 1
+    assert popped["result"]["quarantined_datasets"] == [bad]
+
+    # A select made after the repair sees both datasets and reports nothing.
+    raw = ursadb.check_request('select "abcdefgh";')
+    assert len(raw["result"]["files"]) == 3
+    assert "quarantined_datasets" not in raw["result"]
+
+
 def test_transient_error_on_load_fails_startup(
     ursadb: UrsadbTestContext, faultshim: Path
 ) -> None:
