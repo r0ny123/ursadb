@@ -41,11 +41,11 @@ const OnDiskDataset *DatabaseSnapshot::find_dataset(
     return nullptr;
 }
 
-void DatabaseSnapshot::read_iterator(Task *task, const std::string &iterator_id,
-                                     uint64_t count,
-                                     std::vector<std::string> *out,
-                                     uint64_t *out_iterator_position,
-                                     uint64_t *out_iterator_files) const {
+void DatabaseSnapshot::read_iterator(
+    Task *task, const std::string &iterator_id, uint64_t count,
+    std::vector<std::string> *out, uint64_t *out_iterator_position,
+    uint64_t *out_iterator_files,
+    std::vector<std::string> *out_quarantined) const {
     *out_iterator_files = 0;
     *out_iterator_position = 0;
 
@@ -58,6 +58,9 @@ void DatabaseSnapshot::read_iterator(Task *task, const std::string &iterator_id,
     iterator_copy.pop(count, out);
     *out_iterator_files = iterator_copy.get_total_files();
     *out_iterator_position = iterator_copy.get_file_offset();
+    if (out_quarantined != nullptr) {
+        *out_quarantined = iterator_copy.get_quarantined();
+    }
 
     std::string byte_offset = std::to_string(iterator_copy.get_byte_offset());
     std::string file_offset = std::to_string(iterator_copy.get_file_offset());
