@@ -3,12 +3,15 @@
 //! A run holds the posting lists of a contiguous range of file ids, ordered
 //! by gram kind, then gram. It is a sequence of frames, each a header of
 //! three u32 (partition key, raw length, compressed length) and a zstd block,
-//! closed by a header whose key is `END`. The frames of one partition, put
-//! together, are a stream of varints: per gram, `2 * (gram - previous gram) +
-//! (1 if it has several ids)`, the id count less 2 if it has several, the
-//! first id less the lowest id the run may hold, then each gap to the
-//! previous id less 1. The stream is cut into frames wherever `FRAME` bytes are full, so
-//! a reader holds one frame however long a list is. Each partition of a run
+//! closed by a header whose key is `END`. A trailer follows with one u64
+//! offset per partition covered by the build, then a CRC32C of the offsets.
+//! Empty partitions point to the next frame or the end marker. The frames
+//! of one partition form a stream of varints. For each gram it holds
+//! `2 * (gram - previous gram) + (1 if it has several ids)`, then the id
+//! count less 2 if there are several ids, then the first id less the
+//! lowest id the run may hold, then each gap to the previous id less 1.
+//! Frames hold at most `FRAME` raw bytes, so a reader holds one frame
+//! however long a list is. Each partition of a run
 //! is read once, and they are finished in order, which lets the space a run
 //! has given up be freed early.
 
@@ -54,6 +57,7 @@ pub(crate) struct RunWriter {
     raw: Vec<u8>,
     packed: Vec<u8>,
     bytes: u64,
+    starts: Vec<(u32, u64)>,
 }
 
 impl RunWriter {
@@ -67,6 +71,7 @@ impl RunWriter {
             raw: Vec::new(),
             packed: Vec::with_capacity(zstd::zstd_safe::compress_bound(FRAME)),
             bytes: 0,
+            starts: Vec::new(),
         })
     }
 
@@ -76,6 +81,7 @@ impl RunWriter {
         let key = key_of(kind, gram);
         if key != self.key {
             self.write_frames(true)?;
+            self.starts.push((key, self.bytes));
             (self.key, self.last_gram) = (key, first_gram(key));
         }
         let several = ids.len() > 1;
@@ -115,13 +121,24 @@ impl RunWriter {
         Ok(())
     }
 
-    /// Closes the run, makes it durable and returns its size.
-    pub fn finish(mut self) -> io::Result<u64> {
+    /// Indexes the build's `keys` in order, syncs the run and returns its size.
+    pub fn finish(mut self, keys: impl Iterator<Item = u32>) -> io::Result<u64> {
         self.write_frames(true)?;
+        let end = self.bytes;
         self.header(END, 0, 0)?;
+        let mut starts = self.starts.into_iter().peekable();
+        let mut index = Vec::with_capacity(8 * starts.len() + 4);
+        for key in keys {
+            let offset = starts.peek().map_or(end, |&(_, offset)| offset);
+            index.extend_from_slice(&offset.to_le_bytes());
+            starts.next_if(|&(start, _)| start == key);
+        }
+        debug_assert!(starts.next().is_none());
+        index.extend_from_slice(&crc32c::crc32c(&index).to_le_bytes());
+        self.file.write_all(&index)?;
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
-        Ok(self.bytes)
+        Ok(self.bytes + index.len() as u64)
     }
 }
 
@@ -136,27 +153,22 @@ fn parse_header(header: &[u8; HEADER]) -> io::Result<[u32; 3]> {
     Ok(words)
 }
 
-/// For each of `keys`, ascending, the offset of the first frame in the run
-/// in `file` whose key is not lower, then the offset of its end marker.
-/// Reads only frame headers, from `offset` on.
-pub(crate) fn partition_starts(file: &File, offset: u64, keys: &[u32]) -> io::Result<Vec<u64>> {
-    let (mut offset, mut header) = (offset, [0; HEADER]);
-    let mut read = |offset| -> io::Result<[u32; 3]> {
-        file.read_exact_at(&mut header, offset)?;
-        parse_header(&header)
-    };
-    let [mut next, _, mut packed] = read(offset)?;
-    let mut starts = Vec::with_capacity(keys.len() + 1);
-    for &key in keys.iter().chain(&[END]) {
-        while next < key {
-            offset += (HEADER + packed as usize) as u64;
-            let last = next;
-            [next, _, packed] = read(offset)?;
-            if next < last {
-                return Err(corrupt());
-            }
-        }
-        starts.push(offset);
+/// Reads the partition offsets and adds the offset of the end marker.
+pub(crate) fn partition_starts(file: &File, bytes: u64, count: usize) -> io::Result<Vec<u64>> {
+    let mut trailer = vec![0; HEADER + 8 * count + 4];
+    let end = bytes.checked_sub(trailer.len() as u64).ok_or_else(corrupt)?;
+    file.read_exact_at(&mut trailer, end)?;
+    let (offsets, crc) = trailer[HEADER..].split_last_chunk::<4>().unwrap();
+    if parse_header(trailer[..HEADER].try_into().unwrap())? != [END, 0, 0]
+        || crc32c::crc32c(offsets) != u32::from_le_bytes(*crc)
+    {
+        return Err(corrupt());
+    }
+    let mut starts = Vec::with_capacity(count + 1);
+    starts.extend(offsets.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())));
+    starts.push(end);
+    if starts[0] != 0 || !starts.is_sorted() {
+        return Err(corrupt());
     }
     Ok(starts)
 }
@@ -191,25 +203,23 @@ pub(crate) struct RunReader {
 }
 
 impl RunReader {
-    /// Reads a run at `offset`: 0, or where an earlier reader stopped between partitions.
-    pub fn new(file: Arc<File>, first_id: u32, offset: u64) -> io::Result<Self> {
-        let mut reader = Self {
+    /// Starts empty until the first seek.
+    pub fn new(file: Arc<File>, first_id: u32) -> Self {
+        Self {
             file,
             first_id,
-            offset,
-            next: [0; 3],
+            offset: 0,
+            next: [END, 0, 0],
             key: 0,
             raw: Vec::new(),
             pos: 0,
             gram: 0,
             count: 0,
-        };
-        reader.seek(offset, None)?;
-        Ok(reader)
+        }
     }
 
-    /// Moves to `offset`, where a partition starts, as `new` does. With the
-    /// offset where it ends, an empty partition is not read at all.
+    /// Moves to `offset`, where a partition starts. With the offset where
+    /// it ends, an empty partition is not read at all.
     pub fn seek(&mut self, offset: u64, end: Option<u64>) -> io::Result<()> {
         (self.offset, self.pos) = (offset, 0);
         self.raw.clear();

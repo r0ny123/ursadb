@@ -486,14 +486,14 @@ impl SegmentWriter {
         let Some((first, last)) = partition.grams else {
             return Ok(());
         };
-        if partition.files != self.files || kind.partition(first) != kind.partition(last) {
-            return Err(Error::Invalid("partition of another segment"));
-        }
+        debug_assert_eq!(partition.files, self.files);
+        debug_assert_eq!(kind.partition(first), kind.partition(last));
         // Its blocks are whole only if nothing else of the partition came before.
-        let same_kind = kind == self.kind;
-        if same_kind && self.last_gram.is_some_and(|g| kind.partition(g) >= kind.partition(first)) {
-            return Err(Error::Invalid("grams out of order"));
-        }
+        debug_assert!(
+            kind != self.kind
+                || self.last_gram.is_none_or(|g| kind.partition(g) != kind.partition(first)),
+            "cannot append to a partition that already has lists"
+        );
         self.begin(kind, first)?;
         self.last_gram = Some(last);
         partition.end_block();
@@ -720,6 +720,19 @@ impl SegmentWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "cannot append to a partition that already has lists")]
+    fn partition_cannot_share_a_directory_block_with_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment");
+        let mut writer = SegmentWriter::create(&path, CAP_ALL, None, 1).unwrap();
+        writer.push(Kind::G4, 0, &[0]).unwrap();
+        let mut partition = Partition::new(1);
+        partition.push(1, &[0]).unwrap();
+        let _ = writer.push_partition(Kind::G4, partition);
+    }
 
     impl Out for Vec<u8> {
         fn offset(&self) -> u64 {
