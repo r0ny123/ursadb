@@ -2,12 +2,12 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    header_len, Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, MAGIC,
-    SECTION_FILE_IDS, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
+    header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, CAP_SLICE,
+    MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,6 +50,27 @@ impl Sink {
         Ok(Self { file: BufWriter::with_capacity(1 << 20, file), pos: 0, start: 0, crc: 0 })
     }
 
+    /// Reopens a file cut back to the `pos` bytes a checkpoint covers.
+    fn reopen(path: &Path, [pos, start, crc]: [u64; 3]) -> io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        if file.metadata()?.len() < pos {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file shorter than its checkpoint",
+            ));
+        }
+        file.set_len(pos)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self { file: BufWriter::with_capacity(1 << 20, file), pos, start, crc: crc as u32 })
+    }
+
+    /// Makes everything written so far durable and returns what `reopen` needs.
+    fn sync(&mut self) -> io::Result<[u64; 3]> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
+        Ok([self.pos, self.start, u64::from(self.crc)])
+    }
+
     /// Closes the current section and starts the next one.
     fn end_section(&mut self) -> Span {
         let span = Span { offset: self.start, len: self.offset(), crc: self.crc };
@@ -58,15 +79,15 @@ impl Sink {
         span
     }
 
-    /// Moves everything written so far to the end of `out` and empties this file.
-    fn drain_into(&mut self, out: &mut Sink) -> io::Result<()> {
+    /// Copies everything written from offset `from` on to the end of `out`.
+    /// Nothing is removed here: a checkpoint may still need it.
+    fn copy_into(&mut self, from: u64, out: &mut Sink) -> io::Result<()> {
         self.file.flush()?;
         let file = self.file.get_mut();
-        file.rewind()?;
+        file.seek(SeekFrom::Start(from))?;
         out.pos += io::copy(file, &mut out.file)?;
         out.end_section();
-        file.set_len(0)?;
-        file.rewind()
+        Ok(())
     }
 }
 
@@ -205,6 +226,33 @@ fn temp_path(path: &Path) -> PathBuf {
     name.into()
 }
 
+/// The unpublished segment and the spool of a resumable writer.
+fn part_paths(dir: &Path) -> [PathBuf; 2] {
+    ["segment.part", "spool.part"].map(|name| dir.join(name))
+}
+
+/// Reads back the words of a checkpoint.
+struct Words<'a>(std::slice::ChunksExact<'a, u8>);
+
+impl Words<'_> {
+    fn next(&mut self) -> Result<u64> {
+        let word = self.0.next().ok_or(Error::Invalid("checkpoint cut short"))?;
+        Ok(u64::from_le_bytes(word.try_into().unwrap()))
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u64; N]> {
+        let mut words = [0; N];
+        for word in &mut words {
+            *word = self.next()?;
+        }
+        Ok(words)
+    }
+
+    fn list(&mut self) -> Result<Vec<u64>> {
+        (0..self.next()?).map(|_| self.next()).collect()
+    }
+}
+
 /// Writes a segment from posting lists that arrive already sorted.
 ///
 /// Only the number of files is needed up front. Lists are then pushed one
@@ -218,16 +266,24 @@ fn temp_path(path: &Path) -> PathBuf {
 /// when `finish` succeeds: the synced file is published with a hard link, so
 /// an existing segment is never replaced and concurrent writers cannot
 /// damage each other. (This needs a filesystem with hard links.) The
-/// temporary file is removed when the writer is dropped; only a killed
-/// process leaves one behind.
+/// temporary files are removed when the writer is dropped; only a killed
+/// process leaves them behind.
+///
+/// A long build uses [`create_in`](Self::create_in) instead, takes a
+/// [`checkpoint`](Self::checkpoint) between pushes and can
+/// [`resume`](Self::resume) from it after a crash.
 pub struct SegmentWriter {
     path: PathBuf,
     tmp: PathBuf,
+    spool_path: PathBuf,
+    /// Whether the temporary files are in a directory whose owner removes them.
+    keep: bool,
     out: Sink,
     /// Holds the directories, then the size column, until they can be
-    /// appended to `out`. It is unlinked as soon as it is created.
+    /// appended to `out`.
     spool: Sink,
     caps: u32,
+    slice: Option<Slice>,
     files: u64,
     /// The finished sections, by section id.
     spans: Vec<(usize, Span)>,
@@ -239,30 +295,67 @@ pub struct SegmentWriter {
 
 impl Drop for SegmentWriter {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.tmp);
+        if !self.keep {
+            let _ = fs::remove_file(&self.tmp);
+            let _ = fs::remove_file(&self.spool_path);
+        }
     }
 }
 
 impl SegmentWriter {
     /// Starts a segment for `file_count` files with the capabilities `caps`.
-    pub fn create(path: &Path, caps: u32, file_count: u32) -> Result<Self> {
+    /// With a `slice`, it is marked as holding only those partitions and
+    /// accepts no gram outside them.
+    pub fn create(path: &Path, caps: u32, slice: Option<Slice>, file_count: u32) -> Result<Self> {
+        Self::start(path, caps, slice, file_count, [temp_path(path), temp_path(path)], false)
+    }
+
+    /// Like [`create`](Self::create), for a writer that can be resumed: its
+    /// temporary files go into `dir` under fixed names and stay there if the
+    /// writer is dropped or killed. `dir` must belong to this build alone and
+    /// be on the filesystem of `path`; the caller removes it in the end.
+    pub fn create_in(
+        dir: &Path,
+        path: &Path,
+        caps: u32,
+        slice: Option<Slice>,
+        file_count: u32,
+    ) -> Result<Self> {
+        let parts = part_paths(dir);
+        for part in &parts {
+            match fs::remove_file(part) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {} // left by a build that died before its first checkpoint
+            }
+        }
+        Self::start(path, caps, slice, file_count, parts, true)
+    }
+
+    fn start(
+        path: &Path,
+        caps: u32,
+        slice: Option<Slice>,
+        file_count: u32,
+        [tmp, spool_path]: [PathBuf; 2],
+        keep: bool,
+    ) -> Result<Self> {
         if caps & !CAP_ALL != 0 {
             return Err(Error::UnknownCapabilities(caps & !CAP_ALL));
         }
         if path.try_exists()? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        let spool_path = temp_path(path);
         let spool = Sink::create(&spool_path)?;
-        fs::remove_file(&spool_path)?;
-        let tmp = temp_path(path);
-        let out = Sink::create(&tmp)?;
+        let out = Sink::create(&tmp).inspect_err(|_| drop(fs::remove_file(&spool_path)))?;
         let mut writer = Self {
             path: path.into(),
             tmp,
+            spool_path,
+            keep,
             out,
             spool,
             caps,
+            slice,
             files: u64::from(file_count),
             spans: Vec::new(),
             kind: Kind::G4,
@@ -277,8 +370,9 @@ impl SegmentWriter {
     }
 
     fn section_count(&self) -> usize {
-        // File ids, the size column, and postings plus directory per gram kind.
+        // File ids, the size column, the slice, and postings plus directory per gram kind.
         1 + (self.caps & CAP_SIZE).count_ones() as usize
+            + usize::from(self.slice.is_some())
             + 2 * (self.caps & !CAP_SIZE).count_ones() as usize
     }
 
@@ -292,6 +386,9 @@ impl SegmentWriter {
         }
         if u64::from(gram) >> kind.key_bits() != 0 {
             return Err(Error::Invalid("gram wider than its kind's keys"));
+        }
+        if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
+            return Err(Error::OutsideSlice);
         }
         let ascending = ids.windows(2).all(|pair| pair[0] < pair[1]);
         if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= self.files) {
@@ -318,6 +415,93 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Bytes written so far, to the segment and to the spool.
+    pub fn written(&self) -> u64 {
+        self.out.pos + self.spool.pos
+    }
+
+    /// Makes everything pushed so far durable and returns the state that
+    /// [`resume`](Self::resume) continues from. Only a writer made with
+    /// [`create_in`](Self::create_in) keeps its files for that. The caller must store it
+    /// durably too, and atomically: an older checkpoint stays usable until
+    /// the first push after a newer one.
+    pub fn checkpoint(&mut self) -> Result<Vec<u8>> {
+        let mut words = Vec::new();
+        words.extend(self.out.sync()?);
+        words.extend(self.spool.sync()?);
+        words.extend([u64::from(self.caps), self.files, self.kind as u64]);
+        words.extend(self.slice.map_or([0; 3], |slice| slice.words().map(u64::from)));
+        words.push(self.last_gram.map_or(0, |gram| u64::from(gram) + 1));
+        words.push(self.spans.len() as u64);
+        for (id, span) in &self.spans {
+            words.extend([*id as u64, span.offset, span.len, u64::from(span.crc)]);
+        }
+        let directory = &self.directory;
+        words.push(u64::from(directory.block));
+        for node in [&directory.root, &directory.mid] {
+            words.extend(node.bitmap);
+            words.push(node.children.len() as u64);
+            words.extend(&node.children);
+        }
+        words.push(directory.slots.len() as u64);
+        words.extend(directory.slots.iter().map(|&slot| u64::from(slot)));
+        words.push(directory.offsets.len() as u64);
+        words.extend(&directory.offsets);
+        Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
+    }
+
+    /// Continues a writer made with [`create_in`](Self::create_in) from one
+    /// of its [`checkpoint`](Self::checkpoint)s, dropping whatever was
+    /// written after it.
+    pub fn resume(dir: &Path, path: &Path, checkpoint: &[u8]) -> Result<Self> {
+        let mut words = Words(checkpoint.chunks_exact(8));
+        let [tmp, spool_path] = part_paths(dir);
+        let out = Sink::reopen(&tmp, words.take()?)?;
+        let spool = Sink::reopen(&spool_path, words.take()?)?;
+        let [caps, files, kind, start, end, step, last_gram] = words.take()?;
+        if caps & !u64::from(CAP_ALL) != 0 || files > u64::from(u32::MAX) {
+            return Err(Error::Invalid("checkpoint of another kind of segment"));
+        }
+        let slice = match end {
+            0 => None,
+            _ => Some(Slice::new(start as u16, end as u16, step as u16)?),
+        };
+        let mut spans = Vec::new();
+        for _ in 0..words.next()? {
+            let [id, offset, len, crc] = words.take()?;
+            spans.push((id as usize, Span { offset, len, crc: crc as u32 }));
+        }
+        let block = words.next()? as u32;
+        let mut node =
+            || -> Result<Node> { Ok(Node { bitmap: words.take()?, children: words.list()? }) };
+        let (root, mid) = (node()?, node()?);
+        let slots = words.list()?.iter().map(|&slot| slot as u16).collect();
+        let directory =
+            Directory { root, mid, block, slots, offsets: words.list()?, encoded: Vec::new() };
+        if directory.slots.len() != directory.offsets.len()
+            || words.0.next().is_some()
+            || !words.0.remainder().is_empty()
+        {
+            return Err(Error::Invalid("checkpoint has loose ends"));
+        }
+        Ok(Self {
+            path: path.into(),
+            tmp,
+            spool_path,
+            keep: true,
+            out,
+            spool,
+            caps: caps as u32,
+            slice,
+            files,
+            spans,
+            kind: *Kind::ALL.get(kind as usize).ok_or(Error::Invalid("checkpoint kind"))?,
+            last_gram: last_gram.checked_sub(1).map(|gram| gram as u32),
+            directory,
+            encoded: Vec::new(),
+        })
+    }
+
     /// Writes the file table and publishes the segment. `files` must yield
     /// exactly the `file_count` given to [`create`](Self::create), in file-id
     /// order.
@@ -335,7 +519,8 @@ impl SegmentWriter {
                 span.offset += directories;
             }
         }
-        self.spool.drain_into(&mut self.out)?;
+        let spooled = self.spool.pos;
+        self.spool.copy_into(0, &mut self.out)?;
 
         // File ids go straight out; the sizes wait in the spool and follow.
         let mut count = 0;
@@ -354,7 +539,15 @@ impl SegmentWriter {
         if self.caps & CAP_SIZE != 0 {
             let sizes = Span { offset: self.out.pos, ..self.spool.end_section() };
             self.spans.push((SECTION_SIZES, sizes));
-            self.spool.drain_into(&mut self.out)?;
+            self.spool.copy_into(spooled, &mut self.out)?;
+        }
+        let mut caps = self.caps;
+        if let Some(slice) = self.slice {
+            caps |= CAP_SLICE;
+            for word in slice.words() {
+                self.out.write(&word.to_le_bytes())?;
+            }
+            self.spans.push((SECTION_SLICE, self.out.end_section()));
         }
         self.out.file.write_all(&MAGIC)?;
         self.out.file.flush()?;
@@ -365,7 +558,7 @@ impl SegmentWriter {
         header.extend(MAGIC);
         header.extend(VERSION.to_le_bytes());
         header.extend((self.spans.len() as u16).to_le_bytes());
-        header.extend(self.caps.to_le_bytes());
+        header.extend(caps.to_le_bytes());
         header.extend(self.files.to_le_bytes());
         header.extend(len.to_le_bytes());
         debug_assert_eq!(header.len(), SECTION_TABLE_AT);
@@ -377,12 +570,22 @@ impl SegmentWriter {
         }
         header.extend([0; 4]);
         header.extend(crc32c::crc32c(&header).to_le_bytes());
+        assert_eq!(
+            header.len(),
+            header_len(self.section_count()),
+            "header and the room left for it"
+        );
         let file = self.out.file.get_mut();
         file.rewind()?;
         file.write_all(&header)?;
         file.sync_all()?;
 
+        if self.keep {
+            // A resumed build has more ways to go wrong; read it all back first.
+            crate::Segment::open(&self.tmp)?.verify()?;
+        }
         fs::hard_link(&self.tmp, &self.path)?;
+        self.keep = false;
         let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
         File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())

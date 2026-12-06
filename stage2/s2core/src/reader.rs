@@ -3,9 +3,9 @@
 use crate::codec::{bitmap_rank, put_list, read_low, select, set_bits, Ef, Postings};
 use crate::writer::{Directory, Out};
 use crate::{
-    header_len, Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN, CAP_ALL,
-    CAP_REQUIRED_MASK, CAP_SIZE, FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN,
-    SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
+    header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN, CAP_ALL,
+    CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN,
+    SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
 };
 use memmap2::Mmap;
 use std::fs::File;
@@ -24,6 +24,7 @@ pub struct Section {
 pub struct Segment {
     map: Mmap,
     caps: u32,
+    slice: Option<Slice>,
     files: u32,
     /// Every section in the table, including ones with ids this reader does not know.
     table: Vec<Section>,
@@ -167,8 +168,9 @@ impl Segment {
             return Err(Error::Checksum("header"));
         }
         let caps = u32::from_le_bytes(map[12..16].try_into().unwrap());
-        if caps & CAP_REQUIRED_MASK & !CAP_ALL != 0 {
-            return Err(Error::UnknownCapabilities(caps & CAP_REQUIRED_MASK & !CAP_ALL));
+        let unknown = caps & CAP_REQUIRED_MASK & !(CAP_ALL | CAP_SLICE);
+        if unknown != 0 {
+            return Err(Error::UnknownCapabilities(unknown));
         }
         let body_end = map.len() - MAGIC.len();
         if u64_at(&map, 24)? != map.len() as u64 || map[body_end..] != MAGIC {
@@ -221,7 +223,21 @@ impl Segment {
                 return Err(Error::Corrupt("sections do not match the capabilities"));
             }
         }
-        Ok(Self { map, caps, files, table, sections })
+        let stored = table.iter().find(|section| section.id as usize == SECTION_SLICE);
+        let slice = match (caps & CAP_SLICE != 0, stored) {
+            (false, None) => None,
+            (true, Some(section)) if section.len == 6 => {
+                let word = |at| {
+                    u16::from_le_bytes([map[section.offset + at], map[section.offset + at + 1]])
+                };
+                let words = [word(0), word(2), word(4)];
+                // Only the one spelling a writer produces is accepted.
+                let slice = Slice::new(words[0], words[1], words[2]).ok();
+                Some(slice.filter(|s| s.words() == words).ok_or(Error::Corrupt("slice bounds"))?)
+            }
+            _ => return Err(Error::Corrupt("sections do not match the capabilities")),
+        };
+        Ok(Self { map, caps, slice, files, table, sections })
     }
 
     /// Reads the whole segment and accepts it only if it is, byte for byte,
@@ -253,6 +269,9 @@ impl Segment {
                 if previous >= Some(gram) || u64::from(gram) >> kind.key_bits() != 0 {
                     return Err(Error::Corrupt("grams not ascending or out of range"));
                 }
+                if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
+                    return Err(Error::Corrupt("gram outside the slice"));
+                }
                 previous = Some(gram);
                 list.decode(&mut ids)?;
                 encoded.clear();
@@ -272,6 +291,11 @@ impl Segment {
 
     pub fn capabilities(&self) -> u32 {
         self.caps
+    }
+
+    /// The part of gram space this segment holds, if it is not all of it.
+    pub fn slice(&self) -> Option<Slice> {
+        self.slice
     }
 
     pub fn file_count(&self) -> u32 {
@@ -323,9 +347,13 @@ impl Segment {
         Ok((self.section(kind.directory_section()), self.section(kind.postings_section())))
     }
 
-    /// The posting list of `gram`, or `None` if no file contains it.
+    /// The posting list of `gram`, or `None` if no file contains it. A gram
+    /// outside the segment's slice is an error: its files are not known.
     pub fn postings(&self, kind: Kind, gram: u32) -> Result<Option<Postings<'_>>> {
         let (dir, postings) = self.index(kind)?;
+        if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
+            return Err(Error::OutsideSlice);
+        }
         let root = offset_at(dir, dir.len().wrapping_sub(8))?;
         let Some(mid) = child(dir, root, (gram >> 22) as usize)? else {
             return Ok(None);
