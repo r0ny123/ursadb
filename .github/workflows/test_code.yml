@@ -132,6 +132,24 @@ jobs:
           python -m pip install pyzmq pytest
           python -m pytest -q teste2e
 
+  stage2:
+    name: stage2 (cargo test, clippy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: stage2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: format
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked
+
   clang_tidy:
     name: clang-tidy (changed lines)
     if: github.event_name == 'pull_request'
