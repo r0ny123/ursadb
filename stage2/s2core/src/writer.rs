@@ -721,6 +721,17 @@ impl SegmentWriter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn partition_cannot_share_a_directory_block_with_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segment");
+        let mut writer = SegmentWriter::create(&path, CAP_ALL, None, 1).unwrap();
+        writer.push(Kind::G4, 0, &[0]).unwrap();
+        let mut partition = Partition::new(1);
+        partition.push(1, &[0]).unwrap();
+        assert!(writer.push_partition(Kind::G4, partition).is_err());
+    }
+
     impl Out for Vec<u8> {
         fn offset(&self) -> u64 {
             self.len() as u64

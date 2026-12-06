@@ -4,6 +4,8 @@ use s2core::{
     build, BuildOptions, Builder, Error, FileEntry, Kind, Segment, SegmentWriter, Slice, CAP_ALL,
     CAP_SLICE,
 };
+use std::fs::OpenOptions;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 struct Rng(u64);
@@ -148,6 +150,23 @@ fn failed_build_resumes_from_its_scratch() {
         assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Invalid(_))));
     }
     std::fs::write(scratch.join("checkpoint"), checkpoint).unwrap();
+
+    let run = scratch
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "run"))
+        .unwrap();
+    let run = OpenOptions::new().read(true).write(true).open(run).unwrap();
+    let at = run.metadata().unwrap().len() - 1;
+    let mut crc = [0];
+    run.read_exact_at(&mut crc, at).unwrap();
+    run.write_all_at(&[crc[0] ^ 1], at).unwrap();
+    assert!(matches!(
+        build(&segment, dir.path(), &inputs, &options),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+    ));
+    run.write_all_at(&crc, at).unwrap();
 
     build(&segment, dir.path(), &inputs, &options).unwrap();
     assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, None));

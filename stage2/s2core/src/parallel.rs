@@ -178,7 +178,7 @@ impl Scratch {
         sync_dir(dir.parent().unwrap())?;
         let lock = lock_dir(dir)?;
         let path = dir.join("manifest");
-        let header = format!("s2-build 1 {fingerprint}\n");
+        let header = format!("s2-build 2 {fingerprint}\n");
         if !path.try_exists()? {
             // Everything else in the directory is deleted below and at the
             // end, so it must be ours: new, or left before the manifest was.
@@ -193,7 +193,9 @@ impl Scratch {
         // A crash can cut the last line short; drop it.
         let text = &text[..text.rfind('\n').map_or(0, |at| at + 1)];
         if !text.starts_with(&header) {
-            return Err(Error::Invalid("scratch directory belongs to another build"));
+            return Err(Error::Invalid(
+                "scratch directory belongs to another build; delete it to start over",
+            ));
         }
         let manifest = OpenOptions::new().append(true).open(&path)?;
         manifest.set_len(text.len() as u64)?;
@@ -329,7 +331,7 @@ struct Worker<'a> {
     inputs: &'a [(u64, PathBuf)],
     /// By run key, whether the build covers the partition.
     wanted: &'a [bool],
-    run_bytes: usize,
+    options: &'a BuildOptions,
     table: &'a File,
     shared: &'a Mutex<Shared<'a>>,
     /// Per gram kind, `gram << 32 | file id`, of the files `first..end` and
@@ -404,7 +406,8 @@ impl Worker<'_> {
             // The input bound keeps runs coming, and so limits the work a
             // crash can lose, when a slice keeps few grams.
             let buffered = 8 * self.pairs.iter().map(Vec::len).sum::<usize>();
-            if buffered >= self.run_bytes || self.input / 8 >= self.run_bytes as u64 {
+            let run_bytes = self.options.run_bytes;
+            if buffered >= run_bytes || self.input / 8 >= run_bytes as u64 {
                 self.spill()?;
             }
             if last {
@@ -437,7 +440,8 @@ impl Worker<'_> {
             }
             pairs.clear();
         }
-        let run = Run { id, files: self.first..self.end, bytes: run.finish()? };
+        let bytes = run.finish(keys(self.options).map(|(_, key)| key))?;
+        let run = Run { id, files: self.first..self.end, bytes };
         self.table.sync_data()?;
         self.shared.lock().unwrap().scratch.record(run, None, &tmp)?;
         (self.first, self.input) = (self.end, 0);
@@ -463,13 +467,13 @@ fn shingle(
     }
     let mut wanted = vec![false; 3 * PARTITIONS];
     keys(options).for_each(|(_, key)| wanted[key as usize] = true);
-    let (wanted, run_bytes) = (&wanted[..], options.run_bytes);
+    let wanted = &wanted[..];
     let shared = &Mutex::new(Shared { scratch, spans });
     std::thread::scope(|scope| {
         let work = || {
             let (pairs, first, end, input) = Default::default();
             let mut worker =
-                Worker { inputs, wanted, run_bytes, table, shared, pairs, first, end, input };
+                Worker { inputs, wanted, options, table, shared, pairs, first, end, input };
             let result = worker.run();
             if result.is_err() {
                 // Let the other workers spill what they have and stop.
@@ -502,14 +506,11 @@ struct Merger {
 }
 
 impl Merger {
-    /// Reads `runs`, whose files are `files`, from `offsets` on.
-    fn new(files: &[Arc<File>], runs: &[Run], offsets: &[u64]) -> Result<Self> {
+    fn new(files: &[Arc<File>], runs: &[Run]) -> Result<Self> {
         let readers =
-            files.iter().zip(runs).zip(offsets).map(|((file, run), &offset)| {
-                RunReader::new(file.clone(), run.files.start, offset)
-            });
+            files.iter().zip(runs).map(|(file, run)| RunReader::new(file.clone(), run.files.start));
         Ok(Self {
-            readers: readers.collect::<io::Result<_>>()?,
+            readers: readers.collect(),
             unpack: Unpacker::new()?,
             heap: BinaryHeap::new(),
             ids: Vec::new(),
@@ -581,7 +582,10 @@ fn merge_pass(scratch: &mut Scratch, options: &BuildOptions) -> Result<()> {
         scratch.runs.windows(count).enumerate().min_by_key(|(_, runs)| cost(runs)).unwrap();
     let runs = &scratch.runs[at..at + count];
     let files = runs[0].files.start..runs[count - 1].files.end;
-    let mut merger = Merger::new(&open_runs(scratch, runs)?, runs, &vec![0; count])?;
+    let mut merger = Merger::new(&open_runs(scratch, runs)?, runs)?;
+    for reader in &mut merger.readers {
+        reader.seek(0, None)?;
+    }
     let replaces = Some((runs[0].id, count));
     let id = scratch.new_id();
     let tmp = scratch.dir.join(format!("{id}.tmp"));
@@ -589,7 +593,8 @@ fn merge_pass(scratch: &mut Scratch, options: &BuildOptions) -> Result<()> {
     for (kind, key) in keys(options) {
         merger.partition(key, |gram, ids| Ok(run.push(kind, gram, ids)?))?;
     }
-    scratch.record(Run { id, files, bytes: run.finish()? }, replaces, &tmp)
+    let bytes = run.finish(keys(options).map(|(_, key)| key))?;
+    scratch.record(Run { id, files, bytes }, replaces, &tmp)
 }
 
 /// What the final merge saves: where to carry on, and the writer's state.
@@ -688,25 +693,29 @@ fn final_merge(
         }
     };
     let resume_at = state.key;
-    let keys: Vec<_> = keys(options).filter(|&(_, key)| u64::from(key) >= resume_at).collect();
+    let all_keys: Vec<_> = keys(options).collect();
+    let first = all_keys.partition_point(|&(_, key)| u64::from(key) < resume_at);
+    let keys = &all_keys[first..];
     // One descriptor per run, shared by the workers.
     let run_files = open_runs(scratch, &scratch.runs)?;
     // Where each partition starts in each run, and where the runs end:
     // `count` offsets per partition, and as many after the last.
     let mut starts = vec![0; (keys.len() + 1) * count];
-    let plain: Vec<u32> = keys.iter().map(|&(_, key)| key).collect();
-    for (at, (file, &offset)) in run_files.iter().zip(&state.offsets).enumerate() {
-        let run_starts = run::partition_starts(file, offset, &plain)?;
+    for (at, (file, run)) in run_files.iter().zip(&scratch.runs).enumerate() {
+        let run_starts = run::partition_starts(file, run.bytes, all_keys.len())?;
         starts
             .iter_mut()
             .skip(at)
             .step_by(count)
-            .zip(run_starts)
+            .zip(run_starts.into_iter().skip(first))
             .for_each(|(to, start)| *to = start);
     }
     let starts = |at: usize| &starts[at * count..(at + 1) * count];
+    if saved.is_some() && starts(0) != state.offsets {
+        return Err(Error::Invalid("checkpoint offsets do not match the runs"));
+    }
     let mergers: Vec<_> = (0..options.workers)
-        .map(|_| Merger::new(&run_files, &scratch.runs, &state.offsets))
+        .map(|_| Merger::new(&run_files, &scratch.runs))
         .collect::<Result<_>>()?;
     let mut freed = vec![0; count];
     let mut free = |scratch: &mut Scratch, offsets: &[u64]| {
@@ -734,7 +743,6 @@ fn final_merge(
     // Set on the first failure, which goes in `failure`, and when the
     // merge ends: workers then take no further partitions.
     let (stop, failure) = (&AtomicBool::new(false), &Mutex::new(None));
-    let keys = &keys;
     std::thread::scope(|scope| {
         for mut merger in mergers {
             scope.spawn(move || loop {
@@ -743,14 +751,14 @@ fn final_merge(
                 let Ok((at, done)) = job else {
                     return;
                 };
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     return;
                 }
                 match merger.encode(keys[at].1, file_count, starts(at), starts(at + 1)) {
                     Ok(encoded) => drop(done.send(encoded)),
                     Err(error) => {
                         failure.lock().unwrap().get_or_insert(error);
-                        stop.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Release);
                         return;
                     }
                 }
@@ -796,7 +804,7 @@ fn final_merge(
             Ok(())
         };
         let result = append();
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         result
     })?;
     writer.finish(files)
@@ -889,4 +897,27 @@ pub fn build(
     fs::remove_dir_all(&scratch.dir)?;
     let Scratch { spilled, merged, peak, .. } = scratch;
     Ok(BuildStats { segment, spilled, merged, output, peak_scratch: peak })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merger_seeks_past_a_freed_run_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        let gram = 1 << (Kind::G4.key_bits() - crate::PARTITION_BITS);
+        let mut writer = RunWriter::create(&path, 0).unwrap();
+        writer.push(Kind::G4, 0, &[0]).unwrap();
+        writer.push(Kind::G4, gram, &[0]).unwrap();
+        let bytes = writer.finish(0..2).unwrap();
+        let file = Arc::new(OpenOptions::new().read(true).write(true).open(path).unwrap());
+        let starts = run::partition_starts(&file, bytes, 2).unwrap();
+        file.write_all_at(&vec![0; starts[1] as usize], 0).unwrap();
+
+        let runs = [Run { id: 0, files: 0..1, bytes }];
+        let mut merger = Merger::new(&[file], &runs).unwrap();
+        merger.encode(1, 1, &starts[1..2], &starts[2..]).unwrap();
+    }
 }
