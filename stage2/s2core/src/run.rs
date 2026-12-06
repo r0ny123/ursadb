@@ -15,9 +15,10 @@
 use crate::codec::{get_vlq, put_vlq};
 use crate::{Kind, PARTITION_BITS};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use zstd::bulk::{Compressor, Decompressor};
 
 /// Raw bytes per frame. A merge holds this much, raw and compressed, per run.
@@ -136,10 +137,9 @@ fn parse_header(header: &[u8; HEADER]) -> io::Result<[u32; 3]> {
 }
 
 /// For each of `keys`, ascending, the offset of the first frame in the run
-/// at `path` whose key is not lower, then the offset of its end marker.
+/// in `file` whose key is not lower, then the offset of its end marker.
 /// Reads only frame headers, from `offset` on.
-pub(crate) fn partition_starts(path: &Path, offset: u64, keys: &[u32]) -> io::Result<Vec<u64>> {
-    let file = File::open(path)?;
+pub(crate) fn partition_starts(file: &File, offset: u64, keys: &[u32]) -> io::Result<Vec<u64>> {
     let (mut offset, mut header) = (offset, [0; HEADER]);
     let mut read = |offset| -> io::Result<[u32; 3]> {
         file.read_exact_at(&mut header, offset)?;
@@ -161,8 +161,22 @@ pub(crate) fn partition_starts(path: &Path, offset: u64, keys: &[u32]) -> io::Re
     Ok(starts)
 }
 
+/// What readers need only while they load a frame, shared by those of one merge.
+pub(crate) struct Unpacker {
+    zstd: Decompressor<'static>,
+    /// A compressed frame and the header after it.
+    packed: Vec<u8>,
+}
+
+impl Unpacker {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self { zstd: Decompressor::new()?, packed: Vec::new() })
+    }
+}
+
+/// Reads a run with positioned reads, so that readers can share its file.
 pub(crate) struct RunReader {
-    file: BufReader<File>,
+    file: Arc<File>,
     first_id: u32,
     /// File offset of the header in `next`: everything before it has been read.
     pub offset: u64,
@@ -171,42 +185,41 @@ pub(crate) struct RunReader {
     key: u32,
     raw: Vec<u8>,
     pos: usize,
-    packed: Vec<u8>,
     /// The gram [`next_gram`](Self::next_gram) last returned, and how many ids it has left.
     gram: u32,
     count: usize,
 }
 
 impl RunReader {
-    /// Opens a run at `offset`: 0, or where an earlier reader stopped between partitions.
-    pub fn open(path: &Path, first_id: u32, offset: u64) -> io::Result<Self> {
+    /// Reads a run at `offset`: 0, or where an earlier reader stopped between partitions.
+    pub fn new(file: Arc<File>, first_id: u32, offset: u64) -> io::Result<Self> {
         let mut reader = Self {
-            file: BufReader::new(File::open(path)?),
+            file,
             first_id,
             offset,
             next: [0; 3],
             key: 0,
-            raw: Vec::with_capacity(FRAME),
+            raw: Vec::new(),
             pos: 0,
-            packed: Vec::new(),
             gram: 0,
             count: 0,
         };
-        reader.seek(offset)?;
+        reader.seek(offset, None)?;
         Ok(reader)
     }
 
-    /// Moves to `offset`, where a partition starts, as `open` does.
-    pub fn seek(&mut self, offset: u64) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(offset))?;
+    /// Moves to `offset`, where a partition starts, as `new` does. With the
+    /// offset where it ends, an empty partition is not read at all.
+    pub fn seek(&mut self, offset: u64, end: Option<u64>) -> io::Result<()> {
         (self.offset, self.pos) = (offset, 0);
         self.raw.clear();
-        self.read_header()
-    }
-
-    fn read_header(&mut self) -> io::Result<()> {
+        if end == Some(offset) {
+            // As if the frame at `offset` were of a later partition.
+            self.next = [END, 0, 0];
+            return Ok(());
+        }
         let mut header = [0; HEADER];
-        self.file.read_exact(&mut header)?;
+        self.file.read_exact_at(&mut header, offset)?;
         self.next = parse_header(&header)?;
         Ok(())
     }
@@ -222,34 +235,38 @@ impl RunReader {
     }
 
     /// The next byte of the partition, or `None` at its end.
-    fn byte(&mut self, zstd: &mut Decompressor) -> io::Result<Option<u8>> {
+    fn byte(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u8>> {
         if self.pos == self.raw.len() {
             let [key, raw, packed] = self.next;
             if key != self.key {
                 return Ok(None);
             }
-            self.packed.resize(packed as usize, 0);
-            self.file.read_exact(&mut self.packed)?;
+            // The frame and the header after it, in one read.
+            let (packed, buffer) = (packed as usize, &mut unpack.packed);
+            buffer.resize(packed + HEADER, 0);
+            self.file.read_exact_at(buffer, self.offset + HEADER as u64)?;
+            let (frame, header) = buffer.split_at(packed);
             self.raw.clear();
-            if zstd.decompress_to_buffer(&self.packed, &mut self.raw)? != raw as usize {
+            self.raw.reserve(FRAME);
+            if unpack.zstd.decompress_to_buffer(frame, &mut self.raw)? != raw as usize {
                 return Err(corrupt());
             }
             self.pos = 0;
-            self.offset += (HEADER + self.packed.len()) as u64;
-            self.read_header()?;
+            self.offset += (HEADER + packed) as u64;
+            self.next = parse_header(header.try_into().unwrap())?;
         }
         self.pos += 1;
         Ok(Some(self.raw[self.pos - 1]))
     }
 
     /// The next varint of the partition, or `None` at its end.
-    fn next_value(&mut self, zstd: &mut Decompressor) -> io::Result<Option<u64>> {
+    fn next_value(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u64>> {
         // Fast path: the varint lies within the frame at hand.
         if let Some(Ok((value, len))) = self.raw.get(self.pos..self.pos + 5).map(get_vlq) {
             self.pos += len;
             return Ok(Some(value));
         }
-        let Some(mut byte) = self.byte(zstd)? else {
+        let Some(mut byte) = self.byte(unpack)? else {
             return Ok(None);
         };
         let (mut value, mut shift) = (0, 0);
@@ -259,32 +276,32 @@ impl RunReader {
                 return Ok(Some(value));
             }
             shift += 7;
-            byte = self.byte(zstd)?.filter(|_| shift < 35).ok_or_else(corrupt)?;
+            byte = self.byte(unpack)?.filter(|_| shift < 35).ok_or_else(corrupt)?;
         }
     }
 
-    fn value(&mut self, zstd: &mut Decompressor) -> io::Result<u64> {
-        self.next_value(zstd)?.ok_or_else(corrupt)
+    fn value(&mut self, unpack: &mut Unpacker) -> io::Result<u64> {
+        self.next_value(unpack)?.ok_or_else(corrupt)
     }
 
     /// The next gram of the partition, if it has one. Its ids must be taken
     /// with [`ids`](Self::ids) before the gram after it is asked for.
-    pub fn next_gram(&mut self, zstd: &mut Decompressor) -> io::Result<Option<u32>> {
-        let Some(head) = self.next_value(zstd)? else {
+    pub fn next_gram(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u32>> {
+        let Some(head) = self.next_value(unpack)? else {
             return Ok(None);
         };
         self.gram = u32::try_from(u64::from(self.gram) + (head >> 1)).map_err(|_| corrupt())?;
-        self.count = if head & 1 == 0 { 1 } else { self.value(zstd)? as usize + 2 };
+        self.count = if head & 1 == 0 { 1 } else { self.value(unpack)? as usize + 2 };
         Ok(Some(self.gram))
     }
 
     /// Appends the ids of the current gram to `out`.
-    pub fn ids(&mut self, zstd: &mut Decompressor, out: &mut Vec<u32>) -> io::Result<()> {
-        let mut id = u64::from(self.first_id) + self.value(zstd)?;
+    pub fn ids(&mut self, unpack: &mut Unpacker, out: &mut Vec<u32>) -> io::Result<()> {
+        let mut id = u64::from(self.first_id) + self.value(unpack)?;
         for left in (0..self.count).rev() {
             out.push(u32::try_from(id).map_err(|_| corrupt())?);
             if left > 0 {
-                id += self.value(zstd)? + 1;
+                id += self.value(unpack)? + 1;
             }
         }
         Ok(())

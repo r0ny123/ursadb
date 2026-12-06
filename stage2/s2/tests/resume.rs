@@ -1,4 +1,5 @@
-//! Kills a build again and again; the segment must come out the same.
+//! Builds through the command line, killed again and again or short of
+//! descriptors; the segment must come out the same.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -83,7 +84,8 @@ fn killed_final_merge_resumes_to_the_same_segment() {
         let before = saved();
         let mut build = s2(&segment, &list, &options).spawn().unwrap();
         let start = Instant::now();
-        while saved() == before && start.elapsed() < Duration::from_secs(60) {
+        while saved() == before && build.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no new checkpoint");
             std::thread::sleep(Duration::from_millis(2));
         }
         std::thread::sleep(Duration::from_millis(random() % 200));
@@ -96,4 +98,22 @@ fn killed_final_merge_resumes_to_the_same_segment() {
     assert!(done || s2(&segment, &list, &options).status().unwrap().success());
     assert!(std::fs::read(&segment).unwrap() == std::fs::read(&reference).unwrap());
     assert_eq!(dir.path().read_dir().unwrap().count(), 24 + 3);
+}
+
+/// Workers share one descriptor per run: four of them merging some twenty
+/// runs fit in a limit of 64, which a descriptor per worker and run would not.
+#[test]
+fn final_merge_fits_a_small_descriptor_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let [list, reference] = corpus(dir.path(), &mut random(), 20, 200_000);
+    let segment = dir.path().join("segment");
+    let status = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_s2"), "build"])
+        .args([&segment, &list])
+        .args(["--workers", "4", "--run-mib", "1"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::fs::read(&segment).unwrap() == std::fs::read(&reference).unwrap());
 }

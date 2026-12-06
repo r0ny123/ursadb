@@ -480,7 +480,8 @@ impl SegmentWriter {
     }
 
     /// Adds a partition's lists of grams of `kind`, after those pushed
-    /// before. It must have been made for this writer's file count.
+    /// before. It must have been made for this writer's file count, and no
+    /// list of the partition may be pushed by [`push`](Self::push).
     pub(crate) fn push_partition(&mut self, kind: Kind, mut partition: Partition) -> Result<()> {
         let Some((first, last)) = partition.grams else {
             return Ok(());
