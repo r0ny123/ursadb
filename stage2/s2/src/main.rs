@@ -19,9 +19,12 @@ const USAGE: &str = "usage:
       --scratch DIR             where the build makes its working directory;
                                 same filesystem as SEGMENT (default: beside it)
       --reference               use the in-memory reference builder
-  s2 compact SEGMENT INPUT... [--scratch DIR]
+  s2 compact SEGMENT INPUT... [OPTION]
       Merges the INPUT segments into SEGMENT, their files in the order given.
       An interrupted compaction starts over when the command is run again.
+      The INPUTs are taken as they are; `s2 verify` checks one in full.
+      --scratch DIR             an existing directory on the filesystem of
+                                SEGMENT to work in (default: beside it)
   s2 info SEGMENT
   s2 verify SEGMENT
   s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]";

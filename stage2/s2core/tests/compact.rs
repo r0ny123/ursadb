@@ -152,29 +152,61 @@ fn interrupted_compaction_starts_over() {
     let whole = dir.path().join("whole");
     segment(&whole, CAP_ALL, None, 0, &files);
     let whole = fs::read(whole).unwrap();
-    let inputs = open(&parts(dir.path(), None, &files, &[30, 31]));
+    let paths = parts(dir.path(), None, &files, &[30, 31]);
+    let inputs = open(&paths);
     let output = dir.path().join("output");
     let own = dir.path().join("s2-compact-output");
+    let [part, spool] = ["segment.part", "spool.part"].map(|name| own.join(name));
 
     // Killed while writing: half a segment and its spool.
     fs::create_dir(&own).unwrap();
-    fs::write(own.join("segment.part"), &whole[..whole.len() / 2]).unwrap();
-    fs::write(own.join("spool.part"), "half a directory").unwrap();
+    fs::write(&part, &whole[..whole.len() / 2]).unwrap();
+    fs::write(&spool, "half a directory").unwrap();
     compact(&output, dir.path(), &inputs).unwrap();
     assert!(fs::read(&output).unwrap() == whole && !own.exists());
 
-    // Killed after publishing: the segment is the one in the directory.
-    fs::create_dir(&own).unwrap();
-    fs::hard_link(&output, own.join("segment.part")).unwrap();
-    compact(&output, dir.path(), &inputs).unwrap();
-    assert!(fs::read(&output).unwrap() == whole && !own.exists());
+    // Killed after publishing, with any of its files not yet removed, or all
+    // of them: the next call has nothing to do but tidy up.
+    for left in [&[&part, &spool][..], &[&part], &[&spool], &[]] {
+        fs::create_dir(&own).unwrap();
+        left.iter().for_each(|path| fs::write(path, "left behind").unwrap());
+        // The segment is not that of other inputs, nor of these in another order.
+        for others in [&paths[..1], &[paths[1].clone(), paths[0].clone()]] {
+            assert!(matches!(compact(&output, dir.path(), &open(others)), Err(Error::Io(_))));
+            assert_eq!(own.read_dir().unwrap().count(), left.len());
+        }
+        compact(&output, dir.path(), &inputs).unwrap();
+        assert!(fs::read(&output).unwrap() == whole && !own.exists(), "{left:?}");
+    }
 
-    // A segment of that name that is not ours stays, and stays as it is.
+    // A segment of that name that is not ours stays as it is, and so does
+    // the directory: it may be the one that segment was made in.
     fs::create_dir(&own).unwrap();
-    fs::write(own.join("segment.part"), &whole).unwrap();
+    fs::write(&part, &whole).unwrap();
     fs::write(&output, "someone else's").unwrap();
     assert!(matches!(compact(&output, dir.path(), &inputs), Err(Error::Io(_))));
-    assert!(fs::read(&output).unwrap() == b"someone else's" && !own.exists());
+    assert!(fs::read(&output).unwrap() == b"someone else's" && part.exists());
+}
+
+/// A compaction that fails takes its directory with it.
+#[test]
+fn failed_compaction_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = parts(dir.path(), None, &corpus()[..3], &[2, 1]);
+    let output = dir.path().join("output");
+    let scratch = dir.path().join("scratch");
+    assert!(matches!(compact(&output, &scratch, &open(&paths)), Err(Error::Io(_))));
+    assert!(!scratch.exists(), "the scratch directory is not made for the caller");
+
+    // An input damaged since it was verified: opening it does not notice.
+    fs::create_dir(&scratch).unwrap();
+    let mut damaged = fs::read(&paths[1]).unwrap();
+    let postings = Segment::open(&paths[1]).unwrap().sections()[0].unwrap();
+    damaged[postings.offset + postings.len / 2..][..16].fill(0xff);
+    fs::write(&paths[1], damaged).unwrap();
+    assert!(matches!(compact(&output, &scratch, &open(&paths)), Err(Error::Corrupt(_))));
+    assert!(!output.exists());
+    assert_eq!(scratch.read_dir().unwrap().count(), 0);
 }
 
 /// A directory that is not the compaction's own is never emptied or removed,
@@ -190,6 +222,16 @@ fn foreign_or_busy_scratch_directory_is_refused() {
     assert!(matches!(compact(&output, dir.path(), &inputs), Err(Error::Invalid(_))));
     assert_eq!(fs::read(own.join("notes")).unwrap(), b"keep me");
     fs::remove_file(own.join("notes")).unwrap();
+
+    // A link to a directory is not followed: what is behind it is not ours.
+    let elsewhere = dir.path().join("elsewhere");
+    fs::rename(&own, &elsewhere).unwrap();
+    fs::write(elsewhere.join("segment.part"), "keep me").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
+    assert!(matches!(compact(&output, dir.path(), &inputs), Err(Error::Invalid(_))));
+    assert_eq!(fs::read(elsewhere.join("segment.part")).unwrap(), b"keep me");
+    fs::remove_file(&own).unwrap();
+    fs::rename(&elsewhere, &own).unwrap();
 
     // Another compaction at work in the same directory holds this lock.
     let other = fs::File::open(&own).unwrap();
