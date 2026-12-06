@@ -20,6 +20,7 @@
 //! directory   gram -> offset of its list            (ids 1, 3, 5: g4, w4, g3)
 //! file ids    catalog id u64 + sha256 per file      (id 7)
 //! sizes       u64 per file                          (id 6, CAP_SIZE)
+//! slice       start, end and step, u16 each         (id 8, CAP_SLICE)
 //! trailer     magic again
 //! ```
 //!
@@ -34,6 +35,12 @@
 //! that do not change what the known sections mean, and unknown ones are
 //! ignored, as are sections with unknown ids. So v1 can grow new sections
 //! without a new major version.
+//!
+//! A segment with `CAP_SLICE` was built from only part of gram space, to
+//! measure a large corpus on little disk; see [`Slice`]. It says nothing
+//! about the grams it leaves out, so lookups of those grams are refused. The
+//! bit is a required one, so a reader that does not know about slices
+//! refuses the segment rather than take it for a full one.
 //!
 //! Posting lists are described in `codec.rs`. A directory finds a list in
 //! three steps, splitting the gram into 10 + 10 + 12 bits:
@@ -57,12 +64,15 @@ mod codec;
 pub mod grams;
 
 mod build;
+mod parallel;
 pub mod query;
 mod reader;
+mod run;
 mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
+pub use parallel::{build, BuildOptions, BuildStats};
 pub use query::{select, Query, SelectResult};
 pub use reader::{Cursor, Section, Segment};
 pub use writer::{FileEntry, SegmentWriter};
@@ -74,13 +84,17 @@ pub const CAP_G4: u32 = 1;
 pub const CAP_W4: u32 = 2;
 pub const CAP_G3: u32 = 4;
 pub const CAP_SIZE: u32 = 8;
+/// Everything a builder can be asked to index.
 pub const CAP_ALL: u32 = CAP_G4 | CAP_W4 | CAP_G3 | CAP_SIZE;
+/// Set by the writer when the segment holds only a [`Slice`] of gram space.
+pub const CAP_SLICE: u32 = 16;
 
 /// Capability bits a reader must know to open a segment; the rest are optional.
 pub const CAP_REQUIRED_MASK: u32 = 0xffff;
 
 /// Builders that split the key space do it with [`Kind::partition`].
 pub const PARTITION_BITS: u32 = 12;
+pub const PARTITIONS: usize = 1 << PARTITION_BITS;
 
 pub(crate) const SECTION_TABLE_AT: usize = 32;
 pub(crate) const SECTION_ENTRY_LEN: usize = 24;
@@ -91,6 +105,7 @@ pub(crate) fn header_len(sections: usize) -> usize {
 
 pub(crate) const SECTION_SIZES: usize = 6;
 pub(crate) const SECTION_FILE_IDS: usize = 7;
+pub(crate) const SECTION_SLICE: usize = 8;
 pub(crate) const FILE_ID_LEN: usize = 40;
 pub(crate) const NODE_BITMAP_LEN: usize = 128;
 pub(crate) const BLOCK_BITS: u32 = 12;
@@ -148,6 +163,65 @@ impl Kind {
     }
 }
 
+/// The partitions a partial segment holds: `start`, `start + step`, ... below `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slice {
+    start: u16,
+    end: u16,
+    step: u16,
+}
+
+impl Slice {
+    /// `end` is cut back to just past the last partition taken, so equal
+    /// slices are equal values. A slice of every partition is refused: that
+    /// is a full segment.
+    pub fn new(start: u16, end: u16, step: u16) -> Result<Self> {
+        if start >= end || usize::from(end) > PARTITIONS || step == 0 {
+            return Err(Error::Invalid("slice is empty or outside the partition space"));
+        }
+        let last = start + (end - 1 - start) / step * step;
+        let step = if last == start { 1 } else { step };
+        if (start, usize::from(last) + 1, step) == (0, PARTITIONS, 1) {
+            return Err(Error::Invalid("a slice must leave some partitions out"));
+        }
+        Ok(Self { start, end: last + 1, step })
+    }
+
+    pub(crate) fn words(self) -> [u16; 3] {
+        [self.start, self.end, self.step]
+    }
+
+    pub fn has_partition(self, partition: u32) -> bool {
+        (u32::from(self.start)..u32::from(self.end)).contains(&partition)
+            && (partition - u32::from(self.start)).is_multiple_of(u32::from(self.step))
+    }
+
+    /// Whether the segment indexes `gram`. If not, it cannot tell which files contain it.
+    pub fn contains(self, kind: Kind, gram: u32) -> bool {
+        self.has_partition(kind.partition(gram))
+    }
+}
+
+/// Parses `START..END` or `START..END/STEP`.
+impl std::str::FromStr for Slice {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let (range, step) = text.split_once('/').unwrap_or((text, "1"));
+        let numbers = range.split_once("..").and_then(|(start, end)| {
+            Some((start.parse().ok()?, end.parse().ok()?, step.parse().ok()?))
+        });
+        let (start, end, step) = numbers.ok_or(Error::Invalid("slice is not START..END[/STEP]"))?;
+        Self::new(start, end, step)
+    }
+}
+
+impl std::fmt::Display for Slice {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}..{}/{}", self.start, self.end, self.step)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -158,6 +232,8 @@ pub enum Error {
     UnsupportedVersion(u16),
     #[error("unknown capability bits {0:#x}")]
     UnknownCapabilities(u32),
+    #[error("gram is outside the slice this segment holds")]
+    OutsideSlice,
     #[error("segment has no {0} data")]
     MissingCapability(&'static str),
     #[error("checksum mismatch in {0}")]

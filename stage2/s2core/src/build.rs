@@ -1,6 +1,6 @@
 //! Reference builder: everything in memory, one thread.
 
-use crate::{grams, Error, FileEntry, Kind, Result, SegmentWriter};
+use crate::{grams, Error, FileEntry, Kind, Result, SegmentWriter, Slice};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -11,14 +11,16 @@ use std::path::Path;
 /// so it only suits small corpora.
 pub struct Builder {
     caps: u32,
+    slice: Option<Slice>,
     files: Vec<FileEntry>,
     /// Per gram kind, `gram << 32 | file id`.
     pairs: [Vec<u64>; 3],
 }
 
 impl Builder {
-    pub fn new(caps: u32) -> Self {
-        Self { caps, files: Vec::new(), pairs: Default::default() }
+    /// With a `slice`, grams outside it are left out.
+    pub fn new(caps: u32, slice: Option<Slice>) -> Self {
+        Self { caps, slice, files: Vec::new(), pairs: Default::default() }
     }
 
     /// Adds a file; it gets the next file id.
@@ -31,7 +33,11 @@ impl Builder {
             sha256: Sha256::digest(data).into(),
         });
         let mut found: [Vec<u32>; 3] = Default::default();
-        grams::scan(data, |kind, gram| found[kind as usize].push(gram));
+        grams::scan(data, |kind, gram| {
+            if self.slice.is_none_or(|slice| slice.contains(kind, gram)) {
+                found[kind as usize].push(gram);
+            }
+        });
         for (pairs, mut found) in self.pairs.iter_mut().zip(found) {
             found.sort_unstable();
             found.dedup();
@@ -42,7 +48,8 @@ impl Builder {
 
     /// Writes the segment to `path`, which must not exist yet.
     pub fn finish(self, path: &Path) -> Result<()> {
-        let mut writer = SegmentWriter::create(path, self.caps, self.files.len() as u32)?;
+        let mut writer =
+            SegmentWriter::create(path, self.caps, self.slice, self.files.len() as u32)?;
         let mut ids = Vec::new();
         for (kind, mut pairs) in Kind::ALL.into_iter().zip(self.pairs) {
             if self.caps & kind.cap() == 0 {

@@ -22,7 +22,7 @@ impl Rng {
 fn build_segment(files: &[(u64, Vec<u8>)], caps: u32) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segment");
-    let mut builder = Builder::new(caps);
+    let mut builder = Builder::new(caps, None);
     for (catalog_id, data) in files {
         builder.add(*catalog_id, data).unwrap();
     }
@@ -327,9 +327,9 @@ fn unknown_version_and_required_capability_are_refused() {
     assert!(matches!(open_bytes(&bad_ver), Err(Error::UnsupportedVersion(2))));
 
     let mut bad_cap = good.clone();
-    bad_cap[12] |= 0x10;
+    bad_cap[13] |= 0x80;
     reseal(&mut bad_cap);
-    assert!(matches!(open_bytes(&bad_cap), Err(Error::UnknownCapabilities(0x10))));
+    assert!(matches!(open_bytes(&bad_cap), Err(Error::UnknownCapabilities(0x8000))));
 
     // Optional capability bit in high 16 bits is accepted.
     let mut opt_cap = good;

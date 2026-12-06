@@ -1,0 +1,274 @@
+//! The parallel builder must write the very bytes the reference builder does.
+
+use s2core::{
+    build, BuildOptions, Builder, Error, FileEntry, Kind, Segment, SegmentWriter, Slice, CAP_ALL,
+    CAP_SLICE,
+};
+use std::path::{Path, PathBuf};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn bytes(&mut self, len: usize, alphabet: &[u8]) -> Vec<u8> {
+        (0..len).map(|_| alphabet[self.next() as usize % alphabet.len()]).collect()
+    }
+}
+
+/// Files with one-file lists all over gram space, shared grams, wide text and empty files.
+fn corpus(rng: &mut Rng) -> Vec<Vec<u8>> {
+    let any: Vec<u8> = (0..=255).collect();
+    let mut files = Vec::new();
+    for i in 0..30 {
+        files.push(rng.bytes(500 + 300 * i, &any));
+        files.push(rng.bytes(3000, b"abcd"));
+        files.push(rng.bytes(200, b"wide text").iter().flat_map(|&c| [c, 0]).collect());
+        files.push(rng.bytes(i % 5, &any));
+    }
+    files
+}
+
+/// Writes `files` into `dir` and lists them as build inputs.
+fn inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf)> {
+    let write = |(i, data)| {
+        let path = dir.join(format!("file{i}"));
+        std::fs::write(&path, data).unwrap();
+        (1000 + i as u64, path)
+    };
+    files.iter().enumerate().map(write).collect()
+}
+
+fn reference(dir: &Path, files: &[Vec<u8>], slice: Option<Slice>) -> Vec<u8> {
+    let path = dir.join("reference");
+    let mut builder = Builder::new(CAP_ALL, slice);
+    for (i, data) in files.iter().enumerate() {
+        builder.add(1000 + i as u64, data).unwrap();
+    }
+    builder.finish(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    bytes
+}
+
+#[test]
+fn parallel_build_equals_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = corpus(&mut Rng(0x2545_f491_4f6c_dd1d));
+    let inputs = inputs(dir.path(), &files);
+    let slice = |text: &str| Some(text.parse::<Slice>().unwrap());
+    // The build works in a directory of its own inside the one it is given
+    // and leaves everything else there alone.
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    std::fs::write(scratch.join("notes"), "keep me").unwrap();
+    // Tiny run buffers and fan-ins force many runs and several merge passes.
+    for (name, slice, workers, run_bytes, fan_in) in [
+        ("defaults", None, 4, 128 << 20, 256),
+        ("one worker", None, 1, 1 << 14, 3),
+        ("many passes", None, 3, 1 << 12, 2),
+        ("stride", slice("1..4096/7"), 3, 1 << 12, 4),
+        ("range", slice("1536..1600"), 2, 1 << 10, 2),
+    ] {
+        let segment = dir.path().join("segment");
+        let options = BuildOptions { slice, workers, run_bytes, fan_in, ..Default::default() };
+        let stats = build(&segment, &scratch, &inputs, &options).unwrap();
+        let built = std::fs::read(&segment).unwrap();
+        assert!(built == reference(dir.path(), &files, slice), "{name}");
+        Segment::open(&segment).unwrap().verify().unwrap();
+
+        let left: Vec<_> = scratch.read_dir().unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["notes"], "{name}: only the build's own directory is removed");
+        assert_eq!(stats.segment, built.len() as u64);
+        assert_eq!(stats.merged > 0, fan_in < 100, "{name}: merge passes");
+        assert!(stats.spilled > 0 && stats.output > stats.segment, "{name}");
+        assert!(stats.peak_scratch >= stats.segment, "{name}");
+        let again = build(&segment, &scratch, &inputs, &options);
+        assert!(again.is_err(), "{name}: segments are never replaced");
+        std::fs::remove_file(segment).unwrap();
+    }
+}
+
+/// A file larger than one read is cut across runs, and the pieces repeat grams.
+#[test]
+fn large_file_spans_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut large = rng.bytes((4 << 20) + 100_000, b"0123456789abcdef");
+    large[(4 << 20) - 2..(4 << 20) + 6].copy_from_slice(b"s\0p\0l\0i\0"); // across the cut
+    let files = vec![rng.bytes(5000, b"0123"), large, rng.bytes(5000, b"cdef")];
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let options = BuildOptions { workers: 2, run_bytes: 1 << 16, fan_in: 2, ..Default::default() };
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, None));
+}
+
+#[test]
+fn failed_build_resumes_from_its_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut files = corpus(&mut rng);
+    // Enough for a segment of several checkpoints, with directories in each.
+    let any: Vec<u8> = (0..=255).collect();
+    files.extend((0..6).map(|_| rng.bytes(500_000, &any)));
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let scratch = dir.path().join("s2-build-segment");
+    let options = BuildOptions { workers: 2, run_bytes: 1 << 20, fan_in: 4, ..Default::default() };
+    // A dangling link is not a segment, but nothing can be published over it:
+    // the build fails at its very last step, with the whole segment written.
+    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
+    std::fs::remove_file(&segment).unwrap();
+    assert!(scratch.join("checkpoint").exists());
+
+    // What a kill can leave behind: a half-written run and a manifest line cut short.
+    let manifest = std::fs::read_to_string(scratch.join("manifest")).unwrap();
+    assert!(manifest.lines().count() > 3);
+    std::fs::write(scratch.join("manifest"), manifest + "run 99999 0 1").unwrap();
+    std::fs::write(scratch.join("99999.tmp"), "half a run").unwrap();
+
+    // Another slice or fan-in is another build: refused, and nothing is harmed.
+    let slice = Some("0..8".parse().unwrap());
+    for other in [BuildOptions { slice, ..options }, BuildOptions { fan_in: 2, ..options }] {
+        assert!(matches!(build(&segment, dir.path(), &inputs, &other), Err(Error::Invalid(_))));
+    }
+    // Nor does a checkpoint pass for the state of other runs, or damaged.
+    let checkpoint = std::fs::read(scratch.join("checkpoint")).unwrap();
+    for at in [24, checkpoint.len() - 1] {
+        let mut damaged = checkpoint.clone();
+        damaged[at] ^= 1;
+        std::fs::write(scratch.join("checkpoint"), damaged).unwrap();
+        assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Invalid(_))));
+    }
+    std::fs::write(scratch.join("checkpoint"), checkpoint).unwrap();
+
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, None));
+    assert!(!scratch.exists());
+}
+
+/// A directory that is not the build's own is never emptied or removed.
+#[test]
+fn foreign_scratch_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = inputs(dir.path(), &[b"some file".to_vec()]);
+    let taken = dir.path().join("s2-build-segment");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("notes"), "keep me").unwrap();
+    let result = build(&dir.path().join("segment"), dir.path(), &inputs, &BuildOptions::default());
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert_eq!(std::fs::read(taken.join("notes")).unwrap(), b"keep me");
+}
+
+#[test]
+fn build_directory_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = inputs(dir.path(), &[b"some file".to_vec()]);
+    let segment = dir.path().join("segment");
+    let own = dir.path().join("s2-build-segment");
+    std::fs::create_dir(&own).unwrap();
+    // Another build at work in the same directory holds this lock.
+    let other = std::fs::File::open(&own).unwrap();
+    other.lock().unwrap();
+    let result = build(&segment, dir.path(), &inputs, &BuildOptions::default());
+    assert!(matches!(result, Err(Error::Invalid(_))) && own.exists());
+    drop(other);
+    build(&segment, dir.path(), &inputs, &BuildOptions::default()).unwrap();
+}
+
+#[test]
+fn writer_resumes_from_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![FileEntry { catalog_id: 7, size: 1, sha256: [3; 32] }; 40];
+    let slice = Some(Slice::new(0, 4000, 1).unwrap());
+    let ids = |gram: u32| -> Vec<u32> { (gram % 7..40).step_by(1 + gram as usize % 5).collect() };
+    let lists: Vec<(Kind, u32)> = Kind::ALL
+        .into_iter()
+        .flat_map(|kind| (0..3000).map(move |i| (kind, i * 5000 + i % 3)))
+        .collect();
+
+    let straight = dir.path().join("straight");
+    let mut writer = SegmentWriter::create(&straight, CAP_ALL, slice, 40).unwrap();
+    lists.iter().for_each(|&(kind, gram)| writer.push(kind, gram, &ids(gram)).unwrap());
+    writer.finish(files.clone()).unwrap();
+    let expected = std::fs::read(&straight).unwrap();
+
+    // Stop in the middle of a directory block, between kinds, and at both ends.
+    for stop in [0, 1, 1234, 3000, 7777, 9000] {
+        let path = dir.path().join(format!("resumed{stop}"));
+        let parts = dir.path().join(format!("parts{stop}"));
+        std::fs::create_dir(&parts).unwrap();
+        let mut writer = SegmentWriter::create_in(&parts, &path, CAP_ALL, slice, 40).unwrap();
+        lists[..stop].iter().for_each(|&(kind, gram)| writer.push(kind, gram, &ids(gram)).unwrap());
+        let checkpoint = writer.checkpoint().unwrap();
+        // Work after the checkpoint is lost in the crash.
+        lists[stop..].iter().take(500).for_each(|&(k, gram)| writer.push(k, gram, &[0]).unwrap());
+        assert!(writer.written() > 0);
+        drop(writer);
+
+        assert!(SegmentWriter::resume(&parts, &path, &checkpoint[..checkpoint.len() - 8]).is_err());
+        let mut writer = SegmentWriter::resume(&parts, &path, &checkpoint).unwrap();
+        lists[stop..].iter().for_each(|&(kind, gram)| writer.push(kind, gram, &ids(gram)).unwrap());
+        writer.finish(files.clone()).unwrap();
+        assert!(std::fs::read(&path).unwrap() == expected, "stopped after {stop} lists");
+        assert_eq!(parts.read_dir().unwrap().count(), 0, "temporary files are removed");
+    }
+}
+
+#[test]
+fn slice_is_recorded_and_enforced() {
+    assert_eq!("0..16".parse::<Slice>().unwrap().to_string(), "0..16/1");
+    // The end is cut back to the last partition taken, so equal slices compare equal.
+    assert_eq!("5..4096/256".parse::<Slice>().unwrap().to_string(), "5..3846/256");
+    assert_eq!(Slice::new(9, 200, 500).unwrap(), Slice::new(9, 10, 1).unwrap());
+    for bad in ["", "7", "3..3", "0..4097", "0..8/0", "0..4096", "0..4096/1", "a..b", "-1..4"] {
+        assert!(bad.parse::<Slice>().is_err(), "{bad:?}");
+    }
+    // g3 grams have 24 bits, so their partition is their top 12 bits too.
+    let slice: Slice = "256..272".parse().unwrap();
+    assert!(slice.contains(Kind::G4, 0x1000_0000) && slice.contains(Kind::G4, 0x10ff_ffff));
+    assert!(!slice.contains(Kind::G4, 0x0fff_ffff) && !slice.contains(Kind::G4, 0x1100_0000));
+    assert!(slice.contains(Kind::G3, 0x10_0000) && !slice.contains(Kind::G3, 0x11_0000));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let mut builder = Builder::new(CAP_ALL, Some(slice));
+    builder.add(1, b"\x10\x00\x00\x01 and \x11\x00\x00\x01").unwrap();
+    builder.finish(&path).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    segment.verify().unwrap();
+    assert_eq!(segment.slice(), Some(slice));
+    assert_eq!(segment.capabilities(), CAP_ALL | CAP_SLICE);
+    let lookup = |gram| segment.postings(Kind::G4, gram).map(|list| list.is_some());
+    assert!(matches!(lookup(0x1000_0001), Ok(true)));
+    assert!(matches!(lookup(0x1000_0002), Ok(false)));
+    // Neither present nor absent: the segment does not know.
+    assert!(matches!(lookup(0x1100_0001), Err(Error::OutsideSlice)));
+    let mut cursor = segment.cursor(Kind::G4).unwrap();
+    while let Some((gram, _)) = cursor.next().unwrap() {
+        assert!(slice.contains(Kind::G4, gram));
+    }
+
+    // The slice is the last section. Bounds no writer produces are refused,
+    // even ones that mean the same slice.
+    let good = std::fs::read(&path).unwrap();
+    let at = good.len() - 8 - 6;
+    assert_eq!(good[at..at + 6], [0, 1, 16, 1, 1, 0]);
+    for bounds in [[0u8, 1, 16, 1, 0, 0], [0, 1, 0, 1, 1, 0], [0, 1, 16, 1, 16, 0]] {
+        let mut bytes = good.clone();
+        bytes[at..at + 6].copy_from_slice(&bounds);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(Segment::open(&path), Err(Error::Corrupt(_))), "{bounds:?}");
+    }
+
+    let other = dir.path().join("other");
+    let mut writer = SegmentWriter::create(&other, CAP_ALL, Some(slice), 1).unwrap();
+    assert!(matches!(writer.push(Kind::G4, 0x1100_0001, &[0]), Err(Error::OutsideSlice)));
+}

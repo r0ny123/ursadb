@@ -24,7 +24,7 @@ fn model(data: &[u8]) -> [Vec<u32>; 3] {
 fn build(files: &[Vec<u8>], caps: u32) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segment");
-    let mut builder = Builder::new(caps);
+    let mut builder = Builder::new(caps, None);
     for (i, data) in files.iter().enumerate() {
         builder.add(1000 + i as u64, data).unwrap();
     }
@@ -213,7 +213,7 @@ fn assert_lookups_match_cursor(segment: &Segment) {
 fn written(lists: &[(u32, &[u32])]) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("segment");
-    let mut writer = SegmentWriter::create(&path, CAP_ALL, 4).unwrap();
+    let mut writer = SegmentWriter::create(&path, CAP_ALL, None, 4).unwrap();
     for &(gram, ids) in lists {
         writer.push(Kind::G4, gram, ids).unwrap();
     }
@@ -292,6 +292,69 @@ fn verified_mutants_answer_lookups_like_the_cursor() {
     println!("{verified} of 600 mutants verified");
 }
 
+/// Inserts `extra` at `at`, growing the section `grow` if there is one, and
+/// moves the sections behind it.
+fn insert(bytes: &mut Vec<u8>, at: usize, extra: &[u8], grow: Option<u32>) {
+    let add = |bytes: &mut Vec<u8>, at: usize| {
+        let sum = (u64_at(bytes, at) + extra.len()) as u64;
+        bytes[at..at + 8].copy_from_slice(&sum.to_le_bytes());
+    };
+    for entry in (32..header_len(bytes) - 8).step_by(24) {
+        if Some(u32::from_le_bytes(bytes[entry..entry + 4].try_into().unwrap())) == grow {
+            add(bytes, entry + 16);
+        } else if u64_at(bytes, entry + 8) >= at {
+            add(bytes, entry + 8);
+        }
+    }
+    add(bytes, 24);
+    bytes.splice(at..at, extra.iter().copied());
+    reseal(bytes);
+}
+
+// verify accepts a segment only if it is byte for byte what a writer makes.
+// Each of the next three has valid checksums and reads back the same lists.
+
+#[test]
+fn verify_refuses_a_list_in_the_other_coding() {
+    let mut bytes = written(&[(7, &[1, 3])]);
+    let postings = open(&bytes).unwrap().sections()[0].unwrap();
+    assert_eq!(bytes[postings.offset..][..3], [4, 1, 2], "two ids as varints");
+    // The same list in Elias-Fano is as long; a writer picks varints on a tie.
+    bytes[postings.offset..][..3].copy_from_slice(&[5, 0b11, 0b101]);
+    reseal(&mut bytes);
+    let segment = open(&bytes).unwrap();
+    assert_eq!(segment.postings(Kind::G4, 7).unwrap().unwrap().to_vec().unwrap(), [1, 3]);
+    assert!(matches!(
+        segment.verify(),
+        Err(Error::Corrupt("posting list is not what a writer produces"))
+    ));
+}
+
+#[test]
+fn verify_refuses_bytes_after_a_directory() {
+    let mut bytes = written(&[(7, &[1, 3])]);
+    let directory = open(&bytes).unwrap().sections()[1].unwrap();
+    // A second copy of the root pointer: lookups still find the root.
+    let end = directory.offset + directory.len;
+    let pointer = bytes[end - 8..end].to_vec();
+    insert(&mut bytes, end, &pointer, Some(1));
+    let segment = open(&bytes).unwrap();
+    assert_eq!(segment.sections()[1].unwrap().len, directory.len + 8);
+    assert_lookups_match_cursor(&segment);
+    assert!(matches!(
+        segment.verify(),
+        Err(Error::Corrupt("directory is not what a writer produces"))
+    ));
+}
+
+#[test]
+fn open_refuses_a_gap_before_the_trailer() {
+    let mut bytes = written(&[(7, &[1, 3])]);
+    let trailer = bytes.len() - 8;
+    insert(&mut bytes, trailer, &[0; 8], None);
+    assert!(matches!(open(&bytes), Err(Error::Corrupt("sections do not tile the file"))));
+}
+
 /// v1 readers accept sections and optional capability bits they do not know.
 #[test]
 fn unknown_sections_and_optional_capabilities_are_ignored() {
@@ -356,9 +419,9 @@ fn damaged_segments_are_refused() {
     assert!(matches!(open(&bytes), Err(Error::UnsupportedVersion(2))));
 
     let mut bytes = good.clone();
-    bytes[12] |= 0x10;
+    bytes[12] |= 0x20;
     reseal(&mut bytes);
-    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x10))));
+    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x20))));
 
     // Any header byte, including the reserved word and the checksum itself.
     let header_len = header_len(&good);
@@ -422,18 +485,18 @@ fn writer_rejects_bad_input() {
     let files = vec![FileEntry { catalog_id: 7, size: 1, sha256: [0; 32] }; 2];
     let entries = || std::fs::read_dir(dir.path()).unwrap().count();
     assert!(matches!(
-        SegmentWriter::create(&path, 0x100, 2),
+        SegmentWriter::create(&path, 0x100, None, 2),
         Err(Error::UnknownCapabilities(0x100))
     ));
 
     // A file table of the wrong length is refused, and a writer that does
     // not finish leaves nothing behind.
-    let writer = SegmentWriter::create(&path, CAP_ALL, 2).unwrap();
+    let writer = SegmentWriter::create(&path, CAP_ALL, None, 2).unwrap();
     assert!(matches!(writer.finish(files[..1].to_vec()), Err(Error::Invalid(_))));
-    drop(SegmentWriter::create(&path, CAP_ALL, 2).unwrap());
+    drop(SegmentWriter::create(&path, CAP_ALL, None, 2).unwrap());
     assert_eq!(entries(), 0);
 
-    let mut writer = SegmentWriter::create(&path, CAP_ALL & !CAP_SIZE, 2).unwrap();
+    let mut writer = SegmentWriter::create(&path, CAP_ALL & !CAP_SIZE, None, 2).unwrap();
     writer.push(Kind::G4, 5, &[0, 1]).unwrap();
     for (kind, gram, ids) in [
         (Kind::G4, 5, &[0][..]), // gram repeated
@@ -449,7 +512,7 @@ fn writer_rejects_bad_input() {
     assert!(matches!(writer.push(Kind::W4, 9, &[1]), Err(Error::Invalid(_))), "kind going back");
     assert!(!path.exists(), "nothing is published before finish");
     // A second writer for the same path does not disturb the first.
-    drop(SegmentWriter::create(&path, CAP_ALL, 2).unwrap());
+    drop(SegmentWriter::create(&path, CAP_ALL, None, 2).unwrap());
     writer.finish(files).unwrap();
     assert_eq!(entries(), 1, "only the segment remains");
 
@@ -458,7 +521,7 @@ fn writer_rejects_bad_input() {
     assert_eq!(segment.postings(Kind::G4, 5).unwrap().unwrap().to_vec().unwrap(), [0, 1]);
     assert!(segment.cursor(Kind::W4).unwrap().next().unwrap().is_none());
     assert_eq!(segment.postings(Kind::G3, 9).unwrap().unwrap().to_vec().unwrap(), [1]);
-    assert!(SegmentWriter::create(&path, CAP_ALL, 2).is_err(), "segments are never replaced");
+    assert!(SegmentWriter::create(&path, CAP_ALL, None, 2).is_err(), "segments are never replaced");
 }
 
 /// The checked-in segment pins format v1 byte for byte. If this fails, the

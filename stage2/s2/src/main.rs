@@ -1,16 +1,27 @@
 //! `s2`: build, inspect and query stage-2 index segments.
 
-use s2core::{select, Builder, Kind, Query, Segment, CAP_ALL, CAP_SIZE, SECTION_NAMES};
+use s2core::{select, BuildOptions, Builder, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
-  s2 build SEGMENT MANIFEST          MANIFEST lines: CATALOG_ID<tab>PATH
+  s2 build SEGMENT MANIFEST [OPTION...]
+      MANIFEST lines: CATALOG_ID<tab>PATH. An interrupted build carries on
+      when the same command is run again.
+      --partitions A..B[/STEP]  index only these of the 4096 gram partitions
+      --workers N               scanning threads (default: one per core, at most 8)
+      --run-mib N               pairs a worker sorts at once (default 128)
+      --fan-in N                runs merged at once (default 256); a resumed
+                                build must use the value it started with
+      --scratch DIR             where the build makes its working directory;
+                                same filesystem as SEGMENT (default: beside it)
+      --reference               use the in-memory reference builder
   s2 info SEGMENT
   s2 verify SEGMENT
   s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
@@ -27,14 +38,67 @@ struct RuleEntry {
     ir: Query,
 }
 
-fn build(segment: &str, manifest: &str) -> Result<()> {
-    let mut builder = Builder::new(CAP_ALL);
+/// Takes `--name value` options, and the bare `--reference`, out of `args`.
+fn take_options<'a>(args: &mut Vec<&'a str>) -> Result<HashMap<&'a str, &'a str>> {
+    let mut options = HashMap::new();
+    while let Some(at) = args.iter().position(|arg| arg.starts_with("--")) {
+        let name = args.remove(at);
+        let value = match name {
+            "--reference" => "",
+            _ if at < args.len() => args.remove(at),
+            _ => return Err(USAGE.into()),
+        };
+        options.insert(name, value);
+    }
+    Ok(options)
+}
+
+fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Result<()> {
+    let mut inputs = Vec::new();
     for line in std::fs::read_to_string(manifest)?.lines() {
         let (id, path) = line.split_once('\t').ok_or("manifest line without a tab")?;
-        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        builder.add(id.parse()?, &data)?;
+        inputs.push((id.parse()?, PathBuf::from(path)));
     }
-    Ok(builder.finish(Path::new(segment))?)
+    let slice = flags.remove("--partitions").map(str::parse).transpose()?;
+    let mut options = BuildOptions { slice, ..Default::default() };
+    for (name, option) in [("--workers", &mut options.workers), ("--fan-in", &mut options.fan_in)] {
+        *option = flags.remove(name).map_or(Ok(*option), str::parse)?;
+    }
+    if let Some(mib) = flags.remove("--run-mib") {
+        options.run_bytes = mib.parse::<usize>()? << 20;
+    }
+    let reference = flags.remove("--reference").is_some();
+    let beside = Path::new(segment).parent().filter(|parent| !parent.as_os_str().is_empty());
+    let scratch = flags.remove("--scratch").map_or(beside.unwrap_or(Path::new(".")), Path::new);
+    if !flags.is_empty() {
+        return Err(USAGE.into());
+    }
+    if reference {
+        let mut builder = Builder::new(options.caps, options.slice);
+        for (id, path) in inputs {
+            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            builder.add(id, &data)?;
+        }
+        return Ok(builder.finish(Path::new(segment))?);
+    }
+    let stats = s2core::build(Path::new(segment), scratch, &inputs, &options)?;
+    let written = stats.spilled + stats.merged + stats.output;
+    let times = |bytes: u64| bytes as f64 / stats.segment as f64;
+    println!("files\t{}", inputs.len());
+    println!("segment bytes\t{}", stats.segment);
+    println!(
+        "written bytes\t{written}\t{:.2}x segment\tspills {} + merge passes {} + output {}",
+        times(written),
+        stats.spilled,
+        stats.merged,
+        stats.output
+    );
+    println!(
+        "peak scratch bytes\t{}\t{:.2}x segment",
+        stats.peak_scratch,
+        times(stats.peak_scratch)
+    );
+    Ok(())
 }
 
 fn info(segment: &Segment) -> Result<()> {
@@ -43,6 +107,9 @@ fn info(segment: &Segment) -> Result<()> {
     let names: Vec<_> = names.chain((caps & CAP_SIZE != 0).then_some("size")).collect();
     println!("version\t{}", s2core::VERSION);
     println!("capabilities\t{}", names.join(","));
+    if let Some(slice) = segment.slice() {
+        println!("partitions\t{slice}");
+    }
     println!("files\t{}", segment.file_count());
     println!("bytes\t{}", segment.byte_len());
     let len = |id: usize| segment.sections()[id].map_or(0, |section| section.len);
@@ -248,25 +315,30 @@ fn cmd_bench(mut args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn run(args: &[&str]) -> Result<()> {
-    match args {
-        ["build", segment, manifest] => build(segment, manifest),
+fn run(mut args: Vec<&str>) -> Result<()> {
+    if args.first() == Some(&"build") {
+        let flags = take_options(&mut args)?;
+        return match args[..] {
+            ["build", segment, manifest] => build(segment, manifest, flags),
+            _ => Err(USAGE.into()),
+        };
+    }
+    match args[..] {
         ["info", segment] => info(&Segment::open(Path::new(segment))?),
         ["verify", segment] => Ok(Segment::open(Path::new(segment))?.verify()?),
-        ["dump-postings", segment, kind, gram @ ..] if gram.len() <= 1 => {
+        ["dump-postings", segment, kind, ref gram @ ..] if gram.len() <= 1 => {
             dump_postings(&Segment::open(Path::new(segment))?, kind, gram.first().copied())
         }
-        ["select", rest @ ..] => cmd_select(rest),
-        ["dump-rules", rest @ ..] => cmd_dump_rules(rest),
-        ["bench", rest @ ..] => cmd_bench(rest),
+        ["select", ref rest @ ..] => cmd_select(rest),
+        ["dump-rules", ref rest @ ..] => cmd_dump_rules(rest),
+        ["bench", ref rest @ ..] => cmd_bench(rest),
         _ => Err(USAGE.into()),
     }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match run(&args) {
+    match run(args.iter().map(String::as_str).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("s2: {error}");

@@ -9,3 +9,7 @@ license = "BSD-3-Clause"
 
 [profile.release]
 debug = 1
+
+# The tests build real segments, which takes minutes unoptimized.
+[profile.dev]
+opt-level = 1
