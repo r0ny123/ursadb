@@ -11,6 +11,29 @@ use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
 
+/// A long sequential read releases its mapped pages each time it has got this far.
+pub(crate) const RELEASE_BYTES: usize = 16 << 20;
+
+/// Hands the whole pages within `bytes` back to the system and returns how
+/// far from the start of `bytes` they reach.
+///
+/// # Safety
+///
+/// `bytes` must lie in the mapping of a segment. That is a shared read-only
+/// mapping of a file that does not change, so a page given up comes back
+/// from the file with the same contents when it is next read, and references
+/// into it stay good. On any other memory this would destroy data.
+unsafe fn release(bytes: &[u8]) -> usize {
+    let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+    let start = bytes.as_ptr() as usize;
+    let (from, to) = (start.next_multiple_of(page), (start + bytes.len()) / page * page);
+    if from >= to {
+        return 0;
+    }
+    libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED);
+    to - start
+}
+
 /// One section-table entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
@@ -247,9 +270,13 @@ impl Segment {
     /// [`cursor`](Self::cursor) cannot disagree. Run it before publishing.
     pub fn verify(&self) -> Result<()> {
         for section in &self.table {
-            if crc32c::crc32c(&self.map[section.offset..section.offset + section.len])
-                != section.crc
-            {
+            let mut crc = 0;
+            for chunk in self.map[section.offset..][..section.len].chunks(RELEASE_BYTES) {
+                crc = crc32c::crc32c_append(crc, chunk);
+                // SAFETY: a part of the mapping.
+                unsafe { release(chunk) };
+            }
+            if crc != section.crc {
                 let name = SECTION_NAMES.get(section.id as usize);
                 return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
             }
@@ -261,8 +288,13 @@ impl Segment {
             let mut expect = Expect { data: dir, pos: 0 };
             let mut directory = Directory::new();
             let mut previous = None;
+            let mut released = 0;
             loop {
                 let pos = cursor.pos;
+                if pos - released >= RELEASE_BYTES {
+                    released = pos;
+                    cursor.release();
+                }
                 let Some((gram, list)) = cursor.next()? else {
                     break;
                 };
@@ -385,6 +417,8 @@ impl Segment {
             slots: Vec::new(),
             next_slot: 0,
             pos: 0,
+            block_at: 0,
+            released: [0; 2],
         })
     }
 }
@@ -405,6 +439,10 @@ pub struct Cursor<'a> {
     next_slot: usize,
     /// Offset of the next list in the postings section.
     pos: usize,
+    /// Offset of the loaded block in the directory.
+    block_at: usize,
+    /// How much of the postings and of the directory `release` has dealt with.
+    released: [usize; 2],
 }
 
 impl<'a> Cursor<'a> {
@@ -430,9 +468,23 @@ impl<'a> Cursor<'a> {
                 self.base = (block as u32) << BLOCK_BITS;
                 self.slots.clear();
                 Block::parse(self.dir, at)?.slots(&mut self.slots);
+                self.block_at = at;
                 self.next_slot = 0;
                 return Ok(true);
             }
+        }
+    }
+
+    /// Hands the pages the cursor has passed since the last call back to
+    /// the system: the lists before the next one and the directory before
+    /// the loaded block. A long walk calls this now and then so that it does
+    /// not keep the whole segment in memory.
+    pub(crate) fn release(&mut self) {
+        let [postings, dir] = &mut self.released;
+        // SAFETY: both are parts of the segment's mapping.
+        unsafe {
+            *postings += release(&self.postings[*postings..self.pos]);
+            *dir += release(&self.dir[*dir..self.block_at.max(*dir)]);
         }
     }
 

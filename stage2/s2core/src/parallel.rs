@@ -33,15 +33,15 @@
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
-    grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL, PARTITIONS,
-    SECTION_SIZES,
+    beside, grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
+    PARTITIONS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -106,8 +106,24 @@ struct Run {
     bytes: u64,
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all()
+}
+
+/// Locks a working directory for as long as the returned file is open. A
+/// symbolic link is refused: what is in the directory gets deleted.
+pub(crate) fn lock_dir(dir: &Path) -> Result<File> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(Error::Invalid("scratch directory is not a directory"));
+    }
+    let lock = File::open(dir)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => {
+            Err(Error::Invalid("the scratch directory is in use by another run"))
+        }
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -160,10 +176,7 @@ impl Scratch {
     fn open(dir: &Path, fingerprint: &str, table_len: u64) -> Result<Self> {
         fs::create_dir_all(dir)?;
         sync_dir(dir.parent().unwrap())?;
-        let lock = File::open(dir)?;
-        if lock.try_lock().is_err() {
-            return Err(Error::Invalid("another build is using the scratch directory"));
-        }
+        let lock = lock_dir(dir)?;
         let path = dir.join("manifest");
         let header = format!("s2-build 1 {fingerprint}\n");
         if !path.try_exists()? {
@@ -840,8 +853,7 @@ pub fn build(
     let table_len = (ENTRY_LEN * inputs.len()) as u64;
     // The segment is published by hard link from the scratch directory.
     fs::create_dir_all(scratch)?;
-    let beside = segment.parent().filter(|parent| !parent.as_os_str().is_empty());
-    if fs::metadata(scratch)?.dev() != fs::metadata(beside.unwrap_or(Path::new(".")))?.dev() {
+    if fs::metadata(scratch)?.dev() != fs::metadata(beside(segment))?.dev() {
         return Err(Error::Invalid("scratch directory is not on the segment's filesystem"));
     }
     let mut scratch = Scratch::open(&dir, &fingerprint, table_len)?;
