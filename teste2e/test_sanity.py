@@ -26,6 +26,11 @@ def test_status(ursadb: UrsadbTestContext):
             "tasks": [],
             "ursadb_version": "#UNK#",
             "quarantined_datasets": [],
-            "capabilities": ["empty_files", "filesize", "quarantine_flag"],
+            "capabilities": [
+                "empty_files",
+                "filesize",
+                "quarantine_flag",
+                "raw_names",
+            ],
         },
     )

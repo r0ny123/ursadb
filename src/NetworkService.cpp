@@ -1,5 +1,6 @@
 #include "NetworkService.h"
 
+#include <stdexcept>
 #include <thread>
 
 #include "Environment.h"
@@ -9,6 +10,35 @@
 #include "libursa/Responses.h"
 #include "libursa/ZHelpers.h"
 #include "spdlog/spdlog.h"
+
+static constexpr std::string_view kFallbackError =
+    R"({"error":{"message":"can't serialize response","retry":false},"type":"error"})";
+
+static std::string_view build_error_reply(const char *prefix,
+                                          const char *detail, bool retry,
+                                          std::string &buf) noexcept {
+    try {
+        std::string msg = prefix;
+        if (detail != nullptr && *detail != '\0') {
+            msg += detail;
+        }
+        buf = Response::error(msg, retry).to_string();
+        return buf;
+    } catch (const std::exception &e) {
+        spdlog::error("Failed to serialize error reply: {}", e.what());
+    } catch (...) {
+        spdlog::error("Failed to serialize error reply");
+    }
+    return kFallbackError;
+}
+
+static void send_frontend_reply(zmq::socket_t *frontend,
+                                std::string_view client_addr,
+                                std::string_view reply) {
+    s_send(frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
+    s_send_padding(frontend, ZMQTRACE, ZMQ_SNDMORE);
+    s_send(frontend, reply, ZMQTRACE);
+}
 
 [[noreturn]] void WorkerContext::operator()() {
     zmq::socket_t worker(*context, ZMQ_REQ);
@@ -28,32 +58,43 @@
 
         //  Get request, send reply
         auto request{s_recv<std::string>(&worker, ZMQTRACE)};
-        spdlog::info("TASK: start [{}]: {}", task->spec().id(), request);
+        if (!task.has_value()) {
+            throw std::logic_error("worker started without a task");
+        }
+        Task &current = *task;
+        spdlog::info("TASK: start [{}]: {}", current.spec().id(), request);
 
-        Response response = dispatch_command_safe(request, &*task, &snap);
         // Note: optionally add funny metadata to response here (like request
         // time, assigned worker, etc)
         std::string s;
+        std::string_view reply_view;
         try {
+            Response response = dispatch_command_safe(request, &current, &snap);
             s = response.to_string();
+            reply_view = s;
         } catch (const std::exception &e) {
             // Report it instead of terminating the daemon. The client never
             // sees this response, so don't commit the task's changes either:
             // for example, an iterator must not advance past the files that
             // were not delivered.
             spdlog::error("Task {} failed: can't serialize response: {}",
-                          task->spec().id(), e.what());
-            task->discard_changes();
-            s = Response::error(std::string("can't serialize response: ") +
-                                e.what())
-                    .to_string();
+                          current.spec().id(), e.what());
+            current.discard_changes();
+            reply_view = build_error_reply(
+                "can't serialize response: ", e.what(), false, s);
+        } catch (...) {
+            spdlog::error("Task {} failed: can't serialize response",
+                          current.spec().id());
+            current.discard_changes();
+            reply_view = build_error_reply("can't serialize response", nullptr,
+                                           false, s);
         }
 
         s_send<NetAction>(&worker, NetAction::Response, ZMQTRACE, ZMQ_SNDMORE);
         s_send_padding(&worker, ZMQTRACE, ZMQ_SNDMORE);
         s_send(&worker, address, ZMQTRACE, ZMQ_SNDMORE);
         s_send_padding(&worker, ZMQTRACE, ZMQ_SNDMORE);
-        s_send(&worker, s, ZMQTRACE);
+        s_send(&worker, reply_view, ZMQTRACE);
     }
 }
 
@@ -122,18 +163,18 @@ void NetworkService::handle_response(WorkerContext *wctx) {
         throw std::runtime_error("response from a worker with no task");
     }
     const uint64_t task_id = wctx->task->spec().id();
+    std::string_view reply_view = reply;
+    std::string err_buf;
     try {
         commit_task(wctx);
     } catch (const std::exception &e) {
         spdlog::error("TASK: commit failed [{}]: {}", task_id, e.what());
         wctx->task = std::nullopt;
-        reply = Response::error(std::string("Commit failed: ") + e.what())
-                    .to_string();
+        reply_view =
+            build_error_reply("Commit failed: ", e.what(), false, err_buf);
     }
 
-    s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
-    s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
-    s_send(&frontend, reply, ZMQTRACE);
+    send_frontend_reply(&frontend, client_addr, reply_view);
 
     std::set<DatabaseSnapshot *> working_snapshots;
 
@@ -197,11 +238,13 @@ void NetworkService::poll_frontend() {
     if (frames.size() != 3 || !frames[1].empty()) {
         spdlog::warn("Dropping malformed request ({} frames)", frames.size());
         if (!frames.empty()) {
+            std::string err_buf;
+            std::string_view err =
+                build_error_reply("Malformed request", nullptr, false, err_buf);
             // Best effort error reply. ROUTER drops it if the peer is gone.
             s_try_send(&frontend, frames[0], ZMQ_SNDMORE);
             s_send_raw(&frontend, std::string_view{}, ZMQ_SNDMORE);
-            s_try_send(&frontend,
-                       Response::error("Malformed request").to_string(), 0);
+            s_try_send(&frontend, err, 0);
         }
         return;
     }
@@ -215,12 +258,10 @@ void NetworkService::poll_frontend() {
         Command cmd{parse_command(request)};
         locks = std::move(dispatch_locks(cmd, &snapshot));
     } catch (const std::exception &err) {
-        s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
-        s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
-        s_send(&frontend,
-               Response::error(std::string("Parse error: ") + err.what())
-                   .to_string(),
-               ZMQTRACE);
+        std::string err_buf;
+        std::string_view reply =
+            build_error_reply("Parse error: ", err.what(), false, err_buf);
+        send_frontend_reply(&frontend, client_addr, reply);
         return;
     }
 
@@ -228,12 +269,10 @@ void NetworkService::poll_frontend() {
     try {
         spec = db.allocate_task(request, client_addr, locks);
     } catch (const std::exception &err) {
-        s_send(&frontend, client_addr, ZMQTRACE, ZMQ_SNDMORE);
-        s_send_padding(&frontend, ZMQTRACE, ZMQ_SNDMORE);
-        s_send(&frontend,
-               Response::error("Can't acquire lock, try again later", true)
-                   .to_string(),
-               ZMQTRACE);
+        std::string err_buf;
+        std::string_view reply = build_error_reply(
+            "Can't acquire lock, try again later", nullptr, true, err_buf);
+        send_frontend_reply(&frontend, client_addr, reply);
         return;
     }
 

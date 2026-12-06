@@ -34,6 +34,7 @@
 #include "libursa/Query.h"
 #include "libursa/QueryParser.h"
 #include "libursa/RawFile.h"
+#include "libursa/Responses.h"
 #include "libursa/ResultWriter.h"
 #include "libursa/SortedRun.h"
 #include "libursa/Utils.h"
@@ -1987,4 +1988,43 @@ TEST_CASE("zmq sockets bind and pass messages", "[zmq]") {
     zmq::message_t reply;
     REQUIRE(req.recv(reply, zmq::recv_flags::none));
     REQUIRE(reply.to_string() == "pong");
+}
+
+TEST_CASE("responses carry raw_names for non-UTF-8 file names", "[protocol]") {
+    const std::string bad = "bad\xff\x80name"s;
+    const std::string utf8 = "za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87"s;
+    const std::string literal = "lit\\udcff\"name\n\x01"s;
+
+    // Base64 of "bad\xff\x80name"
+    const std::string bad_b64 = "YmFk/4BuYW1l";
+
+    json sel =
+        json::parse(Response::select({bad, utf8, literal}, {}).to_string());
+    REQUIRE(sel["result"]["files"] ==
+            json::array({"bad\\xff\\x80name", utf8, literal}));
+    REQUIRE(sel["result"]["raw_names"] == json({{"0", bad_b64}}));
+
+    json all_utf8 =
+        json::parse(Response::select({utf8, literal}, {}).to_string());
+    REQUIRE(all_utf8["result"]["files"] == json::array({utf8, literal}));
+    REQUIRE(all_utf8["result"].count("raw_names") == 0);
+
+    json popped = json::parse(
+        Response::select_from_iterator({utf8, bad}, 2, 2).to_string());
+    REQUIRE(popped["result"]["files"] ==
+            json::array({utf8, "bad\\xff\\x80name"}));
+    REQUIRE(popped["result"]["raw_names"] == json({{"1", bad_b64}}));
+
+    json popped_utf8 =
+        json::parse(Response::select_from_iterator({utf8}, 1, 1).to_string());
+    REQUIRE(popped_utf8["result"].count("raw_names") == 0);
+
+    json err = json::parse(Response::error("bad " + bad).to_string());
+    REQUIRE(err["error"]["message"] == "bad bad\\xff\\x80name");
+
+    json status = json::parse(Response::status({}, {}).to_string());
+    const auto &caps = status["result"]["capabilities"];
+    REQUIRE(std::find(caps.begin(), caps.end(), "raw_names") != caps.end());
+    REQUIRE(std::find(caps.begin(), caps.end(), "lossless_names") ==
+            caps.end());
 }

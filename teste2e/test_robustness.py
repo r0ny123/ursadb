@@ -1,5 +1,6 @@
 """The daemon must survive bad input and keep answering."""
 
+import base64
 import os
 
 import zmq
@@ -17,26 +18,56 @@ def ursa_path(path: bytes) -> str:
     return "".join(f"\\x{b:02x}" for b in path)
 
 
-def test_non_utf8_file_name_is_escaped(ursadb: UrsadbTestContext) -> None:
-    """A file name that is not valid UTF-8 can't go into JSON as it is.
-    The bad bytes are escaped as \\xNN, so the file is still reported."""
-    tmpdir = os.fsencode(str(ursadb.tmpdir()))
-    path = tmpdir + b"/bad\xffname"
-    with open(path, "wb") as f:
-        f.write(b"marker_bad_name_file")
-    ursadb.check_request(f'index "{ursa_path(path)}" with [gram3];')
+def decode_result_paths(result: dict) -> list[bytes]:
+    files = result["files"]
+    raw_names = result.get("raw_names", {})
+    out = []
+    for idx, name in enumerate(files):
+        key = str(idx)
+        if key in raw_names:
+            out.append(base64.b64decode(raw_names[key]))
+        else:
+            out.append(name.encode("utf-8"))
+    return out
 
-    result = ursadb.check_request('select "marker_bad_name";')
-    expected = os.fsdecode(tmpdir) + "/bad\\xffname"
-    assert result["result"]["files"] == [expected]
+
+def test_non_utf8_file_name_round_trips(ursadb: UrsadbTestContext) -> None:
+    """Non-UTF-8 bytes in file names stay lossy \\xNN in `files` for old
+    clients while `raw_names` carries exact base64 bytes for non-UTF-8 entries
+    and is omitted when every name is valid UTF-8."""
+    tmpdir = os.fsencode(str(ursadb.tmpdir()))
+    names = [
+        b"bad\xff\x80name",
+        "zażółć".encode(),
+        b"lit\\udcff\\xff",
+    ]
+    for name in names:
+        with open(tmpdir + b"/" + name, "wb") as f:
+            f.write(b"marker_bad_name_file_" + name)
+    paths = " ".join(f'"{ursa_path(tmpdir + b"/" + n)}"' for n in names)
+    ursadb.check_request(f"index {paths} with [gram3];")
+
+    result = ursadb.check_request('select "marker_bad_name_file_";')
+    res = result["result"]
+    assert len(res["raw_names"]) == 1
+    returned_bytes = decode_result_paths(res)
+    assert sorted(returned_bytes) == sorted(tmpdir + b"/" + n for n in names)
+    bad_idx = res["files"].index(os.fsdecode(tmpdir) + "/bad\\xff\\x80name")
+    assert list(res["raw_names"].keys()) == [str(bad_idx)]
+    for raw_path in returned_bytes:
+        with open(raw_path, "rb") as f:
+            assert f.read() == b"marker_bad_name_file_" + raw_path.rsplit(b"/", 1)[1]
+
+    utf8_only = ursadb.check_request('select "marker_bad_name_file_za";')
+    assert "raw_names" not in utf8_only["result"]
     assert_alive(ursadb)
 
 
 def test_non_utf8_file_name_in_iterator(ursadb: UrsadbTestContext) -> None:
-    """Popping a file with a bad name must not drop it, or the files popped
-    with it, from the iterator."""
+    """Popping a file with a bad name preserves exact bytes via `raw_names`
+    for it and keeps valid UTF-8 names untouched."""
     tmpdir = os.fsencode(str(ursadb.tmpdir()))
-    names = [b"a_good", b"b_bad\xff", b"c_good"]
+    names = [b"a_good", b"b_bad\xff\x80", "c_zażółć".encode()]
     for name in names:
         with open(tmpdir + b"/" + name, "wb") as f:
             f.write(b"marker_iterator_file")
@@ -49,17 +80,27 @@ def test_non_utf8_file_name_in_iterator(ursadb: UrsadbTestContext) -> None:
     )
     iterator = response["result"]["iterator"]
 
-    popped = []
+    popped_bytes = []
     for _ in range(2):
         result = ursadb.check_request(f'iterator "{iterator}" pop 2;')
-        popped += result["result"]["files"]
-    prefix = os.fsdecode(tmpdir) + "/"
-    assert sorted(popped) == [
-        prefix + "a_good",
-        prefix + "b_bad\\xff",
-        prefix + "c_good",
-    ]
+        popped_bytes += decode_result_paths(result["result"])
+    assert sorted(popped_bytes) == [tmpdir + b"/" + n for n in names]
     assert "error" in ursadb.request(f'iterator "{iterator}" pop 1;')
+    assert_alive(ursadb)
+
+
+def test_raw_invalid_utf8_request_returns_error(ursadb: UrsadbTestContext) -> None:
+    """A malformed request containing raw invalid UTF-8 bytes produces an error
+    reply instead of crashing on error serialisation."""
+    ctx = zmq.Context()
+    sock = ctx.socket(zmq.REQ)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.RCVTIMEO, 10000)
+    sock.connect(ursadb.backend)
+    sock.send(b'select "\xff\x80";')
+    reply = sock.recv_string()
+    sock.close()
+    assert '"error"' in reply
     assert_alive(ursadb)
 
 
