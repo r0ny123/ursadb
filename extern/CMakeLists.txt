@@ -20,6 +20,17 @@ option(ENABLE_CURVE "" OFF)
 option(ENABLE_WS "" OFF)
 # remove extra zmq targets
 option(BUILD_TESTS "" OFF)
+# libzmq 4.3.4's CMake build never checks for posix_memalign, so its
+# lock-free queues fall back to plain malloc. That only guarantees 16-byte
+# alignment, while the queued commands are declared 64-byte aligned. The
+# compiler is allowed to rely on that, and newer GCC does: the daemon then
+# crashes on its first bind with a misaligned vector store. libzmq 4.3.5
+# added the same check upstream.
+include(CheckCXXSymbolExists)
+check_cxx_symbol_exists(posix_memalign stdlib.h URSA_HAVE_POSIX_MEMALIGN)
+if(URSA_HAVE_POSIX_MEMALIGN)
+    add_compile_definitions(HAVE_POSIX_MEMALIGN=1)
+endif()
 add_subdirectory(libzmq EXCLUDE_FROM_ALL)
 
 # remove extra cppzmq targets
