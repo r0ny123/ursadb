@@ -1,0 +1,23 @@
+import json
+from pathlib import Path
+
+import pytest
+import s2py
+
+# The golden segment from s2core: catalog ids 1000-1003 hold
+# "hello stage two", "wide text" in UTF-16LE, "abc" and an empty file.
+FIXTURE = Path(__file__).resolve().parents[2] / "s2core/tests/fixtures/v1.s2seg"
+
+
+def test_select():
+    seg = s2py.open(FIXTURE)
+    assert seg.file_count == 4
+    assert s2py.select([seg], '{"lit":"68656c6c"}') == ([1000], True)
+    assert s2py.select([str(FIXTURE)], '"all"') == ([1000, 1001, 1002, 1003], True)
+    wide = {"lit": "wide".encode("utf-16-le").hex()}
+    assert s2py.select([seg], json.dumps(wide)) == ([1001], True)
+
+
+def test_unknown_ir_is_refused():
+    with pytest.raises(ValueError):
+        s2py.select([s2py.open(FIXTURE)], '{"lit":"68656c6c","nocase":true}')
