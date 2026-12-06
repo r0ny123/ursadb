@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 s2core = { path = "../s2core" }
+
+[dev-dependencies]
+tempfile = "3"
