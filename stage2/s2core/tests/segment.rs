@@ -103,6 +103,14 @@ fn corpus() -> Vec<Vec<u8>> {
         files.push(wide);
     }
     files.push(rng.bytes(300_000, &any));
+    // Blocks of 4096 consecutive grams that are full or mostly full, which
+    // the directory stores as bitmaps; the sparse ones above are Elias-Fano.
+    for (prefix, skip) in [([0xaa, 0xbb], 4096), ([0xaa, 0xcc], 3)] {
+        let dense = (0..4096u16).filter(|v| v % skip != 1);
+        files.push(
+            dense.flat_map(|v| [prefix[0], prefix[1], 0xc0 | (v >> 8) as u8, v as u8]).collect(),
+        );
+    }
     files
 }
 

@@ -31,6 +31,11 @@ fn info(segment: &Segment) -> Result<()> {
     println!("version\t{}", s2core::VERSION);
     println!("capabilities\t{}", names.join(","));
     println!("files\t{}", segment.file_count());
+    println!("bytes\t{}", segment.byte_len());
+    for (kind, pair) in Kind::ALL.iter().zip(segment.sections().chunks(2)) {
+        println!("{}\tpostings {}\tdirectory {}", kind.name(), pair[0].len, pair[1].len);
+    }
+    println!("section\toffset\tbytes\tcrc32c");
     for (name, section) in SECTION_NAMES.iter().zip(segment.sections()) {
         println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
     }

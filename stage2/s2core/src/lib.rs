@@ -36,10 +36,12 @@
 //! * the root node maps the top 10 bits to a mid node, which maps the next
 //!   10 bits to a block. A node is a 1024-bit bitmap (16 u64 words) followed
 //!   by one u64 offset per set bit, in bit order;
-//! * a block covers 4096 consecutive grams: posting base u64, mask of
-//!   non-empty bitmap words u64, gram count u16, Elias-Fano low width u8 and
-//!   high-vector byte count u16, then the non-empty bitmap words and the
-//!   Elias-Fano coded posting offsets relative to the base.
+//! * a block covers 4096 consecutive grams and lists the ones present, by
+//!   their low 12 bits, with the offset of each one's posting list: posting
+//!   base u64, gram count u16, gram coding u8, offset low width u8, offset
+//!   high-vector byte count u16; then the grams, as a 4096-bit bitmap
+//!   (coding 1) or Elias-Fano coded over 0..4096 (coding 0), whichever is
+//!   smaller; then the Elias-Fano coded offsets relative to the base.
 //!
 //! Node and block offsets are relative to the directory section, posting
 //! offsets to the postings section. Blocks and nodes are written as soon as
@@ -74,7 +76,8 @@ pub(crate) const SECTION_FILE_IDS: usize = 7;
 pub(crate) const FILE_ID_LEN: usize = 40;
 pub(crate) const NODE_BITMAP_LEN: usize = 128;
 pub(crate) const BLOCK_BITS: u32 = 12;
-pub(crate) const BLOCK_HEADER_LEN: usize = 21;
+pub(crate) const BLOCK_GRAMS: usize = 1 << BLOCK_BITS;
+pub(crate) const BLOCK_HEADER_LEN: usize = 14;
 
 pub const SECTION_NAMES: [&str; 8] = [
     "g4 postings",

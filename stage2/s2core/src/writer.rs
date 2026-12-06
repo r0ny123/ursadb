@@ -2,8 +2,8 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    Error, Kind, Result, BLOCK_BITS, CAP_ALL, CAP_SIZE, HEADER_CRC_AT, HEADER_LEN, MAGIC,
-    SECTION_FILE_IDS, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
+    Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, HEADER_CRC_AT, HEADER_LEN,
+    MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_TABLE_AT, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -94,7 +94,8 @@ struct Directory {
     mid: Node,
     /// The gram's top 20 bits for the block being filled.
     block: u32,
-    bitmap: [u64; 64],
+    /// The low 12 bits and the posting offset of each gram in it.
+    slots: Vec<u16>,
     offsets: Vec<u64>,
     encoded: Vec<u8>,
 }
@@ -105,7 +106,7 @@ impl Directory {
             root: Node::new(),
             mid: Node::new(),
             block: 0,
-            bitmap: [0; 64],
+            slots: Vec::new(),
             offsets: Vec::new(),
             encoded: Vec::new(),
         }
@@ -120,8 +121,7 @@ impl Directory {
             }
             self.block = block;
         }
-        let slot = gram as usize & ((1 << BLOCK_BITS) - 1);
-        self.bitmap[slot / 64] |= 1 << (slot % 64);
+        self.slots.push((gram as usize % BLOCK_GRAMS) as u16);
         self.offsets.push(offset);
         Ok(())
     }
@@ -130,21 +130,28 @@ impl Directory {
         let (Some(&base), Some(&last)) = (self.offsets.first(), self.offsets.last()) else {
             return Ok(());
         };
-        let ef = Ef::new(self.offsets.len(), last - base + 1);
-        let nonempty = (0..64).fold(0u64, |mask, i| mask | u64::from(self.bitmap[i] != 0) << i);
+        let count = self.slots.len();
+        let grams = Ef::new(count, BLOCK_GRAMS as u64);
+        let bitmap = grams.byte_len() > BLOCK_GRAMS / 8;
+        let offsets = Ef::new(count, last - base + 1);
         self.encoded.clear();
         self.encoded.extend(base.to_le_bytes());
-        self.encoded.extend(nonempty.to_le_bytes());
-        self.encoded.extend((self.offsets.len() as u16).to_le_bytes());
-        self.encoded.push(ef.low_bits as u8);
-        self.encoded.extend((ef.high_bytes as u16).to_le_bytes());
-        for word in self.bitmap.iter().filter(|&&word| word != 0) {
-            self.encoded.extend(word.to_le_bytes());
+        self.encoded.extend((count as u16).to_le_bytes());
+        self.encoded.extend([u8::from(bitmap), offsets.low_bits as u8]);
+        self.encoded.extend((offsets.high_bytes as u16).to_le_bytes());
+        if bitmap {
+            let start = self.encoded.len();
+            self.encoded.resize(start + BLOCK_GRAMS / 8, 0);
+            for &slot in &self.slots {
+                self.encoded[start + slot as usize / 8] |= 1 << (slot % 8);
+            }
+        } else {
+            grams.encode(&mut self.encoded, self.slots.iter().map(|&slot| u64::from(slot)));
         }
-        ef.encode(&mut self.encoded, self.offsets.iter().map(|offset| offset - base));
+        offsets.encode(&mut self.encoded, self.offsets.iter().map(|offset| offset - base));
         self.mid.add(self.block & 1023, out.offset());
         out.write(&self.encoded)?;
-        self.bitmap.fill(0);
+        self.slots.clear();
         self.offsets.clear();
         Ok(())
     }

@@ -1,8 +1,8 @@
 //! Memory-mapped segment reader.
 
-use crate::codec::{read_low, select, Postings};
+use crate::codec::{bitmap_rank, read_low, select, set_bits, Ef, Postings};
 use crate::{
-    Error, Kind, Result, BLOCK_BITS, BLOCK_HEADER_LEN, CAP_ALL, CAP_SIZE, FILE_ID_LEN,
+    Error, Kind, Result, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN, CAP_ALL, CAP_SIZE, FILE_ID_LEN,
     HEADER_CRC_AT, HEADER_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_FILE_IDS, SECTION_NAMES,
     SECTION_SIZES, SECTION_TABLE_AT, VERSION,
 };
@@ -43,58 +43,71 @@ fn offset_at(bytes: &[u8], offset: usize) -> Result<usize> {
 
 /// The child in `slot` of the directory node at `node`, if any.
 fn child(dir: &[u8], node: usize, slot: usize) -> Result<Option<usize>> {
-    let bitmap = slice(dir, node, NODE_BITMAP_LEN)?;
-    let word = |i: usize| u64::from_le_bytes(bitmap[8 * i..][..8].try_into().unwrap());
-    let (present, bit) = (word(slot / 64), 1u64 << (slot % 64));
-    if present & bit == 0 {
-        return Ok(None);
+    match bitmap_rank(slice(dir, node, NODE_BITMAP_LEN)?, slot) {
+        Some(rank) => offset_at(dir, node + NODE_BITMAP_LEN + 8 * rank).map(Some),
+        None => Ok(None),
     }
-    let rank = (0..slot / 64).map(|i| word(i).count_ones()).sum::<u32>()
-        + (present & (bit - 1)).count_ones();
-    offset_at(dir, node + NODE_BITMAP_LEN + 8 * rank as usize).map(Some)
 }
 
-/// The non-empty bitmap words of the block at `block`, as (word index, word).
-fn block_words(dir: &[u8], block: usize) -> Result<impl Iterator<Item = (usize, u64)> + '_> {
-    let nonempty = u64_at(dir, block + 8)?;
-    let words = slice(dir, block + BLOCK_HEADER_LEN, 8 * nonempty.count_ones() as usize)?;
-    Ok((0..64)
-        .filter(move |i| nonempty >> i & 1 != 0)
-        .zip(words.as_chunks::<8>().0)
-        .map(|(i, &word)| (i, u64::from_le_bytes(word))))
+/// A parsed directory block.
+struct Block<'a> {
+    base: u64,
+    count: usize,
+    /// The grams' low 12 bits: a bitmap if `bitmap`, Elias-Fano otherwise.
+    slots: &'a [u8],
+    bitmap: bool,
+    width: usize,
+    offsets: &'a [u8],
 }
 
-/// The posting offset stored for `slot` in the block at `block`, if any.
-fn block_lookup(dir: &[u8], block: usize, slot: usize) -> Result<Option<u64>> {
-    let mut rank = 0;
-    let mut found = false;
-    for (i, word) in block_words(dir, block)? {
-        if i == slot / 64 {
-            found = word >> (slot % 64) & 1 != 0;
-            rank += (word & ((1 << (slot % 64)) - 1)).count_ones() as usize;
-            break;
+impl<'a> Block<'a> {
+    fn parse(dir: &'a [u8], at: usize) -> Result<Self> {
+        let header = slice(dir, at, BLOCK_HEADER_LEN)?;
+        let base = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let count = u16::from_le_bytes(header[8..10].try_into().unwrap()) as usize;
+        let (bitmap, width) = (header[10] != 0, header[11] as usize);
+        let high_len = u16::from_le_bytes(header[12..14].try_into().unwrap()) as usize;
+        if !(1..=BLOCK_GRAMS).contains(&count) || header[10] > 1 || width > 56 {
+            return Err(Error::Corrupt("directory block shape"));
         }
-        rank += word.count_ones() as usize;
+        let slots_len =
+            if bitmap { BLOCK_GRAMS / 8 } else { Ef::new(count, BLOCK_GRAMS as u64).byte_len() };
+        let slots = slice(dir, at + BLOCK_HEADER_LEN, slots_len)?;
+        let offsets_len = (count * width).div_ceil(8) + high_len;
+        let offsets = slice(dir, at + BLOCK_HEADER_LEN + slots_len, offsets_len)?;
+        Ok(Self { base, count, slots, bitmap, width, offsets })
     }
-    if !found {
-        return Ok(None);
+
+    /// The index of `slot` among the block's grams, if it has that gram.
+    fn rank(&self, slot: usize) -> Option<usize> {
+        match self.bitmap {
+            true => bitmap_rank(self.slots, slot).filter(|&rank| rank < self.count),
+            false => Ef::new(self.count, BLOCK_GRAMS as u64).position(
+                self.slots,
+                self.count,
+                slot as u64,
+            ),
+        }
     }
-    let header = slice(dir, block, BLOCK_HEADER_LEN)?;
-    let base = u64::from_le_bytes(header[..8].try_into().unwrap());
-    let nonempty = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let count = u16::from_le_bytes(header[16..18].try_into().unwrap()) as usize;
-    let width = header[18] as usize;
-    let high_len = u16::from_le_bytes(header[19..21].try_into().unwrap()) as usize;
-    if rank >= count || width > 56 {
-        return Err(Error::Corrupt("directory block shape"));
+
+    fn slots(&self, out: &mut Vec<u16>) {
+        match self.bitmap {
+            true => out.extend(set_bits(self.slots).map(|slot| slot as u16)),
+            false => out.extend(
+                Ef::new(self.count, BLOCK_GRAMS as u64)
+                    .values(self.slots, self.count)
+                    .map(|slot| slot as u16),
+            ),
+        }
     }
-    let low_at = block + BLOCK_HEADER_LEN + 8 * nonempty.count_ones() as usize;
-    let low_len = (count * width).div_ceil(8);
-    let low = read_low(slice(dir, low_at, low_len)?, rank, width);
-    let high = select(slice(dir, low_at + low_len, high_len)?, rank)
-        .ok_or(Error::Corrupt("directory block shape"))?;
-    let offset = ((high - rank) as u64) << width | low;
-    base.checked_add(offset).map(Some).ok_or(Error::Corrupt("posting offset overflow"))
+
+    /// The posting offset of the block's `rank`-th gram.
+    fn offset(&self, rank: usize) -> Result<u64> {
+        let (low, high) = self.offsets.split_at((self.count * self.width).div_ceil(8));
+        let bit = select(high, rank).ok_or(Error::Corrupt("directory block shape"))?;
+        let offset = ((bit - rank) as u64) << self.width | read_low(low, rank, self.width);
+        self.base.checked_add(offset).ok_or(Error::Corrupt("posting offset overflow"))
+    }
 }
 
 impl Segment {
@@ -181,6 +194,11 @@ impl Segment {
         self.files
     }
 
+    /// The size of the segment file.
+    pub fn byte_len(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn sections(&self) -> &[Section; 8] {
         &self.sections
     }
@@ -231,10 +249,11 @@ impl Segment {
         let Some(block) = child(dir, mid, (gram >> BLOCK_BITS) as usize & 1023)? else {
             return Ok(None);
         };
-        let Some(offset) = block_lookup(dir, block, gram as usize & ((1 << BLOCK_BITS) - 1))?
-        else {
+        let block = Block::parse(dir, block)?;
+        let Some(rank) = block.rank(gram as usize % BLOCK_GRAMS) else {
             return Ok(None);
         };
+        let offset = block.offset(rank)?;
         let list = usize::try_from(offset).ok().and_then(|offset| postings.get(offset..));
         let list = list.ok_or(Error::Corrupt("posting offset outside section"))?;
         Ok(Some(Postings::parse(list, u64::from(self.files))?.0))
@@ -298,12 +317,7 @@ impl<'a> Cursor<'a> {
             if let Some(at) = child(self.dir, self.mid, block % 1024)? {
                 self.base = (block as u32) << BLOCK_BITS;
                 self.slots.clear();
-                for (i, mut word) in block_words(self.dir, at)? {
-                    while word != 0 {
-                        self.slots.push((64 * i) as u16 + word.trailing_zeros() as u16);
-                        word &= word - 1;
-                    }
-                }
+                Block::parse(self.dir, at)?.slots(&mut self.slots);
                 self.next_slot = 0;
                 return Ok(true);
             }

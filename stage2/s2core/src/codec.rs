@@ -83,20 +83,83 @@ pub fn read_low(low: &[u8], index: usize, width: usize) -> u64 {
     (packed >> (bit % 8)) & ((1u64 << width) - 1)
 }
 
+/// Positions of the set bits of `bytes`, ascending, bit 0 being the lowest bit of byte 0.
+pub fn set_bits(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut bytes = bytes.iter().enumerate();
+    let (mut at, mut byte) = (0, 0u8);
+    std::iter::from_fn(move || {
+        while byte == 0 {
+            let (i, &next) = bytes.next()?;
+            (at, byte) = (i, next);
+        }
+        let bit = at * 8 + byte.trailing_zeros() as usize;
+        byte &= byte - 1;
+        Some(bit)
+    })
+}
+
 /// Bit position of the `rank`-th (zero-based) set bit of `high`.
 pub fn select(high: &[u8], mut rank: usize) -> Option<usize> {
     for (i, &byte) in high.iter().enumerate() {
         let ones = byte.count_ones() as usize;
         if rank < ones {
-            let mut byte = byte;
-            for _ in 0..rank {
-                byte &= byte - 1;
-            }
-            return Some(i * 8 + byte.trailing_zeros() as usize);
+            return set_bits(&high[i..=i]).nth(rank).map(|bit| i * 8 + bit);
         }
         rank -= ones;
     }
     None
+}
+
+/// The rank of bit `slot` among the set bits of `bitmap`, if it is set.
+pub fn bitmap_rank(bitmap: &[u8], slot: usize) -> Option<usize> {
+    let bit = 1u8 << (slot % 8);
+    let byte = *bitmap.get(slot / 8)?;
+    let before = bitmap[..slot / 8].iter().map(|b| b.count_ones()).sum::<u32>();
+    (byte & bit != 0).then(|| (before + (byte & (bit - 1)).count_ones()) as usize)
+}
+
+impl Ef {
+    /// Decodes at most `n` values from `data`, which must be `byte_len()` long.
+    pub fn values(self, data: &[u8], n: usize) -> impl Iterator<Item = u64> + '_ {
+        let (low, high) = data.split_at(self.low_bytes);
+        set_bits(high).take(n).enumerate().map(move |(i, bit)| {
+            ((bit - i) as u64) << self.low_bits | read_low(low, i, self.low_bits)
+        })
+    }
+
+    /// The index of `value` among the `n` coded values, if it is one of them.
+    pub fn position(self, data: &[u8], n: usize, value: u64) -> Option<usize> {
+        let (low, high) = data.split_at(self.low_bytes);
+        let bucket = (value >> self.low_bits) as usize;
+        let wanted = value & ((1 << self.low_bits) - 1);
+        // In the high vector a value is a one, preceded by as many zeros as its high part.
+        let (mut zeros, mut rank) = (0, 0);
+        for &byte in high {
+            let ones = byte.count_ones() as usize;
+            if zeros + 8 - ones < bucket {
+                zeros += 8 - ones;
+                rank += ones;
+                continue;
+            }
+            for bit in 0..8 {
+                if byte >> bit & 1 == 0 {
+                    if zeros == bucket {
+                        return None;
+                    }
+                    zeros += 1;
+                    continue;
+                }
+                if zeros == bucket {
+                    let found = (rank < n).then(|| read_low(low, rank, self.low_bits))?;
+                    if found >= wanted {
+                        return (found == wanted).then_some(rank);
+                    }
+                }
+                rank += 1;
+            }
+        }
+        None
+    }
 }
 
 fn gaps(ids: &[u32]) -> impl Iterator<Item = u64> + '_ {
@@ -181,23 +244,11 @@ impl<'a> Postings<'a> {
             }
             return Ok(());
         }
-        let ef = Ef::new(self.count, self.universe);
-        let (low, high) = self.body.split_at(ef.low_bytes);
-        for (i, &byte) in high.iter().enumerate() {
-            let mut byte = byte;
-            while byte != 0 {
-                let index = ids.len();
-                if index == self.count {
-                    return Err(Error::Corrupt("excess posting ids"));
-                }
-                let high = (i * 8 + byte.trailing_zeros() as usize - index) as u64;
-                let id = high << ef.low_bits | read_low(low, index, ef.low_bits);
-                if id >= self.universe || ids.last().is_some_and(|&last| u64::from(last) >= id) {
-                    return Err(Error::Corrupt("posting ids not ascending or out of range"));
-                }
-                ids.push(id as u32);
-                byte &= byte - 1;
+        for id in Ef::new(self.count, self.universe).values(self.body, self.count) {
+            if id >= self.universe || ids.last().is_some_and(|&last| u64::from(last) >= id) {
+                return Err(Error::Corrupt("posting ids not ascending or out of range"));
             }
+            ids.push(id as u32);
         }
         if ids.len() != self.count {
             return Err(Error::Corrupt("missing posting ids"));
@@ -239,6 +290,24 @@ mod tests {
             codecs[usize::from(list.ef)] += 1;
         }
         assert!(codecs[0] > 0 && codecs[1] > 0);
+    }
+
+    #[test]
+    fn elias_fano_finds_exactly_its_values() {
+        for values in [vec![0u64], vec![4095], vec![7, 8, 9, 64, 1000, 4000], (0..4096).collect()] {
+            let ef = Ef::new(values.len(), 4096);
+            let mut data = Vec::new();
+            ef.encode(&mut data, values.iter().copied());
+            assert_eq!(ef.values(&data, values.len()).collect::<Vec<_>>(), values);
+            for value in 0..4096 {
+                let expected = values.binary_search(&value).ok();
+                assert_eq!(ef.position(&data, values.len(), value), expected);
+            }
+        }
+        let bitmap = [0b1000_0001, 0, 0b10];
+        assert_eq!(set_bits(&bitmap).collect::<Vec<_>>(), [0, 7, 17]);
+        assert_eq!((bitmap_rank(&bitmap, 7), bitmap_rank(&bitmap, 17)), (Some(1), Some(2)));
+        assert_eq!((bitmap_rank(&bitmap, 8), bitmap_rank(&bitmap, 99)), (None, None));
     }
 
     #[test]
