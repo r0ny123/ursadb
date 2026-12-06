@@ -8,13 +8,15 @@
 //! (1 if it has several ids)`, the id count less 2 if it has several, the
 //! first id less the lowest id the run may hold, then each gap to the
 //! previous id less 1. The stream is cut into frames wherever `FRAME` bytes are full, so
-//! a reader holds one frame however long a list is. A run is read front to
-//! back exactly once, which lets the space it has given up be freed early.
+//! a reader holds one frame however long a list is. Each partition of a run
+//! is read once, and they are finished in order, which lets the space a run
+//! has given up be freed early.
 
 use crate::codec::{get_vlq, put_vlq};
 use crate::{Kind, PARTITION_BITS};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use zstd::bulk::{Compressor, Decompressor};
 
@@ -122,6 +124,43 @@ impl RunWriter {
     }
 }
 
+/// Key and lengths of a frame, checked.
+fn parse_header(header: &[u8; HEADER]) -> io::Result<[u32; 3]> {
+    let words = [0, 4, 8].map(|at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()));
+    let [key, raw, packed] = words;
+    let fits = raw as usize <= FRAME && packed as usize <= zstd::zstd_safe::compress_bound(FRAME);
+    if key != END && (!fits || raw == 0 || key >> PARTITION_BITS > 2) {
+        return Err(corrupt());
+    }
+    Ok(words)
+}
+
+/// For each of `keys`, ascending, the offset of the first frame in the run
+/// at `path` whose key is not lower, then the offset of its end marker.
+/// Reads only frame headers, from `offset` on.
+pub(crate) fn partition_starts(path: &Path, offset: u64, keys: &[u32]) -> io::Result<Vec<u64>> {
+    let file = File::open(path)?;
+    let (mut offset, mut header) = (offset, [0; HEADER]);
+    let mut read = |offset| -> io::Result<[u32; 3]> {
+        file.read_exact_at(&mut header, offset)?;
+        parse_header(&header)
+    };
+    let [mut next, _, mut packed] = read(offset)?;
+    let mut starts = Vec::with_capacity(keys.len() + 1);
+    for &key in keys.iter().chain(&[END]) {
+        while next < key {
+            offset += (HEADER + packed as usize) as u64;
+            let last = next;
+            [next, _, packed] = read(offset)?;
+            if next < last {
+                return Err(corrupt());
+            }
+        }
+        starts.push(offset);
+    }
+    Ok(starts)
+}
+
 pub(crate) struct RunReader {
     file: BufReader<File>,
     first_id: u32,
@@ -141,10 +180,8 @@ pub(crate) struct RunReader {
 impl RunReader {
     /// Opens a run at `offset`: 0, or where an earlier reader stopped between partitions.
     pub fn open(path: &Path, first_id: u32, offset: u64) -> io::Result<Self> {
-        let mut file = BufReader::new(File::open(path)?);
-        file.seek(SeekFrom::Start(offset))?;
         let mut reader = Self {
-            file,
+            file: BufReader::new(File::open(path)?),
             first_id,
             offset,
             next: [0; 3],
@@ -155,20 +192,22 @@ impl RunReader {
             gram: 0,
             count: 0,
         };
-        reader.read_header()?;
+        reader.seek(offset)?;
         Ok(reader)
+    }
+
+    /// Moves to `offset`, where a partition starts, as `open` does.
+    pub fn seek(&mut self, offset: u64) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        (self.offset, self.pos) = (offset, 0);
+        self.raw.clear();
+        self.read_header()
     }
 
     fn read_header(&mut self) -> io::Result<()> {
         let mut header = [0; HEADER];
         self.file.read_exact(&mut header)?;
-        self.next = [0, 4, 8].map(|at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()));
-        let [key, raw, packed] = self.next;
-        let fits =
-            raw as usize <= FRAME && packed as usize <= zstd::zstd_safe::compress_bound(FRAME);
-        if key != END && (!fits || raw == 0 || key >> PARTITION_BITS > 2) {
-            return Err(corrupt());
-        }
+        self.next = parse_header(&header)?;
         Ok(())
     }
 

@@ -10,13 +10,16 @@
 //! thus covers a contiguous range of file ids, and the list of a gram over
 //! several runs is their lists put end to end. While there are more
 //! runs than one merge may read, the cheapest group of neighbours is merged
-//! into one. The final merge then walks gram space one partition at a time
-//! and hands each list to the segment writer.
+//! into one. In the final merge, workers each merge and encode whole
+//! partitions, and one thread appends them to the segment in gram order.
 //!
 //! Memory: a worker holds its buffer of pairs (and half as much again while
 //! sorting) plus one 4 MiB chunk with its grams, some tens of megabytes,
 //! however large the files. A merge holds one frame per run and the longest
-//! posting list, 4 bytes per file. The list of inputs is held throughout.
+//! posting list, 4 bytes per file. In the final merge every worker does,
+//! and up to two encoded partitions per worker wait to be appended. The
+//! list of inputs is held throughout, and in the final merge where each
+//! partition starts in each run, 8 bytes per partition and run.
 //!
 //! All state lives in a scratch directory the build creates for itself: the runs, a table of file sizes
 //! and hashes, a manifest that gains a line whenever a run is complete, and
@@ -24,7 +27,8 @@
 //! from there. Once the final merge has passed a partition it frees the
 //! space that partition took up in the runs.
 
-use crate::run::{key, key_of, RunReader, RunWriter};
+use crate::run::{self, key, key_of, RunReader, RunWriter};
+use crate::writer::Partition;
 use crate::{
     grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL, PARTITIONS,
     SECTION_SIZES,
@@ -32,13 +36,14 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Mutex;
 use zstd::bulk::Decompressor;
 
@@ -47,7 +52,8 @@ pub struct BuildOptions {
     pub caps: u32,
     /// Build only this part of gram space.
     pub slice: Option<Slice>,
-    /// Scanning threads; by default one per core, at most 8.
+    /// Scanning threads, and merging threads in the final merge; by default
+    /// one per core, at most 8.
     pub workers: usize,
     /// Bytes of (gram, file) pairs a worker buffers before it spills a run.
     /// Sorting them takes half as much again.
@@ -528,6 +534,20 @@ impl Merger {
         }
         current.map_or(Ok(()), |gram| sink(gram, &self.ids))
     }
+
+    /// Moves every reader to `starts` and encodes the partition `key` there,
+    /// which must end at `ends`.
+    fn encode(&mut self, key: u32, files: u64, starts: &[u64], ends: &[u64]) -> Result<Partition> {
+        for (reader, &offset) in self.readers.iter_mut().zip(starts) {
+            reader.seek(offset)?;
+        }
+        let mut encoded = Partition::new(files);
+        self.partition(key, |gram, ids| encoded.push(gram, ids))?;
+        if self.readers.iter().map(|reader| reader.offset).ne(ends.iter().copied()) {
+            return Err(Error::Invalid("runs end a partition where their headers do not"));
+        }
+        Ok(encoded)
+    }
 }
 
 /// Merges the cheapest stretch of neighbouring runs into one, enough of
@@ -604,7 +624,14 @@ impl Checkpoint {
     }
 }
 
+/// A partition to encode, by its place in the merge, and where its lists go.
+type Job = (usize, SyncSender<Result<Partition>>);
+
 /// Merges all runs into the segment and publishes it.
+///
+/// Workers merge and encode whole partitions; this thread hands them out
+/// and appends what comes back in partition order, at most two per worker
+/// ahead of the one it waits for. Checkpoints fall between partitions.
 fn final_merge(
     scratch: &mut Scratch,
     saved: Option<Checkpoint>,
@@ -631,37 +658,77 @@ fn final_merge(
             )
         }
     };
-    let mut merger = Merger::open(scratch, &scratch.runs, &state.offsets)?;
+    let resume_at = state.key;
+    let keys: Vec<_> = keys(options).filter(|&(_, key)| u64::from(key) >= resume_at).collect();
+    // Where each partition starts in each run, and where the runs end.
+    let mut starts = vec![Vec::with_capacity(count); keys.len() + 1];
+    let plain: Vec<u32> = keys.iter().map(|&(_, key)| key).collect();
+    for (run, &offset) in scratch.runs.iter().zip(&state.offsets) {
+        let run_starts = run::partition_starts(&scratch.run_path(run.id), offset, &plain)?;
+        starts.iter_mut().zip(run_starts).for_each(|(starts, start)| starts.push(start));
+    }
+    let mergers: Vec<_> = (0..options.workers)
+        .map(|_| Merger::open(scratch, &scratch.runs, &state.offsets))
+        .collect::<Result<_>>()?;
     let mut freed = vec![0; count];
-    let mut free = |scratch: &mut Scratch, merger: &Merger| {
-        for (at, reader) in merger.readers.iter().enumerate() {
+    let mut free = |scratch: &mut Scratch, offsets: &[u64]| {
+        for (at, &offset) in offsets.iter().enumerate() {
             let path = scratch.run_path(scratch.runs[at].id);
-            if free_prefix(&path, freed[at], reader.offset) {
-                scratch.disk -= reader.offset - freed[at];
-                freed[at] = reader.offset;
+            if free_prefix(&path, freed[at], offset) {
+                scratch.disk -= offset - freed[at];
+                freed[at] = offset;
             }
         }
     };
     scratch.peak = scratch.peak.max(state.peak);
-    free(scratch, &merger);
+    free(scratch, &starts[0]);
 
-    let resume_at = state.key;
-    for (kind, key) in keys(options).filter(|&(_, key)| u64::from(key) >= resume_at) {
-        let written = writer.written();
-        if saved.is_none_or(|saved| written - saved >= CHECKPOINT_BYTES) {
-            saved = Some(written);
-            scratch.peak = scratch.peak.max(scratch.disk + written);
-            state = Checkpoint {
-                key: u64::from(key),
-                peak: scratch.peak,
-                offsets: merger.readers.iter().map(|reader| reader.offset).collect(),
-                writer: writer.checkpoint()?,
-            };
-            state.write(scratch)?;
-            free(scratch, &merger);
+    let file_count = files.len() as u64;
+    let window = 2 * options.workers;
+    let (jobs, queue) = mpsc::sync_channel::<Job>(window);
+    let queue = &Mutex::new(queue);
+    let (keys, starts) = (&keys, &starts);
+    std::thread::scope(|scope| {
+        for mut merger in mergers {
+            scope.spawn(move || loop {
+                // The lock must go before the work starts.
+                let job = queue.lock().unwrap().recv();
+                let Ok((at, done)) = job else {
+                    return;
+                };
+                let key = keys[at].1;
+                let encoded = merger.encode(key, file_count, &starts[at], &starts[at + 1]);
+                // Nobody waits for it if the build has failed.
+                let _ = done.send(encoded);
+            });
         }
-        merger.partition(key, |gram, ids| writer.push(kind, gram, ids))?;
-    }
+        // Dropping `jobs` on the way out, on error too, stops the workers.
+        let mut pending = VecDeque::new();
+        for (at, &(kind, key)) in keys.iter().enumerate() {
+            while pending.len() < window && at + pending.len() < keys.len() {
+                let (done, encoded) = mpsc::sync_channel(1);
+                jobs.send((at + pending.len(), done)).unwrap();
+                pending.push_back(encoded);
+            }
+            let written = writer.written();
+            if saved.is_none_or(|saved| written - saved >= CHECKPOINT_BYTES) {
+                saved = Some(written);
+                scratch.peak = scratch.peak.max(scratch.disk + written);
+                state = Checkpoint {
+                    key: u64::from(key),
+                    peak: scratch.peak,
+                    offsets: starts[at].clone(),
+                    writer: writer.checkpoint()?,
+                };
+                state.write(scratch)?;
+                free(scratch, &starts[at]);
+            }
+            let encoded = pending.pop_front().unwrap().recv().expect("a merge worker died")?;
+            writer.push_partition(kind, encoded)?;
+        }
+        drop(jobs);
+        Ok::<_, Error>(())
+    })?;
     writer.finish(files)
 }
 
