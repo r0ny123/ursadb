@@ -1,11 +1,15 @@
 """Command line handling of ursadb (B24) and ursadb_index (B10)."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 import zmq
+
+from .util import UrsadbTestContext
+from .util import ursadb  # noqa
 
 BUILD = Path(__file__).parent.parent / "build"
 
@@ -106,3 +110,52 @@ def test_index_batches_cover_every_file(tmp_path: Path) -> None:
             (tmp_path / meta["files"]).read_bytes().splitlines()
         )
     assert total == 5
+
+
+def test_ursacli_handles_non_utf8_file_names(ursadb: UrsadbTestContext) -> None:
+    """ursacli parses and prints select replies containing non-UTF-8 names in
+    both plain and JSON output modes."""
+    tmpdir = os.fsencode(str(ursadb.tmpdir()))
+    for name in (b"plain_ok", b"bad\xffname"):
+        with open(tmpdir + b"/" + name, "wb") as f:
+            f.write(b"marker_ursacli_nonutf8")
+    quoted = " ".join(
+        '"' + "".join(f"\\x{b:02x}" for b in tmpdir + b"/" + n) + '"'
+        for n in (b"plain_ok", b"bad\xffname")
+    )
+    ursadb.check_request(f"index {quoted} with [gram3];")
+
+    plain = subprocess.run(
+        [
+            BUILD / "ursacli",
+            "-q",
+            "-c",
+            'select "marker_ursacli_nonutf8";',
+            ursadb.backend,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    lines = sorted(plain.stdout.splitlines())
+    prefix = os.fsdecode(tmpdir) + "/"
+    assert lines == sorted([prefix + "plain_ok", prefix + "bad\\xffname"])
+
+    as_json = subprocess.run(
+        [
+            BUILD / "ursacli",
+            "-q",
+            "-j",
+            "-c",
+            'select "marker_ursacli_nonutf8";',
+            ursadb.backend,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    parsed = json.loads(as_json.stdout)
+    assert sorted(parsed["result"]["files"]) == lines
+    assert len(parsed["result"]["raw_names"]) == 1
