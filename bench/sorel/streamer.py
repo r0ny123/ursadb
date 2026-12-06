@@ -13,7 +13,6 @@ import argparse
 import email.utils
 import fcntl
 import gzip
-import hashlib
 import http.client
 import os
 import random
@@ -46,10 +45,6 @@ class Fatal(Exception):
 
 class Full(Exception):
     """Writing more would pass the disk cap while other downloads hold space."""
-
-
-class Corrupt(Exception):
-    """The decompressed bytes do not hash to the key."""
 
 
 class NoDowngradeRedirect(urllib.request.HTTPRedirectHandler):
@@ -159,7 +154,7 @@ class Stager:
                     raise Fatal(f"{sha}: HTTP {e.code}") from None
                 last = f"HTTP {e.code}"
                 delay = retry_after(e.headers.get("Retry-After"))
-            except (OSError, EOFError, zlib.error, http.client.HTTPException, Corrupt) as e:
+            except (OSError, EOFError, zlib.error, http.client.HTTPException) as e:
                 last = repr(e)
             if attempt + 1 < ATTEMPTS:
                 if delay is None:
@@ -175,20 +170,17 @@ class Stager:
                 self.opener.open(self.base + sha, timeout=TIMEOUT) as resp,
                 open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "wb") as out,
             ):
-                z, h = zlib.decompressobj(), hashlib.sha256()
+                z = zlib.decompressobj()
                 while not z.eof and (chunk := resp.read(CHUNK)):
                     comp += len(chunk)
                     data = z.decompress(chunk, CHUNK)
                     while data:
                         self.take(len(data), raw, sha)
                         raw += len(data)
-                        h.update(data)
                         out.write(data)
                         data = z.decompress(z.unconsumed_tail, CHUNK)
                 if not z.eof:
                     raise EOFError("truncated zlib stream")
-                if h.hexdigest() != sha:
-                    raise Corrupt("sha256 mismatch")
             part.rename(self.dir / sha)
         except BaseException:
             part.unlink(missing_ok=True)
