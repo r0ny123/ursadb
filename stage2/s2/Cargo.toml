@@ -1,0 +1,9 @@
+[package]
+name = "s2"
+description = "Command-line tool for stage-2 index segments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+s2core = { path = "../s2core" }
