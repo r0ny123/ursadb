@@ -1,11 +1,11 @@
 //! `s2`: build, inspect and query stage-2 index segments.
 
 use s2core::{select, Builder, Kind, Query, Segment, CAP_ALL, CAP_SIZE, SECTION_NAMES};
-use serde::Deserialize;
+use serde_json::{json, Value};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -16,13 +16,14 @@ const USAGE: &str = "usage:
   s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
   s2 select [--deadline-ms MS] IR_JSON SEGMENT...
   s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
-  s2 bench [--warmup N] [--iters N] [--cold] [--deadline-ms MS] RULES_JSONL SEGMENT...";
+  s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+
+RULES_JSONL lines are {\"rule\": ANY, \"ir\": IR}; dump-rules prints {\"rule\": ANY, \"ids\": [...]} lines.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Deserialize)]
 struct RuleEntry {
-    rule: String,
+    rule: Value,
     ir: Query,
 }
 
@@ -101,9 +102,13 @@ fn read_rules(path: &str) -> Result<Vec<RuleEntry>> {
         if line.trim().is_empty() {
             continue;
         }
-        let entry: RuleEntry =
-            serde_json::from_str(&line).map_err(|e| format!("line {}: {e}", no + 1))?;
-        rules.push(entry);
+        let parse = || -> Result<RuleEntry> {
+            let mut row: Value = serde_json::from_str(&line)?;
+            let ir = Query::from_value(row.get("ir").ok_or("missing \"ir\"")?)?;
+            let rule = row.get_mut("rule").ok_or("missing \"rule\"")?.take();
+            Ok(RuleEntry { rule, ir })
+        };
+        rules.push(parse().map_err(|e| format!("line {}: {e}", no + 1))?);
     }
     Ok(rules)
 }
@@ -156,30 +161,10 @@ fn cmd_dump_rules(args: &[&str]) -> Result<()> {
         let deadline = deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         let res = select(&refs, &entry.ir, deadline)?;
         if !res.complete {
-            return Err(format!("rule '{}' exceeded deadline", entry.rule).into());
+            return Err(format!("rule {} exceeded deadline", entry.rule).into());
         }
-        let ids: Vec<_> = res.ids.iter().map(u64::to_string).collect();
-        writeln!(out, "{}\t{}", entry.rule, ids.join(" "))?;
+        writeln!(out, "{}", json!({"rule": entry.rule, "ids": res.ids}))?;
     }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn drop_page_cache(paths: &[PathBuf]) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    for path in paths {
-        let file = File::open(path)?;
-        // POSIX_FADV_DONTNEED advises the kernel to evict clean cached pages.
-        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc).into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn drop_page_cache(_paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
@@ -194,7 +179,6 @@ fn percentile_ms(sorted_ns: &[u128], p: usize) -> f64 {
 fn cmd_bench(mut args: &[&str]) -> Result<()> {
     let mut warmup = 1usize;
     let mut iters = 10usize;
-    let mut cold = false;
     let mut deadline_ms = None;
     loop {
         match args {
@@ -204,10 +188,6 @@ fn cmd_bench(mut args: &[&str]) -> Result<()> {
             }
             ["--iters", n, rest @ ..] => {
                 iters = n.parse()?;
-                args = rest;
-            }
-            ["--cold", rest @ ..] => {
-                cold = true;
                 args = rest;
             }
             ["--deadline-ms", ms, rest @ ..] => {
@@ -227,25 +207,13 @@ fn cmd_bench(mut args: &[&str]) -> Result<()> {
     if rules.is_empty() {
         return Err("no rules in input".into());
     }
-    let path_bufs: Vec<PathBuf> = seg_paths.iter().map(PathBuf::from).collect();
-    let warm_segments = if cold { Vec::new() } else { open_segments(seg_paths)? };
-
+    let segments = open_segments(seg_paths)?;
+    let refs: Vec<&Segment> = segments.iter().collect();
     let run_one = |query: &Query| -> Result<(u128, bool)> {
         let deadline = deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        if cold {
-            drop_page_cache(&path_bufs)?;
-            let start = Instant::now();
-            let opened: Vec<Segment> =
-                path_bufs.iter().map(|p| Segment::open(p)).collect::<s2core::Result<_>>()?;
-            let refs: Vec<&Segment> = opened.iter().collect();
-            let res = select(&refs, query, deadline)?;
-            Ok((start.elapsed().as_nanos(), res.complete))
-        } else {
-            let refs: Vec<&Segment> = warm_segments.iter().collect();
-            let start = Instant::now();
-            let res = select(&refs, query, deadline)?;
-            Ok((start.elapsed().as_nanos(), res.complete))
-        }
+        let start = Instant::now();
+        let res = select(&refs, query, deadline)?;
+        Ok((start.elapsed().as_nanos(), res.complete))
     };
 
     for _ in 0..warmup {
@@ -267,11 +235,10 @@ fn cmd_bench(mut args: &[&str]) -> Result<()> {
     }
     timings.sort_unstable();
     println!(
-        "rules={}\titers={}\tsamples={}\tmode={}\tp50_ms={:.3}\tp95_ms={:.3}\tp99_ms={:.3}\tmax_ms={:.3}\tincomplete={}",
+        "rules={}\titers={}\tsamples={}\tp50_ms={:.3}\tp95_ms={:.3}\tp99_ms={:.3}\tmax_ms={:.3}\tincomplete={}",
         rules.len(),
         iters,
         timings.len(),
-        if cold { "cold" } else { "warm" },
         percentile_ms(&timings, 50),
         percentile_ms(&timings, 95),
         percentile_ms(&timings, 99),

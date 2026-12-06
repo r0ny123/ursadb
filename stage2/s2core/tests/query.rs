@@ -1,8 +1,7 @@
-use s2core::{
-    select, Builder, Error, Query, Segment, SizeOp, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4,
-};
+use s2core::{select, Builder, Error, Query, Segment, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
+use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 struct Rng(u64);
@@ -49,6 +48,17 @@ fn reseal(bytes: &mut [u8]) {
     bytes[header_len - 4..header_len].copy_from_slice(&crc.to_le_bytes());
 }
 
+fn q(json: &str) -> Query {
+    Query::from_json(json).unwrap()
+}
+
+fn ids(segments: &[&Segment], json: &str) -> Vec<u64> {
+    let res = select(segments, &q(json), None).unwrap();
+    assert!(res.complete);
+    res.ids
+}
+
+/// The exact per-file model: the grams a file has, as the segment indexes them.
 struct FileModel {
     catalog_id: u64,
     size: u64,
@@ -57,14 +67,16 @@ struct FileModel {
     g3: BTreeSet<u32>,
 }
 
+fn w4_keys(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    data.windows(8)
+        .filter(|w| (0..4).all(|i| w[2 * i + 1] == 0 && (0x20..=0x7e).contains(&w[2 * i])))
+        .map(|w| u32::from_be_bytes([w[0], w[2], w[4], w[6]]))
+}
+
 impl FileModel {
     fn from_bytes(catalog_id: u64, data: &[u8]) -> Self {
         let g4 = data.windows(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect();
-        let w4 = data
-            .windows(8)
-            .filter(|w| (0..4).all(|i| w[2 * i + 1] == 0 && (0x20..=0x7e).contains(&w[2 * i])))
-            .map(|w| u32::from_be_bytes([w[0], w[2], w[4], w[6]]))
-            .collect();
+        let w4 = w4_keys(data).collect();
         let g3 = data.windows(3).map(|w| u32::from_be_bytes([0, w[0], w[1], w[2]])).collect();
         Self { catalog_id, size: data.len() as u64, g4, w4, g3 }
     }
@@ -72,248 +84,157 @@ impl FileModel {
     fn matches(&self, query: &Query) -> bool {
         match query {
             Query::All => true,
-            Query::Filesize { cmp, value } => cmp.accepts(self.size, *value),
-            Query::Literal { bytes, wide: false } => match bytes.len() {
+            Query::Size(ranges) => ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&self.size)),
+            Query::Lit(lit) => match lit.len() {
                 0..=2 => true,
-                3 => self.g3.contains(&u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])),
-                _ => bytes
-                    .windows(4)
-                    .all(|w| self.g4.contains(&u32::from_be_bytes(w.try_into().unwrap()))),
+                3 => self.g3.contains(&u32::from_be_bytes([0, lit[0], lit[1], lit[2]])),
+                _ => {
+                    lit.windows(4)
+                        .all(|w| self.g4.contains(&u32::from_be_bytes(w.try_into().unwrap())))
+                        && w4_keys(lit).all(|key| self.w4.contains(&key))
+                }
             },
-            Query::Literal { bytes, wide: true } => {
-                if bytes.len() < 2 {
-                    return true;
-                }
-                let raw: Vec<u8> = bytes.iter().flat_map(|&b| [b, 0]).collect();
-                if bytes.len() < 4 {
-                    return raw
-                        .windows(4)
-                        .all(|w| self.g4.contains(&u32::from_be_bytes(w.try_into().unwrap())));
-                }
-                let mut covered = vec![false; raw.len() - 3];
-                let mut needed = vec![false; raw.len() - 3];
-                for (i, win) in bytes.windows(4).enumerate() {
-                    if win.iter().all(|&c| (0x20..=0x7e).contains(&c)) {
-                        if !self.w4.contains(&u32::from_be_bytes(win.try_into().unwrap())) {
-                            return false;
-                        }
-                        covered[2 * i..=2 * i + 4].fill(true);
-                    } else {
-                        needed[2 * i..=2 * i + 4].fill(true);
-                    }
-                }
-                raw.windows(4).enumerate().all(|(j, w)| {
-                    !needed[j]
-                        || covered[j]
-                        || self.g4.contains(&u32::from_be_bytes(w.try_into().unwrap()))
-                })
-            }
-            Query::And { args } => args.iter().all(|q| self.matches(q)),
-            Query::Or { args } => args.is_empty() || args.iter().any(|q| self.matches(q)),
-            Query::MinOf { min, args } => {
-                *min == 0
-                    || args.is_empty()
-                    || args.iter().filter(|q| self.matches(q)).count() >= *min
-            }
+            Query::And(args) => args.iter().all(|q| self.matches(q)),
+            Query::Or(args) => args.iter().any(|q| self.matches(q)),
+            Query::Min(min, args) => args.iter().filter(|q| self.matches(q)).count() >= *min,
         }
     }
 }
 
+/// Expected candidates come from mquery's exact per-file model
+/// (tools/coverage/model.py) run on the same files and IR.
 #[test]
-fn g4_exact_grams() {
-    let files = vec![
-        (10, b"abcdefgh".to_vec()),
-        // Has "abcd" and "efgh" separately, missing "bcde"/"cdef"/"defg".
-        (20, b"abcd----efgh".to_vec()),
-        (30, b"abc".to_vec()),
-    ];
+fn golden_translator_ir_matches_exact_model() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden.json");
+    let golden: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    };
+    let files: Vec<(u64, Vec<u8>)> = golden["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i as u64, hex(f.as_str().unwrap())))
+        .collect();
     let (_dir, path) = build_segment(&files, CAP_ALL);
     let seg = Segment::open(&path).unwrap();
-
-    let res = select(&[&seg], &Query::literal(b"abcdef"), None).unwrap();
-    assert!(res.complete);
-    assert_eq!(res.ids, [10]);
-
-    let res = select(&[&seg], &Query::literal(b"abcd"), None).unwrap();
-    assert_eq!(res.ids, [10, 20]);
-
-    // 4+ byte literals must not use g3 when g4 is absent.
-    let (_d2, p2) = build_segment(&files, CAP_G3);
-    let g3_only = Segment::open(&p2).unwrap();
-    let res = select(&[&g3_only], &Query::literal(b"abcd"), None).unwrap();
-    assert_eq!(res.ids, [10, 20, 30]);
+    for case in golden["cases"].as_array().unwrap() {
+        let query = Query::from_value(&case["ir"]).unwrap();
+        let expected: Vec<u64> =
+            case["ids"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+        let res = select(&[&seg], &query, None).unwrap();
+        assert!(res.complete);
+        assert_eq!(res.ids, expected, "{}", case["ir"]);
+    }
 }
 
 #[test]
-fn w4_printable_and_raw_g4_fallback() {
-    let mut odd_wide = vec![0xff];
-    odd_wide.extend(b"wide".iter().flat_map(|&c| [c, 0]));
-    let mixed: Vec<u8> = b"a\xb5cdef".iter().flat_map(|&c| [c, 0]).collect();
-    // Has the 5 g4 windows of "wide" separately, without the contiguous w4 window.
-    let scattered = b"w\0i\0--\0i\0d--i\0d\0--\0d\0e--d\0e\0".to_vec();
-    let short_wide: Vec<u8> = b"xy".iter().flat_map(|&c| [c, 0]).collect();
+fn unknown_or_malformed_ir_is_refused() {
+    for json in [
+        r#"{"lit":"61626364","nocase":true}"#,
+        r#"{"op":"literal","bytes":"61626364"}"#,
+        r#"{"lit":"616"}"#,
+        r#"{"lit":"zz"}"#,
+        r#"{"lit":"+f"}"#,
+        r#"{"lit":97}"#,
+        r#"{"and":[]}"#,
+        r#"{"or":{}}"#,
+        r#"{"min":0,"of":["all"]}"#,
+        r#"{"min":2,"of":["all"]}"#,
+        r#"{"min":1}"#,
+        r#"{"min":1,"of":["all"],"x":1}"#,
+        r#"{"filesize_lt":-1}"#,
+        r#"{"filesize_le":1.5}"#,
+        r#"{"size":[[5,4]]}"#,
+        r#"{"size":[[1]]}"#,
+        r#"{"filesize_gt":1}"#,
+        r#""any""#,
+        r#"{"and":[{"lit":"61626364"},{"xor":1}]}"#,
+        "{}",
+        "[]",
+        "null",
+    ] {
+        assert!(matches!(Query::from_json(json), Err(Error::Query(_))), "{json}");
+    }
+}
 
+#[test]
+fn literal_grams_follow_segment_capabilities() {
     let files =
-        vec![(1, odd_wide), (2, mixed), (3, scattered), (4, short_wide), (5, b"plain".to_vec())];
-    let (_dir, path) = build_segment(&files, CAP_ALL);
-    let seg = Segment::open(&path).unwrap();
+        vec![(10, b"abcdefgh".to_vec()), (20, b"abcd----efgh".to_vec()), (30, b"abc".to_vec())];
+    let wide_scattered =
+        vec![(1, b"h\0e\0l\0l\0o\0".to_vec()), (2, b"h\0e\0l\0X\0l\0l\0o\0".to_vec())];
+    let hello = r#"{"lit":"680065006c006c006f00"}"#;
+    let open = |files: &[(u64, Vec<u8>)], caps| {
+        let (dir, path) = build_segment(files, caps);
+        (dir, Segment::open(&path).unwrap())
+    };
 
-    // Printable wide window uses w4 (rejects scattered g4s).
-    let res = select(&[&seg], &Query::wide(b"wide"), None).unwrap();
-    assert_eq!(res.ids, [1]);
+    let (_d, seg) = open(&files, CAP_ALL);
+    assert_eq!(ids(&[&seg], r#"{"lit":"616263646566"}"#), [10]);
+    assert_eq!(ids(&[&seg], r#"{"lit":"616263"}"#), [10, 20, 30]);
 
-    // Mixed printable + non-printable wide window uses g4 on non-printable + w4 on printable.
-    let res = select(&[&seg], &Query::wide(b"a\xb5cdef"), None).unwrap();
-    assert_eq!(res.ids, [2]);
+    // Without g4 a 4+ byte literal widens; it never falls back to g3.
+    let (_d, seg) = open(&files, CAP_G3);
+    assert_eq!(ids(&[&seg], r#"{"lit":"61626364"}"#), [10, 20, 30]);
 
-    // Non-printable wide window falls back to g4 on raw bytes.
-    let res = select(&[&seg], &Query::wide(b"a\xb5cd"), None).unwrap();
-    assert_eq!(res.ids, [2]);
+    // Without g3 a 3-byte literal widens.
+    let (_d, seg) = open(&files, CAP_G4 | CAP_W4 | CAP_SIZE);
+    assert_eq!(ids(&[&seg], r#"{"lit":"78797a"}"#), [10, 20, 30]);
 
-    // 2-char wide literal (4 raw bytes) uses g4.
-    let res = select(&[&seg], &Query::wide(b"xy"), None).unwrap();
-    assert_eq!(res.ids, [4]);
+    // w4 rejects a file that has every g4 gram but not the wide window.
+    let (_d, seg) = open(&wide_scattered, CAP_ALL);
+    assert_eq!(ids(&[&seg], hello), [1]);
+    let (_d, seg) = open(&wide_scattered, CAP_G4 | CAP_G3 | CAP_SIZE);
+    assert_eq!(ids(&[&seg], hello), [1, 2]);
 
-    // 1-char wide literal (2 raw bytes) widens to all files.
-    let res = select(&[&seg], &Query::wide(b"x"), None).unwrap();
-    assert_eq!(res.ids, [1, 2, 3, 4, 5]);
+    // Without the size column, size bounds widen.
+    let (_d, seg) = open(&files, CAP_ALL & !CAP_SIZE);
+    assert_eq!(ids(&[&seg], r#"{"filesize_lt":1}"#), [10, 20, 30]);
 }
 
 #[test]
-fn g3_short_literals_only() {
-    let files = vec![(100, b"xyz".to_vec()), (200, b"xy".to_vec()), (300, b"wxyz".to_vec())];
-    let (_dir, path) = build_segment(&files, CAP_ALL);
-    let seg = Segment::open(&path).unwrap();
-
-    let res = select(&[&seg], &Query::literal(b"xyz"), None).unwrap();
-    assert_eq!(res.ids, [100, 300]);
-
-    // Shorter than 3 bytes yields no usable gram -> all files.
-    let res = select(&[&seg], &Query::literal(b"xy"), None).unwrap();
-    assert_eq!(res.ids, [100, 200, 300]);
-    let res = select(&[&seg], &Query::literal(b""), None).unwrap();
-    assert_eq!(res.ids, [100, 200, 300]);
-
-    // Without CAP_G3, 3-byte literal widens to all files.
-    let (_d2, p2) = build_segment(&files, CAP_G4 | CAP_W4 | CAP_SIZE);
-    let no_g3 = Segment::open(&p2).unwrap();
-    let res = select(&[&no_g3], &Query::literal(b"xyz"), None).unwrap();
-    assert_eq!(res.ids, [100, 200, 300]);
-}
-
-#[test]
-fn filesize_leaves_and_sound_widening() {
-    let files = vec![
-        (1, Vec::new()),
-        (2, b"abcd".to_vec()),
-        (3, b"abcdef".to_vec()),
-        (4, b"abcdefgh".to_vec()),
-    ];
-    let (_dir, path) = build_segment(&files, CAP_ALL);
-    let seg = Segment::open(&path).unwrap();
-
-    assert_eq!(select(&[&seg], &Query::filesize(SizeOp::Eq, 0), None).unwrap().ids, [1]);
-    assert_eq!(select(&[&seg], &Query::filesize(SizeOp::Lt, 6), None).unwrap().ids, [1, 2]);
-    assert_eq!(select(&[&seg], &Query::filesize(SizeOp::Le, 6), None).unwrap().ids, [1, 2, 3]);
-    assert_eq!(select(&[&seg], &Query::filesize(SizeOp::Gt, 6), None).unwrap().ids, [4]);
-    assert_eq!(select(&[&seg], &Query::filesize(SizeOp::Ge, 6), None).unwrap().ids, [3, 4]);
-    assert!(select(&[&seg], &Query::filesize(SizeOp::Lt, 0), None).unwrap().ids.is_empty());
-
-    let combined = Query::and([
-        Query::literal(b"abcd"),
-        Query::filesize(SizeOp::Ge, 6),
-        Query::filesize(SizeOp::Lt, 8),
-    ]);
-    assert_eq!(select(&[&seg], &combined, None).unwrap().ids, [3]);
-
-    // Empty Or / And / MinOf(0) widen to all files.
-    assert_eq!(select(&[&seg], &Query::or([]), None).unwrap().ids, [1, 2, 3, 4]);
-    assert_eq!(select(&[&seg], &Query::and([]), None).unwrap().ids, [1, 2, 3, 4]);
-    assert_eq!(
-        select(&[&seg], &Query::min_of(0, [Query::literal(b"zzzz")]), None).unwrap().ids,
-        [1, 2, 3, 4]
-    );
-    assert_eq!(select(&[&seg], &Query::min_of(1, []), None).unwrap().ids, [1, 2, 3, 4]);
-
-    // Missing CAP_SIZE widens filesize to all files.
-    let (_d2, p2) = build_segment(&files, CAP_ALL & !CAP_SIZE);
-    let no_size = Segment::open(&p2).unwrap();
-    assert_eq!(
-        select(&[&no_size], &Query::filesize(SizeOp::Lt, 1), None).unwrap().ids,
-        [1, 2, 3, 4]
-    );
-}
-
-#[test]
-fn multi_segment_sorted_deduped_and_json_roundtrip() {
+fn multi_segment_sorted_and_deduped() {
     let (_d1, p1) = build_segment(&[(50, b"alpha1".to_vec()), (10, b"beta1".to_vec())], CAP_ALL);
     let (_d2, p2) = build_segment(&[(30, b"alpha2".to_vec()), (10, b"alpha1".to_vec())], CAP_ALL);
     let s1 = Segment::open(&p1).unwrap();
     let s2 = Segment::open(&p2).unwrap();
-
-    let query = Query::or([
-        Query::and([Query::literal(b"alpha"), Query::filesize(SizeOp::Ge, 6)]),
-        Query::min_of(2, [Query::literal(b"beta"), Query::literal(b"1")]),
-    ]);
-    let json = query.to_json().unwrap();
-    let parsed = Query::from_json(&json).unwrap();
-    assert_eq!(parsed, query);
-
-    let res = select(&[&s1, &s2], &parsed, None).unwrap();
-    assert!(res.complete);
-    assert_eq!(res.ids, [10, 30, 50]);
-
-    assert!(matches!(
-        Query::from_json("{\"op\":\"literal\",\"bytes\":\"abc\"}"),
-        Err(Error::Query(_))
-    ));
-    assert!(matches!(
-        Query::from_json("{\"op\":\"literal\",\"bytes\":\"zz\"}"),
-        Err(Error::Query(_))
-    ));
+    let json = r#"{"or":[{"and":[{"lit":"616c706861"},{"size":[[6,100]]}]},
+        {"min":2,"of":[{"lit":"62657461"},{"lit":"657461"}]}]}"#;
+    assert_eq!(ids(&[&s1, &s2], json), [10, 30, 50]);
 }
 
 fn gen_query(rng: &mut Rng, depth: usize, tokens: &[&[u8]]) -> Query {
     if depth == 0 || rng.next().is_multiple_of(3) {
-        return match rng.next() % 6 {
+        return match rng.next() % 5 {
             0 => Query::All,
-            1 => {
-                let bytes = tokens[rng.next() as usize % tokens.len()];
-                Query::literal(bytes)
-            }
+            1 => Query::Lit(tokens[rng.next() as usize % tokens.len()].to_vec()),
             2 => {
-                let bytes = tokens[rng.next() as usize % tokens.len()];
-                Query::wide(bytes)
+                let len = (rng.next() % 7) as usize;
+                Query::Lit(rng.bytes(len, b"ab\x00\xff"))
             }
             3 => {
-                let len = (rng.next() % 7) as usize;
-                Query::literal(rng.bytes(len, b"ab\x00\xff"))
-            }
-            4 => {
-                let len = (rng.next() % 7) as usize;
-                Query::wide(rng.bytes(len, b"ab \x1f\xb5"))
+                let len = (rng.next() % 6) as usize;
+                Query::Lit(rng.bytes(len, b"ab ").iter().flat_map(|&c| [c, 0]).collect())
             }
             _ => {
-                let cmp = match rng.next() % 5 {
-                    0 => SizeOp::Lt,
-                    1 => SizeOp::Le,
-                    2 => SizeOp::Gt,
-                    3 => SizeOp::Ge,
-                    _ => SizeOp::Eq,
-                };
-                Query::filesize(cmp, rng.next() % 400)
+                let ranges = (0..rng.next() % 3)
+                    .map(|_| {
+                        let lo = rng.next() % 300;
+                        (lo, lo + rng.next() % 200)
+                    })
+                    .collect();
+                Query::Size(ranges)
             }
         };
     }
-    let count = (rng.next() % 4) as usize;
+    let count = 1 + (rng.next() % 3) as usize;
     let args: Vec<Query> = (0..count).map(|_| gen_query(rng, depth - 1, tokens)).collect();
     match rng.next() % 3 {
-        0 => Query::and(args),
-        1 => Query::or(args),
-        _ => {
-            let min = (rng.next() as usize) % (count + 2);
-            Query::min_of(min, args)
-        }
+        0 => Query::And(args),
+        1 => Query::Or(args),
+        _ => Query::Min(1 + rng.next() as usize % count, args),
     }
 }
 
@@ -353,8 +274,9 @@ fn property_matches_bruteforce_gram_model() {
         b"abc",
         b"abcd",
         b"abcde",
-        b"wide",
-        b"text",
+        b"w\0i\0d\0e\0",
+        b"\0w\0i\0d\0e\0",
+        b"t\0e\0x\0t\0",
         b"w\0i\0",
         b"de\x1f\x7f",
         b"missing_gram",
@@ -383,7 +305,7 @@ fn deadline_returns_incomplete() {
     let (_dir, path) = build_segment(&files, CAP_ALL);
     let seg = Segment::open(&path).unwrap();
 
-    let res = select(&[&seg], &Query::literal(b"abcdef"), Some(Instant::now())).unwrap();
+    let res = select(&[&seg], &q(r#"{"lit":"616263646566"}"#), Some(Instant::now())).unwrap();
     assert!(!res.complete);
 }
 
@@ -414,7 +336,7 @@ fn unknown_version_and_required_capability_are_refused() {
     opt_cap[14] |= 1;
     reseal(&mut opt_cap);
     let seg = open_bytes(&opt_cap).unwrap();
-    let res = select(&[&seg], &Query::literal(b"abcdef"), None).unwrap();
+    let res = select(&[&seg], &q(r#"{"lit":"616263646566"}"#), None).unwrap();
     assert!(res.complete);
     assert_eq!(res.ids, [1]);
 }

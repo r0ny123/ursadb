@@ -63,7 +63,7 @@ mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
-pub use query::{select, Query, SelectResult, SizeOp};
+pub use query::{select, Query, SelectResult};
 pub use reader::{Cursor, Section, Segment};
 pub use writer::{FileEntry, SegmentWriter};
 

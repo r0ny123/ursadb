@@ -67,7 +67,9 @@ fn open(path: PathBuf) -> PyResult<PySegment> {
     PySegment::open(path)
 }
 
-/// Selects sorted candidate catalog ids matching `ir` across `segments`.
+/// Selects sorted candidate catalog ids for `ir`, the translator IR as JSON,
+/// across `segments`. Returns `(ids, complete)`; `complete` is false when
+/// `deadline_ms` ran out first, and then `ids` may be missing matches.
 ///
 /// `segments` may contain open `Segment` objects or filesystem paths.
 /// Releases the GIL while opening paths and executing the query.

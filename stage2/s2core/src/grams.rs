@@ -38,7 +38,7 @@ pub fn scan(data: &[u8], mut emit: impl FnMut(Kind, u32)) {
 }
 
 /// The w4 key of an 8-byte window held big-endian (first byte on top), if it has one.
-fn wide4(window: u64) -> Option<u32> {
+pub(crate) fn wide4(window: u64) -> Option<u32> {
     if window & 0x00ff_00ff_00ff_00ff != 0 {
         return None;
     }

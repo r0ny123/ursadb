@@ -1,139 +1,104 @@
-//! Stage-2 query IR, planner and evaluator.
+//! Stage-2 query evaluation over the translator IR.
 //!
-//! Queries are trees of `And`, `Or`, `MinOf`, `Literal`, `Filesize` and `All`.
-//! Literals follow the segment gram rules:
+//! A query is the JSON IR that mquery's YARA-X translator emits:
 //!
-//! * byte literals of 4+ bytes become the conjunction of their `g4` 4-grams;
-//! * wide literals use `w4` on printable-ASCII UTF-16LE windows and fall back
-//!   to `g4` on raw bytes for any other wide window (and for 2-3 byte wide
-//!   literals);
-//! * `g3` is used only for literals shorter than 4 bytes (3 raw bytes);
-//! * any literal or node that yields no usable constraint widens to all files.
+//! * `"all"`: every file;
+//! * `{"lit": HEX}`: the files that may contain these bytes;
+//! * `{"filesize_lt": N}`, `{"filesize_le": N}`, and `{"size": [[LO, HI], ...]}`,
+//!   files whose size is in any of the inclusive ranges;
+//! * `{"and": [...]}`, `{"or": [...]}` and `{"min": K, "of": [...]}`, with at
+//!   least one child and `1 <= K <= children`.
+//!
+//! Any other node, key or value is an error, never ignored.
+//!
+//! A literal of 4 or more bytes needs every g4 gram of it and every w4 gram
+//! (each 8-byte window that is 4 printable UTF-16LE characters, at any
+//! offset). A 3-byte literal needs its g3 gram; a shorter one matches every
+//! file. A gram kind or size column the segment lacks is skipped, which only
+//! widens the result.
 
+use crate::grams::wide4;
 use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::cmp::Ordering;
 use std::time::Instant;
 
-/// Comparison operator for `filesize` leaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SizeOp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-}
+/// Inclusive file size ranges; a file matches if its size is in any of them.
+type Ranges = Vec<(u64, u64)>;
 
-impl SizeOp {
-    /// Returns true when `size` satisfies `size <op> bound`.
-    pub fn accepts(self, size: u64, bound: u64) -> bool {
-        match self {
-            Self::Lt => size < bound,
-            Self::Le => size <= bound,
-            Self::Gt => size > bound,
-            Self::Ge => size >= bound,
-            Self::Eq => size == bound,
-        }
-    }
-}
-
-mod hex_bytes {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            use std::fmt::Write;
-            let _ = write!(out, "{b:02x}");
-        }
-        s.serialize_str(&out)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(d)?;
-        if !s.len().is_multiple_of(2) {
-            return Err(serde::de::Error::custom("hex literal must have even length"));
-        }
-        let mut out = Vec::with_capacity(s.len() / 2);
-        for chunk in s.as_bytes().chunks_exact(2) {
-            let hi = nibble(chunk[0]).ok_or_else(|| serde::de::Error::custom("invalid hex"))?;
-            let lo = nibble(chunk[1]).ok_or_else(|| serde::de::Error::custom("invalid hex"))?;
-            out.push((hi << 4) | lo);
-        }
-        Ok(out)
-    }
-
-    fn nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-}
-
-/// Translator IR for stage-2 candidate selection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+/// A parsed translator IR node.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
     All,
-    Literal {
-        #[serde(with = "hex_bytes")]
-        bytes: Vec<u8>,
-        #[serde(default)]
-        wide: bool,
-    },
-    And {
-        args: Vec<Query>,
-    },
-    Or {
-        args: Vec<Query>,
-    },
-    MinOf {
-        min: usize,
-        args: Vec<Query>,
-    },
-    Filesize {
-        cmp: SizeOp,
-        value: u64,
-    },
+    Lit(Vec<u8>),
+    Size(Ranges),
+    And(Vec<Query>),
+    Or(Vec<Query>),
+    Min(usize, Vec<Query>),
 }
 
 impl Query {
     pub fn from_json(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|err| Error::Query(err.to_string()))
+        let value: Value = serde_json::from_str(json).map_err(|e| Error::Query(e.to_string()))?;
+        Self::from_value(&value)
     }
 
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|err| Error::Query(err.to_string()))
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let bad = || {
+            let mut node = value.to_string();
+            if node.len() > 200 {
+                node.truncate(node.floor_char_boundary(200));
+                node.push_str("...");
+            }
+            Error::Query(format!("unsupported IR node {node}"))
+        };
+        let children = |v: &Value| -> Result<Vec<Query>> {
+            let list = v.as_array().filter(|l| !l.is_empty()).ok_or_else(bad)?;
+            list.iter().map(Self::from_value).collect()
+        };
+        if value.as_str() == Some("all") {
+            return Ok(Self::All);
+        }
+        let node = value.as_object().ok_or_else(bad)?;
+        let mut keys: Vec<&str> = node.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let num = |key: &str| node[key].as_u64().ok_or_else(bad);
+        match keys[..] {
+            ["lit"] => node["lit"].as_str().and_then(parse_hex).map(Self::Lit).ok_or_else(bad),
+            ["filesize_lt"] => Ok(Self::Size(
+                num("filesize_lt")?.checked_sub(1).map(|n| (0, n)).into_iter().collect(),
+            )),
+            ["filesize_le"] => Ok(Self::Size(vec![(0, num("filesize_le")?)])),
+            ["size"] => {
+                let ranges = node["size"].as_array().ok_or_else(bad)?;
+                let range = |r: &Value| match r.as_array().map(Vec::as_slice) {
+                    Some([lo, hi]) => match (lo.as_u64(), hi.as_u64()) {
+                        (Some(lo), Some(hi)) if lo <= hi => Some((lo, hi)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                ranges.iter().map(range).collect::<Option<_>>().map(Self::Size).ok_or_else(bad)
+            }
+            ["and"] => Ok(Self::And(children(&node["and"])?)),
+            ["or"] => Ok(Self::Or(children(&node["or"])?)),
+            ["min", "of"] => {
+                let args = children(&node["of"])?;
+                match usize::try_from(num("min")?) {
+                    Ok(k) if (1..=args.len()).contains(&k) => Ok(Self::Min(k, args)),
+                    _ => Err(bad()),
+                }
+            }
+            _ => Err(bad()),
+        }
     }
+}
 
-    pub fn literal(bytes: impl Into<Vec<u8>>) -> Self {
-        Self::Literal { bytes: bytes.into(), wide: false }
+fn parse_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
     }
-
-    pub fn wide(bytes: impl Into<Vec<u8>>) -> Self {
-        Self::Literal { bytes: bytes.into(), wide: true }
-    }
-
-    pub fn and(args: impl Into<Vec<Query>>) -> Self {
-        Self::And { args: args.into() }
-    }
-
-    pub fn or(args: impl Into<Vec<Query>>) -> Self {
-        Self::Or { args: args.into() }
-    }
-
-    pub fn min_of(min: usize, args: impl Into<Vec<Query>>) -> Self {
-        Self::MinOf { min, args: args.into() }
-    }
-
-    pub fn filesize(cmp: SizeOp, value: u64) -> Self {
-        Self::Filesize { cmp, value }
-    }
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok()).collect()
 }
 
 /// Result of querying one or more segments.
@@ -236,58 +201,26 @@ enum Plan {
     All,
     Empty,
     Grams(Vec<(Kind, u32)>),
-    Filesize(SizeOp, u64),
-    And { grams: Vec<(Kind, u32)>, children: Vec<Plan>, sizes: Vec<(SizeOp, u64)> },
+    Size(Ranges),
+    And { grams: Vec<(Kind, u32)>, children: Vec<Plan>, sizes: Vec<Ranges> },
     Or(Vec<Plan>),
-    MinOf { min: usize, args: Vec<Plan> },
+    Min(usize, Vec<Plan>),
 }
 
-fn push_raw_g4(raw: &[u8], out: &mut Vec<(Kind, u32)>) {
-    out.extend(raw.windows(4).map(|w| (Kind::G4, u32::from_be_bytes(w.try_into().unwrap()))));
-}
-
-fn literal_grams(bytes: &[u8], wide: bool, caps: u32) -> Vec<(Kind, u32)> {
+fn literal_grams(lit: &[u8], caps: u32) -> Vec<(Kind, u32)> {
     let mut grams = Vec::new();
-    if !wide {
-        match bytes.len() {
-            0..=2 => {}
-            3 => {
-                if caps & CAP_G3 != 0 {
-                    grams.push((Kind::G3, u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])));
-                }
-            }
-            _ => {
-                if caps & CAP_G4 != 0 {
-                    push_raw_g4(bytes, &mut grams);
-                }
-            }
-        }
-    } else if bytes.len() >= 2 {
-        let raw: Vec<u8> = bytes.iter().flat_map(|&b| [b, 0]).collect();
-        if bytes.len() < 4 {
-            if caps & CAP_G4 != 0 {
-                push_raw_g4(&raw, &mut grams);
-            }
-        } else {
-            let slots = raw.len() - 3;
-            let mut covered = vec![false; slots];
-            let mut needed = vec![false; slots];
-            for (i, win) in bytes.windows(4).enumerate() {
-                if caps & CAP_W4 != 0 && win.iter().all(|&c| (0x20..=0x7e).contains(&c)) {
-                    grams.push((Kind::W4, u32::from_be_bytes(win.try_into().unwrap())));
-                    covered[2 * i..=2 * i + 4].fill(true);
-                } else {
-                    needed[2 * i..=2 * i + 4].fill(true);
-                }
-            }
-            if caps & CAP_G4 != 0 {
-                for (j, w) in raw.windows(4).enumerate() {
-                    if needed[j] && !covered[j] {
-                        grams.push((Kind::G4, u32::from_be_bytes(w.try_into().unwrap())));
-                    }
-                }
-            }
-        }
+    if lit.len() == 3 && caps & CAP_G3 != 0 {
+        grams.push((Kind::G3, u32::from_be_bytes([0, lit[0], lit[1], lit[2]])));
+    }
+    if caps & CAP_G4 != 0 {
+        grams.extend(lit.windows(4).map(|w| (Kind::G4, u32::from_be_bytes(w.try_into().unwrap()))));
+    }
+    if caps & CAP_W4 != 0 {
+        grams.extend(
+            lit.windows(8)
+                .filter_map(|w| wide4(u64::from_be_bytes(w.try_into().unwrap())))
+                .map(|key| (Kind::W4, key)),
+        );
     }
     grams.sort_unstable();
     grams.dedup();
@@ -297,59 +230,52 @@ fn literal_grams(bytes: &[u8], wide: bool, caps: u32) -> Vec<(Kind, u32)> {
 fn compile(query: &Query, caps: u32) -> Plan {
     match query {
         Query::All => Plan::All,
-        Query::Literal { bytes, wide } => {
-            let grams = literal_grams(bytes, *wide, caps);
+        Query::Lit(lit) => {
+            let grams = literal_grams(lit, caps);
             if grams.is_empty() {
                 Plan::All
             } else {
                 Plan::Grams(grams)
             }
         }
-        Query::Filesize { cmp, value } => {
-            if caps & CAP_SIZE == 0 {
-                return Plan::All;
-            }
-            match (*cmp, *value) {
-                (SizeOp::Ge, 0) => Plan::All,
-                (SizeOp::Lt, 0) => Plan::Empty,
-                _ => Plan::Filesize(*cmp, *value),
-            }
-        }
-        Query::And { args } => compile_and(args.iter().map(|q| compile(q, caps))),
-        Query::Or { args } => {
-            if args.is_empty() {
-                return Plan::All;
-            }
-            compile_or(args.iter().map(|q| compile(q, caps)))
-        }
-        Query::MinOf { min, args } => {
-            if *min == 0 || args.is_empty() {
-                return Plan::All;
-            }
-            let mut needed = *min;
-            let mut kept = Vec::with_capacity(args.len());
-            for child in args {
-                match compile(child, caps) {
-                    Plan::All => {
-                        needed = needed.saturating_sub(1);
-                        if needed == 0 {
-                            return Plan::All;
-                        }
-                    }
-                    Plan::Empty => {}
-                    other => kept.push(other),
-                }
-            }
-            if needed > kept.len() {
+        Query::Size(ranges) => {
+            if caps & CAP_SIZE == 0 || ranges.contains(&(0, u64::MAX)) {
+                Plan::All
+            } else if ranges.is_empty() {
                 Plan::Empty
-            } else if needed == kept.len() {
-                compile_and(kept)
-            } else if needed == 1 {
-                compile_or(kept)
             } else {
-                Plan::MinOf { min: needed, args: kept }
+                Plan::Size(ranges.clone())
             }
         }
+        Query::And(args) => compile_and(args.iter().map(|q| compile(q, caps))),
+        Query::Or(args) => compile_or(args.iter().map(|q| compile(q, caps))),
+        Query::Min(min, args) => compile_min(*min, args.iter().map(|q| compile(q, caps))),
+    }
+}
+
+/// At least `min` of `plans`: children that match every file count as met,
+/// children that match none are dropped, and the degenerate cases become
+/// `And`/`Or`/`All`/`Empty`.
+fn compile_min(min: usize, plans: impl IntoIterator<Item = Plan>) -> Plan {
+    let mut needed = min;
+    let mut kept = Vec::new();
+    for plan in plans {
+        match plan {
+            Plan::All => needed = needed.saturating_sub(1),
+            Plan::Empty => {}
+            other => kept.push(other),
+        }
+    }
+    if needed == 0 {
+        Plan::All
+    } else if needed > kept.len() {
+        Plan::Empty
+    } else if needed == kept.len() {
+        compile_and(kept)
+    } else if needed == 1 {
+        compile_or(kept)
+    } else {
+        Plan::Min(needed, kept)
     }
 }
 
@@ -364,25 +290,25 @@ fn compile_and(plans: impl IntoIterator<Item = Plan>) -> Plan {
             Plan::Empty => return Plan::Empty,
             Plan::All => {}
             Plan::Grams(g) => grams.extend(g),
-            Plan::Filesize(op, v) => sizes.push((op, v)),
+            Plan::Size(r) => sizes.push(r),
             Plan::And { grams: g, children: c, sizes: s } => {
                 grams.extend(g);
                 sizes.extend(s);
                 stack.extend(c.into_iter().rev());
             }
-            other @ (Plan::Or(_) | Plan::MinOf { .. }) => children.push(other),
+            other @ (Plan::Or(_) | Plan::Min(..)) => children.push(other),
         }
     }
     grams.sort_unstable();
     grams.dedup();
-    sizes.sort_unstable_by_key(|&(op, v)| (op as u8, v));
+    sizes.sort_unstable();
     sizes.dedup();
     if grams.is_empty() && children.is_empty() && sizes.is_empty() {
         Plan::All
     } else if children.is_empty() && sizes.is_empty() {
         Plan::Grams(grams)
     } else if grams.is_empty() && children.is_empty() && sizes.len() == 1 {
-        Plan::Filesize(sizes[0].0, sizes[0].1)
+        Plan::Size(sizes.pop().unwrap())
     } else {
         Plan::And { grams, children, sizes }
     }
@@ -434,12 +360,12 @@ fn eval_plan(
         Plan::All => Ok(MatchSet::All),
         Plan::Empty => Ok(MatchSet::Empty),
         Plan::Grams(grams) => eval_grams(segment, grams, deadline, scratch),
-        Plan::Filesize(op, value) => eval_filesize(segment, &[(*op, *value)], deadline),
+        Plan::Size(ranges) => eval_filesize(segment, std::slice::from_ref(ranges), deadline),
         Plan::And { grams, children, sizes } => {
             eval_and(segment, grams, children, sizes, deadline, scratch)
         }
         Plan::Or(children) => eval_or(segment, children, deadline, scratch),
-        Plan::MinOf { min, args } => eval_min_of(segment, *min, args, deadline, scratch),
+        Plan::Min(min, args) => eval_min(segment, *min, args, deadline, scratch),
     }
 }
 
@@ -487,18 +413,19 @@ fn eval_grams(
     Ok(MatchSet::from_vec(acc))
 }
 
-fn eval_filesize(
-    segment: &Segment,
-    sizes: &[(SizeOp, u64)],
-    deadline: Deadline,
-) -> EvalResult<MatchSet> {
+/// True when `size` is in some range of every entry of `sizes`.
+fn size_ok(sizes: &[Ranges], size: u64) -> bool {
+    sizes.iter().all(|ranges| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&size)))
+}
+
+fn eval_filesize(segment: &Segment, sizes: &[Ranges], deadline: Deadline) -> EvalResult<MatchSet> {
     let mut ids = Vec::new();
     for id in 0..segment.file_count() {
         if id & 4095 == 0 {
             deadline.check()?;
         }
         let size = segment.size(id)?;
-        if sizes.iter().all(|&(op, bound)| op.accepts(size, bound)) {
+        if size_ok(sizes, size) {
             ids.push(id);
         }
     }
@@ -509,7 +436,7 @@ fn eval_and(
     segment: &Segment,
     grams: &[(Kind, u32)],
     children: &[Plan],
-    sizes: &[(SizeOp, u64)],
+    sizes: &[Ranges],
     deadline: Deadline,
     scratch: &mut Vec<u32>,
 ) -> EvalResult<MatchSet> {
@@ -558,7 +485,7 @@ fn eval_and(
                 }
                 let id = ids[read];
                 let size = segment.size(id)?;
-                if sizes.iter().all(|&(op, bound)| op.accepts(size, bound)) {
+                if size_ok(sizes, size) {
                     ids[write] = id;
                     write += 1;
                 }
@@ -586,7 +513,9 @@ fn eval_or(
     Ok(MatchSet::from_vec(union_lists(lists, deadline)?))
 }
 
-fn eval_min_of(
+/// Files in at least `min` of `children`. `compile_min` has already folded
+/// the degenerate cases; this only counts.
+fn eval_min(
     segment: &Segment,
     min: usize,
     children: &[Plan],
@@ -594,53 +523,26 @@ fn eval_min_of(
     scratch: &mut Vec<u32>,
 ) -> EvalResult<MatchSet> {
     let mut needed = min;
-    let mut remaining = children.len();
     let mut lists = Vec::new();
-    for child in children {
-        if needed > remaining + lists.len() {
+    for (i, child) in children.iter().enumerate() {
+        if needed > lists.len() + (children.len() - i) {
             return Ok(MatchSet::Empty);
         }
         match eval_plan(segment, child, deadline, scratch)? {
             MatchSet::All => {
                 needed -= 1;
-                remaining -= 1;
                 if needed == 0 {
                     return Ok(MatchSet::All);
                 }
             }
-            MatchSet::Empty => {
-                remaining -= 1;
-            }
-            MatchSet::Ids(ids) => {
-                remaining -= 1;
-                lists.push(ids);
-            }
+            MatchSet::Empty => {}
+            MatchSet::Ids(ids) => lists.push(ids),
         }
     }
     if needed > lists.len() {
         return Ok(MatchSet::Empty);
     }
-    if needed == lists.len() {
-        lists.sort_unstable_by_key(Vec::len);
-        let mut iter = lists.into_iter();
-        let mut acc = iter.next().unwrap();
-        for other in iter {
-            if acc.is_empty() {
-                return Ok(MatchSet::Empty);
-            }
-            deadline.check()?;
-            intersect_in_place(&mut acc, &other);
-        }
-        return Ok(MatchSet::from_vec(acc));
-    }
-    if needed == 1 {
-        return Ok(MatchSet::from_vec(union_lists(lists, deadline)?));
-    }
-    let total: usize = lists.iter().map(Vec::len).sum();
-    let mut all = Vec::with_capacity(total);
-    for list in lists {
-        all.extend(list);
-    }
+    let mut all: Vec<u32> = lists.into_iter().flatten().collect();
     deadline.check()?;
     all.sort_unstable();
     deadline.check()?;
