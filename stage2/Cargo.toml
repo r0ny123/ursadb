@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["s2core", "s2"]
+members = ["s2core", "s2", "s2py"]
 
 [workspace.package]
 version = "0.1.0"

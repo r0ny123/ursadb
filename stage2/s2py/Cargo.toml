@@ -1,0 +1,14 @@
+[package]
+name = "s2py"
+description = "Python bindings for stage-2 index segments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "s2py"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module"] }
+s2core = { path = "../s2core" }

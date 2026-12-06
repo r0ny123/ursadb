@@ -57,11 +57,13 @@ mod codec;
 pub mod grams;
 
 mod build;
+pub mod query;
 mod reader;
 mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
+pub use query::{select, Query, SelectResult, SizeOp};
 pub use reader::{Cursor, Section, Segment};
 pub use writer::{FileEntry, SegmentWriter};
 
@@ -166,6 +168,8 @@ pub enum Error {
     Corrupt(&'static str),
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    #[error("invalid query: {0}")]
+    Query(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
