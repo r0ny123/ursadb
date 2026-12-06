@@ -7,9 +7,12 @@ use crate::{
     CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN,
     SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
 };
-use memmap2::Mmap;
+use memmap2::{Mmap, UncheckedAdvice};
 use std::fs::File;
 use std::path::Path;
+
+/// A long sequential read releases its mapped pages each time it has got this far.
+pub(crate) const RELEASE_BYTES: usize = 16 << 20;
 
 /// One section-table entry.
 #[derive(Clone, Copy, Debug)]
@@ -247,9 +250,12 @@ impl Segment {
     /// [`cursor`](Self::cursor) cannot disagree. Run it before publishing.
     pub fn verify(&self) -> Result<()> {
         for section in &self.table {
-            if crc32c::crc32c(&self.map[section.offset..section.offset + section.len])
-                != section.crc
-            {
+            let mut crc = 0;
+            for chunk in self.map[section.offset..][..section.len].chunks(RELEASE_BYTES) {
+                crc = crc32c::crc32c_append(crc, chunk);
+                self.release();
+            }
+            if crc != section.crc {
                 let name = SECTION_NAMES.get(section.id as usize);
                 return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
             }
@@ -261,8 +267,13 @@ impl Segment {
             let mut expect = Expect { data: dir, pos: 0 };
             let mut directory = Directory::new();
             let mut previous = None;
+            let mut released = 0;
             loop {
                 let pos = cursor.pos;
+                if pos - released >= RELEASE_BYTES {
+                    released = pos;
+                    self.release();
+                }
                 let Some((gram, list)) = cursor.next()? else {
                     break;
                 };
@@ -287,6 +298,14 @@ impl Segment {
             }
         }
         Ok(())
+    }
+
+    /// Hands the pages of the mapping back to the system, to be read from
+    /// the file again when they are next needed. A long sequential read calls
+    /// this now and then so that it does not hold the whole segment in memory.
+    pub(crate) fn release(&self) {
+        // SAFETY: the mapping is of a file and read-only, so this loses nothing.
+        let _ = unsafe { self.map.unchecked_advise(UncheckedAdvice::DontNeed) };
     }
 
     pub fn capabilities(&self) -> u32 {

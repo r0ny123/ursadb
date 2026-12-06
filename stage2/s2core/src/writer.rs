@@ -227,7 +227,7 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// The unpublished segment and the spool of a resumable writer.
-fn part_paths(dir: &Path) -> [PathBuf; 2] {
+pub(crate) fn part_paths(dir: &Path) -> [PathBuf; 2] {
     ["segment.part", "spool.part"].map(|name| dir.join(name))
 }
 

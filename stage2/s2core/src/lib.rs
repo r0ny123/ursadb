@@ -64,6 +64,7 @@ mod codec;
 pub mod grams;
 
 mod build;
+mod compact;
 mod parallel;
 mod reader;
 mod run;
@@ -71,6 +72,7 @@ mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
+pub use compact::compact;
 pub use parallel::{build, BuildOptions, BuildStats};
 pub use reader::{Cursor, Section, Segment};
 pub use writer::{FileEntry, SegmentWriter};

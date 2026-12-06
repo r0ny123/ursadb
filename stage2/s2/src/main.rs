@@ -19,6 +19,9 @@ const USAGE: &str = "usage:
       --scratch DIR             where the build makes its working directory;
                                 same filesystem as SEGMENT (default: beside it)
       --reference               use the in-memory reference builder
+  s2 compact SEGMENT INPUT... [--scratch DIR]
+      Merges the INPUT segments into SEGMENT, their files in the order given.
+      An interrupted compaction starts over when the command is run again.
   s2 info SEGMENT
   s2 verify SEGMENT
   s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]";
@@ -40,6 +43,11 @@ fn take_options<'a>(args: &mut Vec<&'a str>) -> Result<HashMap<&'a str, &'a str>
     Ok(options)
 }
 
+/// The directory `path` is in.
+fn beside(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
 fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Result<()> {
     let mut inputs = Vec::new();
     for line in std::fs::read_to_string(manifest)?.lines() {
@@ -55,8 +63,7 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
         options.run_bytes = mib.parse::<usize>()? << 20;
     }
     let reference = flags.remove("--reference").is_some();
-    let beside = Path::new(segment).parent().filter(|parent| !parent.as_os_str().is_empty());
-    let scratch = flags.remove("--scratch").map_or(beside.unwrap_or(Path::new(".")), Path::new);
+    let scratch = flags.remove("--scratch").map_or(beside(Path::new(segment)), Path::new);
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
@@ -85,6 +92,16 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
         stats.peak_scratch,
         times(stats.peak_scratch)
     );
+    Ok(())
+}
+
+fn compact(output: &str, inputs: &[&str], scratch: Option<&str>) -> Result<()> {
+    let open = |path: &&str| Segment::open(Path::new(path)).map_err(|e| format!("{path}: {e}"));
+    let inputs = inputs.iter().map(open).collect::<std::result::Result<Vec<_>, _>>()?;
+    let output = Path::new(output);
+    s2core::compact(output, scratch.map_or(beside(output), Path::new), &inputs)?;
+    println!("files\t{}", inputs.iter().map(|input| u64::from(input.file_count())).sum::<u64>());
+    println!("segment bytes\t{}", std::fs::metadata(output)?.len());
     Ok(())
 }
 
@@ -137,9 +154,16 @@ fn dump_postings(segment: &Segment, kind: &str, gram: Option<&str>) -> Result<()
 }
 
 fn run(mut args: Vec<&str>) -> Result<()> {
-    let flags = take_options(&mut args)?;
+    let mut flags = take_options(&mut args)?;
     match args[..] {
         ["build", segment, manifest] => build(segment, manifest, flags),
+        ["compact", output, ref inputs @ ..] if !inputs.is_empty() => {
+            let scratch = flags.remove("--scratch");
+            if !flags.is_empty() {
+                return Err(USAGE.into());
+            }
+            compact(output, inputs, scratch)
+        }
         _ if !flags.is_empty() => Err(USAGE.into()),
         ["info", segment] => info(&Segment::open(Path::new(segment))?),
         ["verify", segment] => Ok(Segment::open(Path::new(segment))?.verify()?),
