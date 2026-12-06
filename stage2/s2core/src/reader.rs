@@ -60,8 +60,8 @@ fn block_words(dir: &[u8], block: usize) -> Result<impl Iterator<Item = (usize, 
     let words = slice(dir, block + BLOCK_HEADER_LEN, 8 * nonempty.count_ones() as usize)?;
     Ok((0..64)
         .filter(move |i| nonempty >> i & 1 != 0)
-        .zip(words.chunks_exact(8))
-        .map(|(i, word)| (i, u64::from_le_bytes(word.try_into().unwrap()))))
+        .zip(words.as_chunks::<8>().0)
+        .map(|(i, &word)| (i, u64::from_le_bytes(word))))
 }
 
 /// The posting offset stored for `slot` in the block at `block`, if any.

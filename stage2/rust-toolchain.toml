@@ -1,0 +1,4 @@
+# Pinned so that new clippy lints arrive when we choose, not when CI updates.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
