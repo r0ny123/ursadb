@@ -10,13 +10,19 @@
 //! thus covers a contiguous range of file ids, and the list of a gram over
 //! several runs is their lists put end to end. While there are more
 //! runs than one merge may read, the cheapest group of neighbours is merged
-//! into one. The final merge then walks gram space one partition at a time
-//! and hands each list to the segment writer.
+//! into one. In the final merge, workers each merge and encode whole
+//! partitions, and one thread appends them to the segment in gram order.
 //!
 //! Memory: a worker holds its buffer of pairs (and half as much again while
 //! sorting) plus one 4 MiB chunk with its grams, some tens of megabytes,
 //! however large the files. A merge holds one frame per run and the longest
-//! posting list, 4 bytes per file. The list of inputs is held throughout.
+//! posting list, 4 bytes per file. In the final merge every worker does,
+//! a frame being 128 KiB, and the encoded partitions in flight are kept to
+//! about half of what the workers' buffers took while scanning (`workers *
+//! run_bytes / 2`), or to one partition if that alone is larger. The list
+//! of inputs is held throughout, and in the final merge where each
+//! partition starts in each run, 8 bytes per partition and run. Runs are
+//! opened once each, however many workers read them.
 //!
 //! All state lives in a scratch directory the build creates for itself: the runs, a table of file sizes
 //! and hashes, a manifest that gains a line whenever a run is complete, and
@@ -24,7 +30,8 @@
 //! from there. Once the final merge has passed a partition it frees the
 //! space that partition took up in the runs.
 
-use crate::run::{key, key_of, RunReader, RunWriter};
+use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
+use crate::writer::Partition;
 use crate::{
     beside, grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
     PARTITIONS, SECTION_SIZES,
@@ -32,22 +39,24 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use zstd::bulk::Decompressor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 
 pub struct BuildOptions {
     /// What to index: `CAP_*` bits.
     pub caps: u32,
     /// Build only this part of gram space.
     pub slice: Option<Slice>,
-    /// Scanning threads; by default one per core, at most 8.
+    /// Scanning threads, and merging threads in the final merge; by default
+    /// one per core, at most 8.
     pub workers: usize,
     /// Bytes of (gram, file) pairs a worker buffers before it spills a run.
     /// Sorting them takes half as much again.
@@ -486,20 +495,22 @@ fn keys(options: &BuildOptions) -> impl Iterator<Item = (Kind, u32)> + '_ {
 /// Reads several runs, in file order, as one.
 struct Merger {
     readers: Vec<RunReader>,
-    zstd: Decompressor<'static>,
+    unpack: Unpacker,
     /// The next gram of each reader that has one in the current partition.
     heap: BinaryHeap<Reverse<(u32, usize)>>,
     ids: Vec<u32>,
 }
 
 impl Merger {
-    fn open(scratch: &Scratch, runs: &[Run], offsets: &[u64]) -> Result<Self> {
-        let readers = runs.iter().zip(offsets).map(|(run, &offset)| {
-            RunReader::open(&scratch.run_path(run.id), run.files.start, offset)
-        });
+    /// Reads `runs`, whose files are `files`, from `offsets` on.
+    fn new(files: &[Arc<File>], runs: &[Run], offsets: &[u64]) -> Result<Self> {
+        let readers =
+            files.iter().zip(runs).zip(offsets).map(|((file, run), &offset)| {
+                RunReader::new(file.clone(), run.files.start, offset)
+            });
         Ok(Self {
             readers: readers.collect::<io::Result<_>>()?,
-            zstd: Decompressor::new()?,
+            unpack: Unpacker::new()?,
             heap: BinaryHeap::new(),
             ids: Vec::new(),
         })
@@ -513,7 +524,7 @@ impl Merger {
     ) -> Result<()> {
         for (at, reader) in self.readers.iter_mut().enumerate() {
             reader.enter(key)?;
-            self.heap.extend(reader.next_gram(&mut self.zstd)?.map(|gram| Reverse((gram, at))));
+            self.heap.extend(reader.next_gram(&mut self.unpack)?.map(|gram| Reverse((gram, at))));
         }
         let mut current = None;
         while let Some(mut top) = self.heap.peek_mut() {
@@ -526,7 +537,7 @@ impl Merger {
             }
             // Readers come up in file order, so the ids stay ascending.
             let (reader, had) = (&mut self.readers[at], self.ids.len());
-            reader.ids(&mut self.zstd, &mut self.ids)?;
+            reader.ids(&mut self.unpack, &mut self.ids)?;
             // A file cut across two runs is in both.
             if had > 0 && self.ids[had] <= self.ids[had - 1] {
                 if self.ids[had] < self.ids[had - 1] {
@@ -534,13 +545,31 @@ impl Merger {
                 }
                 self.ids.remove(had);
             }
-            match reader.next_gram(&mut self.zstd)? {
+            match reader.next_gram(&mut self.unpack)? {
                 Some(gram) => *top = Reverse((gram, at)),
                 None => drop(PeekMut::pop(top)),
             }
         }
         current.map_or(Ok(()), |gram| sink(gram, &self.ids))
     }
+
+    /// Moves every reader to `starts` and encodes the partition `key` there,
+    /// which must end at `ends`.
+    fn encode(&mut self, key: u32, files: u64, starts: &[u64], ends: &[u64]) -> Result<Partition> {
+        for ((reader, &start), &end) in self.readers.iter_mut().zip(starts).zip(ends) {
+            reader.seek(start, Some(end))?;
+        }
+        let mut encoded = Partition::new(files);
+        self.partition(key, |gram, ids| encoded.push(gram, ids))?;
+        if self.readers.iter().map(|reader| reader.offset).ne(ends.iter().copied()) {
+            return Err(Error::Invalid("runs end a partition where their headers do not"));
+        }
+        Ok(encoded)
+    }
+}
+
+fn open_runs(scratch: &Scratch, runs: &[Run]) -> io::Result<Vec<Arc<File>>> {
+    runs.iter().map(|run| Ok(Arc::new(File::open(scratch.run_path(run.id))?))).collect()
 }
 
 /// Merges the cheapest stretch of neighbouring runs into one, enough of
@@ -552,7 +581,7 @@ fn merge_pass(scratch: &mut Scratch, options: &BuildOptions) -> Result<()> {
         scratch.runs.windows(count).enumerate().min_by_key(|(_, runs)| cost(runs)).unwrap();
     let runs = &scratch.runs[at..at + count];
     let files = runs[0].files.start..runs[count - 1].files.end;
-    let mut merger = Merger::open(scratch, runs, &vec![0; count])?;
+    let mut merger = Merger::new(&open_runs(scratch, runs)?, runs, &vec![0; count])?;
     let replaces = Some((runs[0].id, count));
     let id = scratch.new_id();
     let tmp = scratch.dir.join(format!("{id}.tmp"));
@@ -617,7 +646,21 @@ impl Checkpoint {
     }
 }
 
+/// A partition to encode, by its place in the merge, and where it goes.
+type Job = (usize, SyncSender<Partition>);
+
+/// A guess at the memory an encoded partition takes for each byte it takes
+/// in the runs: it comes out at about 1.6 times as large, in vectors that
+/// may be up to half empty.
+const ENCODED_PER_RUN_BYTE: u64 = 4;
+
 /// Merges all runs into the segment and publishes it.
+///
+/// Workers merge and encode whole partitions; this thread hands them out
+/// and appends what comes back in partition order. At most two partitions
+/// per worker are in flight, and beyond the one appended next only as many
+/// as are thought to fit in half of what the workers' buffers took while
+/// scanning. Checkpoints fall between partitions.
 fn final_merge(
     scratch: &mut Scratch,
     saved: Option<Checkpoint>,
@@ -644,37 +687,118 @@ fn final_merge(
             )
         }
     };
-    let mut merger = Merger::open(scratch, &scratch.runs, &state.offsets)?;
+    let resume_at = state.key;
+    let keys: Vec<_> = keys(options).filter(|&(_, key)| u64::from(key) >= resume_at).collect();
+    // One descriptor per run, shared by the workers.
+    let run_files = open_runs(scratch, &scratch.runs)?;
+    // Where each partition starts in each run, and where the runs end:
+    // `count` offsets per partition, and as many after the last.
+    let mut starts = vec![0; (keys.len() + 1) * count];
+    let plain: Vec<u32> = keys.iter().map(|&(_, key)| key).collect();
+    for (at, (file, &offset)) in run_files.iter().zip(&state.offsets).enumerate() {
+        let run_starts = run::partition_starts(file, offset, &plain)?;
+        starts
+            .iter_mut()
+            .skip(at)
+            .step_by(count)
+            .zip(run_starts)
+            .for_each(|(to, start)| *to = start);
+    }
+    let starts = |at: usize| &starts[at * count..(at + 1) * count];
+    let mergers: Vec<_> = (0..options.workers)
+        .map(|_| Merger::new(&run_files, &scratch.runs, &state.offsets))
+        .collect::<Result<_>>()?;
     let mut freed = vec![0; count];
-    let mut free = |scratch: &mut Scratch, merger: &Merger| {
-        for (at, reader) in merger.readers.iter().enumerate() {
+    let mut free = |scratch: &mut Scratch, offsets: &[u64]| {
+        for (at, &offset) in offsets.iter().enumerate() {
             let path = scratch.run_path(scratch.runs[at].id);
-            if free_prefix(&path, freed[at], reader.offset) {
-                scratch.disk -= reader.offset - freed[at];
-                freed[at] = reader.offset;
+            if free_prefix(&path, freed[at], offset) {
+                scratch.disk -= offset - freed[at];
+                freed[at] = offset;
             }
         }
     };
     scratch.peak = scratch.peak.max(state.peak);
-    free(scratch, &merger);
+    free(scratch, starts(0));
 
-    let resume_at = state.key;
-    for (kind, key) in keys(options).filter(|&(_, key)| u64::from(key) >= resume_at) {
-        let written = writer.written();
-        if saved.is_none_or(|saved| written - saved >= CHECKPOINT_BYTES) {
-            saved = Some(written);
-            scratch.peak = scratch.peak.max(scratch.disk + written);
-            state = Checkpoint {
-                key: u64::from(key),
-                peak: scratch.peak,
-                offsets: merger.readers.iter().map(|reader| reader.offset).collect(),
-                writer: writer.checkpoint()?,
-            };
-            state.write(scratch)?;
-            free(scratch, &merger);
+    let file_count = files.len() as u64;
+    // What a partition will take in memory once encoded, judged by its size
+    // in the runs, and how much may be in flight at once.
+    let cost = |at: usize| {
+        ENCODED_PER_RUN_BYTE
+            * starts(at + 1).iter().zip(starts(at)).map(|(end, start)| end - start).sum::<u64>()
+    };
+    let (window, budget) = (2 * options.workers, (options.workers * options.run_bytes / 2) as u64);
+    let (jobs, queue) = mpsc::sync_channel::<Job>(window);
+    let queue = &Mutex::new(queue);
+    // Set on the first failure, which goes in `failure`, and when the
+    // merge ends: workers then take no further partitions.
+    let (stop, failure) = (&AtomicBool::new(false), &Mutex::new(None));
+    let keys = &keys;
+    std::thread::scope(|scope| {
+        for mut merger in mergers {
+            scope.spawn(move || loop {
+                // The lock must go before the work starts.
+                let job = queue.lock().unwrap().recv();
+                let Ok((at, done)) = job else {
+                    return;
+                };
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match merger.encode(keys[at].1, file_count, starts(at), starts(at + 1)) {
+                    Ok(encoded) => drop(done.send(encoded)),
+                    Err(error) => {
+                        failure.lock().unwrap().get_or_insert(error);
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
         }
-        merger.partition(key, |gram, ids| writer.push(kind, gram, ids))?;
-    }
+        let append = || -> Result<()> {
+            let (jobs, mut pending, mut next, mut in_flight) = (jobs, VecDeque::new(), 0, 0);
+            for (at, &(kind, key)) in keys.iter().enumerate() {
+                // Always the partition to append next, and those after it
+                // as far as the window and the budget allow.
+                while next < keys.len()
+                    && pending.len() < window
+                    && (pending.is_empty() || in_flight + cost(next) <= budget)
+                {
+                    let (done, encoded) = mpsc::sync_channel(1);
+                    jobs.send((next, done)).unwrap();
+                    pending.push_back((encoded, cost(next)));
+                    in_flight += cost(next);
+                    next += 1;
+                }
+                let written = writer.written();
+                if saved.is_none_or(|saved| written - saved >= CHECKPOINT_BYTES) {
+                    saved = Some(written);
+                    scratch.peak = scratch.peak.max(scratch.disk + written);
+                    state = Checkpoint {
+                        key: u64::from(key),
+                        peak: scratch.peak,
+                        offsets: starts(at).into(),
+                        writer: writer.checkpoint()?,
+                    };
+                    state.write(scratch)?;
+                    free(scratch, starts(at));
+                }
+                let (encoded, cost) = pending.pop_front().unwrap();
+                let Ok(encoded) = encoded.recv() else {
+                    // Its worker failed, or stopped for another that did.
+                    let failed = failure.lock().unwrap().take();
+                    return Err(failed.unwrap_or(Error::Invalid("a merge worker panicked")));
+                };
+                in_flight -= cost;
+                writer.push_partition(kind, encoded)?;
+            }
+            Ok(())
+        };
+        let result = append();
+        stop.store(true, Ordering::Relaxed);
+        result
+    })?;
     writer.finish(files)
 }
 

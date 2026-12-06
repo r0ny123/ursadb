@@ -3,7 +3,8 @@
 use crate::codec::{put_list, Ef};
 use crate::{
     beside, header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE,
-    CAP_SLICE, MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
+    CAP_SLICE, MAGIC, PARTITION_BITS, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE,
+    SECTION_TABLE_AT, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -170,33 +171,27 @@ impl Directory {
     }
 
     fn flush_block(&mut self, out: &mut impl Out) -> Result<()> {
-        let (Some(&base), Some(&last)) = (self.offsets.first(), self.offsets.last()) else {
+        if self.slots.is_empty() {
             return Ok(());
-        };
-        let count = self.slots.len();
-        let grams = Ef::new(count, BLOCK_GRAMS as u64);
-        let bitmap = grams.byte_len() > BLOCK_GRAMS / 8;
-        let offsets = Ef::new(count, last - base + 1);
-        self.encoded.clear();
-        self.encoded.extend(base.to_le_bytes());
-        self.encoded.extend((count as u16).to_le_bytes());
-        self.encoded.extend([u8::from(bitmap), offsets.low_bits as u8]);
-        self.encoded.extend((offsets.high_bytes as u16).to_le_bytes());
-        if bitmap {
-            let start = self.encoded.len();
-            self.encoded.resize(start + BLOCK_GRAMS / 8, 0);
-            for &slot in &self.slots {
-                self.encoded[start + slot as usize / 8] |= 1 << (slot % 8);
-            }
-        } else {
-            grams.encode(&mut self.encoded, self.slots.iter().map(|&slot| u64::from(slot)));
         }
-        offsets.encode(&mut self.encoded, self.offsets.iter().map(|offset| offset - base));
+        self.encoded.clear();
+        encode_block(&mut self.encoded, &self.slots, &self.offsets);
         self.mid.add(self.block & 1023, out.offset());
         out.write(&self.encoded)?;
         self.slots.clear();
         self.offsets.clear();
         Ok(())
+    }
+
+    /// Adds block `block`, encoded elsewhere, after the blocks before it.
+    fn add_block(&mut self, block: u32, encoded: &[u8], out: &mut impl Out) -> Result<()> {
+        self.flush_block(out)?;
+        if block >> 10 != self.block >> 10 {
+            self.flush_mid(out)?;
+        }
+        self.block = block;
+        self.mid.add(block & 1023, out.offset());
+        out.write(encoded)
     }
 
     fn flush_mid(&mut self, out: &mut impl Out) -> Result<()> {
@@ -213,6 +208,104 @@ impl Directory {
         let root = self.root.flush(out)?;
         self.block = 0;
         out.write(&root.to_le_bytes())
+    }
+}
+
+/// Posting lists hold strictly ascending ids of files of the segment, at least one.
+fn check_ids(ids: &[u32], files: u64) -> Result<()> {
+    let ascending = ids.windows(2).all(|pair| pair[0] < pair[1]);
+    if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= files) {
+        return Err(Error::Invalid("file ids empty, out of range or not ascending"));
+    }
+    Ok(())
+}
+
+/// Encodes a directory block: the low 12 bits of its grams and, ascending,
+/// their posting offsets.
+fn encode_block(out: &mut Vec<u8>, slots: &[u16], offsets: &[u64]) {
+    let (base, last) = (offsets[0], offsets[offsets.len() - 1]);
+    let count = slots.len();
+    let grams = Ef::new(count, BLOCK_GRAMS as u64);
+    let bitmap = grams.byte_len() > BLOCK_GRAMS / 8;
+    let offset_ef = Ef::new(count, last - base + 1);
+    out.extend(base.to_le_bytes());
+    out.extend((count as u16).to_le_bytes());
+    out.extend([u8::from(bitmap), offset_ef.low_bits as u8]);
+    out.extend((offset_ef.high_bytes as u16).to_le_bytes());
+    if bitmap {
+        let start = out.len();
+        out.resize(start + BLOCK_GRAMS / 8, 0);
+        for &slot in slots {
+            out[start + slot as usize / 8] |= 1 << (slot % 8);
+        }
+    } else {
+        grams.encode(out, slots.iter().map(|&slot| u64::from(slot)));
+    }
+    offset_ef.encode(out, offsets.iter().map(|offset| offset - base));
+}
+
+// A partition holds whole directory blocks.
+const _: () = assert!(PARTITION_BITS + BLOCK_BITS <= 24);
+
+/// The posting lists of one partition and their directory blocks, encoded
+/// apart from the writer, so that several partitions can be encoded at once.
+/// [`SegmentWriter::push_partition`] adds them.
+pub(crate) struct Partition {
+    files: u64,
+    /// Grams pushed: the first and the last.
+    grams: Option<(u32, u32)>,
+    lists: Vec<u8>,
+    /// Finished blocks, their posting offsets counted from the partition's
+    /// start; each block's number and where it ends.
+    blocks: Vec<u8>,
+    ends: Vec<(u32, usize)>,
+    /// The block being filled.
+    block: u32,
+    slots: Vec<u16>,
+    offsets: Vec<u64>,
+}
+
+impl Partition {
+    /// Starts a partition of a segment of `files` files.
+    pub(crate) fn new(files: u64) -> Self {
+        Self {
+            files,
+            grams: None,
+            lists: Vec::new(),
+            blocks: Vec::new(),
+            ends: Vec::new(),
+            block: 0,
+            slots: Vec::new(),
+            offsets: Vec::new(),
+        }
+    }
+
+    /// Adds the posting list of `gram`, as [`SegmentWriter::push`] does.
+    pub(crate) fn push(&mut self, gram: u32, ids: &[u32]) -> Result<()> {
+        check_ids(ids, self.files)?;
+        let first = match self.grams {
+            Some((_, last)) if last >= gram => return Err(Error::Invalid("grams out of order")),
+            Some((first, _)) => first,
+            None => gram,
+        };
+        self.grams = Some((first, gram));
+        if gram >> BLOCK_BITS != self.block {
+            self.end_block();
+            self.block = gram >> BLOCK_BITS;
+        }
+        self.slots.push((gram as usize % BLOCK_GRAMS) as u16);
+        self.offsets.push(self.lists.len() as u64);
+        put_list(&mut self.lists, ids, self.files);
+        Ok(())
+    }
+
+    fn end_block(&mut self) {
+        if !self.slots.is_empty() {
+            encode_block(&mut self.blocks, &self.slots, &self.offsets);
+            self.ends.push((self.block, self.blocks.len()));
+            self.slots.clear();
+            self.offsets.clear();
+        }
     }
 }
 
@@ -378,6 +471,46 @@ impl SegmentWriter {
 
     /// Adds the posting list of `gram`: non-empty, strictly ascending file ids.
     pub fn push(&mut self, kind: Kind, gram: u32, ids: &[u32]) -> Result<()> {
+        check_ids(ids, self.files)?;
+        self.begin(kind, gram)?;
+        self.directory.add(gram, self.out.offset(), &mut self.spool)?;
+        self.encoded.clear();
+        put_list(&mut self.encoded, ids, self.files);
+        self.out.write(&self.encoded)
+    }
+
+    /// Adds a partition's lists of grams of `kind`, after those pushed
+    /// before. It must have been made for this writer's file count, and no
+    /// list of the partition may be pushed by [`push`](Self::push).
+    pub(crate) fn push_partition(&mut self, kind: Kind, mut partition: Partition) -> Result<()> {
+        let Some((first, last)) = partition.grams else {
+            return Ok(());
+        };
+        if partition.files != self.files || kind.partition(first) != kind.partition(last) {
+            return Err(Error::Invalid("partition of another segment"));
+        }
+        // Its blocks are whole only if nothing else of the partition came before.
+        let same_kind = kind == self.kind;
+        if same_kind && self.last_gram.is_some_and(|g| kind.partition(g) >= kind.partition(first)) {
+            return Err(Error::Invalid("grams out of order"));
+        }
+        self.begin(kind, first)?;
+        self.last_gram = Some(last);
+        partition.end_block();
+        let base = self.out.offset();
+        let mut start = 0;
+        for &(block, end) in &partition.ends {
+            let encoded = &mut partition.blocks[start..end];
+            let offset = u64::from_le_bytes(encoded[..8].try_into().unwrap()) + base;
+            encoded[..8].copy_from_slice(&offset.to_le_bytes());
+            self.directory.add_block(block, encoded, &mut self.spool)?;
+            start = end;
+        }
+        self.out.write(&partition.lists)
+    }
+
+    /// Checks that a list of `gram` may come next and makes way for it.
+    fn begin(&mut self, kind: Kind, gram: u32) -> Result<()> {
         if self.caps & kind.cap() == 0 {
             return Err(Error::MissingCapability(kind.name()));
         }
@@ -390,19 +523,12 @@ impl SegmentWriter {
         if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
             return Err(Error::OutsideSlice);
         }
-        let ascending = ids.windows(2).all(|pair| pair[0] < pair[1]);
-        if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= self.files) {
-            return Err(Error::Invalid("file ids empty, out of range or not ascending"));
-        }
         while self.kind < kind {
             self.end_kind()?;
             self.kind = Kind::ALL[self.kind as usize + 1];
         }
         self.last_gram = Some(gram);
-        self.directory.add(gram, self.out.offset(), &mut self.spool)?;
-        self.encoded.clear();
-        put_list(&mut self.encoded, ids, self.files);
-        self.out.write(&self.encoded)
+        Ok(())
     }
 
     fn end_kind(&mut self) -> Result<()> {
