@@ -2,8 +2,8 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE, CAP_SLICE,
-    MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
+    beside, header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE,
+    CAP_SLICE, MAGIC, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -227,7 +227,7 @@ fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// The unpublished segment and the spool of a resumable writer.
-fn part_paths(dir: &Path) -> [PathBuf; 2] {
+pub(crate) fn part_paths(dir: &Path) -> [PathBuf; 2] {
     ["segment.part", "spool.part"].map(|name| dir.join(name))
 }
 
@@ -586,8 +586,7 @@ impl SegmentWriter {
         }
         fs::hard_link(&self.tmp, &self.path)?;
         self.keep = false;
-        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+        File::open(beside(&self.path))?.sync_all()?;
         Ok(())
     }
 }

@@ -64,6 +64,7 @@ mod codec;
 pub mod grams;
 
 mod build;
+mod compact;
 mod parallel;
 pub mod query;
 mod reader;
@@ -72,6 +73,7 @@ mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
+pub use compact::compact;
 pub use parallel::{build, BuildOptions, BuildStats};
 pub use query::{select, Query, SelectResult};
 pub use reader::{Cursor, Section, Segment};
@@ -249,3 +251,9 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The directory `path` is in.
+pub(crate) fn beside(path: &std::path::Path) -> &std::path::Path {
+    use std::path::Path;
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
