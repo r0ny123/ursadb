@@ -10,7 +10,7 @@ python3 bench/sorel/streamer.py \
   --consumer 'my-indexer --files {manifest}'
 ```
 
-Each batch is decompressed into `<work-dir>/sorel-batch/`, then the consumer runs (without a shell) with the manifest path appended, unless the command uses `{manifest}` or `{batch_dir}`. The manifest has one `<path>\t<sha256>\t<compressed bytes>\t<raw bytes>` row per sample; `SOREL_MANIFEST`, `SOREL_BATCH_DIR` and `SOREL_BATCH_ID` are also set. When the consumer exits 0 the keys are committed to the ledger and the batch is deleted. Nothing else in `--work-dir` is touched apart from the `sorel-batch.lock` file.
+Each batch is decompressed into `<work-dir>/sorel-batch/`, then the consumer runs (without a shell) with the manifest path appended, unless the command uses `{manifest}` or `{batch_dir}`. The manifest has one `<path>\t<sha256>\t<compressed bytes>\t<raw bytes>` row per sample; `SOREL_MANIFEST`, `SOREL_BATCH_DIR` and `SOREL_BATCH_ID` are also set. When the consumer exits 0 the keys are committed to the ledger and the batch is deleted. Nothing else in `--work-dir` is touched apart from the `sorel-batch.lock` file. SOREL-20M samples are disarmed (their PE headers were changed), so a sample's bytes do not hash to its key; the key is the sha256 of the original file.
 
 After a crash or `kill -9`, rerun the same command: keys already done are skipped and the rest are fetched again. A batch whose consumer finished but was not yet committed is delivered again, so consumers must be idempotent and should deduplicate by SHA-256 (batch ids and contents can differ between runs). The consumer inherits the lock, so a restart waits for a consumer left over from a killed run, and a second streamer on the same work dir waits for the first to finish.
 
