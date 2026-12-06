@@ -16,6 +16,8 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
+#include <zmq.hpp>
 
 #include "catch/Catch.h"
 #include "libursa/BitmapIndexBuilder.h"
@@ -1950,4 +1952,39 @@ TEST_CASE("indexing that never finishes leaves no datasets behind",
         }
     }
     fs::remove_all(dir);
+}
+
+TEST_CASE("zmq sockets bind and pass messages", "[zmq]") {
+    // The daemon's own setup: a router bound to TCP and to an in-process
+    // endpoint. libzmq's internal command queues must be allocated with the
+    // alignment they are declared with, or the first bind is undefined
+    // behaviour (and a crash with some compilers and CPUs).
+    zmq::context_t context(1);
+    zmq::socket_t router(context, ZMQ_ROUTER);
+    router.bind("tcp://127.0.0.1:*");
+    router.bind("inproc://ursadb-test-zmq");
+
+    zmq::socket_t req(context, ZMQ_REQ);
+    req.connect("inproc://ursadb-test-zmq");
+    req.send(zmq::str_buffer("ping"), zmq::send_flags::none);
+
+    std::vector<zmq::message_t> frames;
+    for (;;) {
+        zmq::message_t frame;
+        REQUIRE(router.recv(frame, zmq::recv_flags::none));
+        frames.push_back(std::move(frame));
+        if (!frames.back().more()) {
+            break;
+        }
+    }
+    REQUIRE(frames.size() == 3);
+    REQUIRE(frames[2].to_string() == "ping");
+
+    router.send(frames[0], zmq::send_flags::sndmore);
+    router.send(zmq::message_t(), zmq::send_flags::sndmore);
+    router.send(zmq::str_buffer("pong"), zmq::send_flags::none);
+
+    zmq::message_t reply;
+    REQUIRE(req.recv(reply, zmq::recv_flags::none));
+    REQUIRE(reply.to_string() == "pong");
 }

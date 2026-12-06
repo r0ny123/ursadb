@@ -38,7 +38,7 @@ jobs:
 
   build:
     name: build and unit test (${{ matrix.compiler }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -53,6 +53,14 @@ jobs:
             cxx: clang++
             # libzmq's own headers trip this one under clang.
             cxxflags: -Werror -Wno-inconsistent-missing-override
+          # The newest runner, whose GCC targets AVX2 by default. The
+          # alignment sanitizer catches over-aligned types placed in memory
+          # that isn't, on any CPU.
+          - compiler: gcc, ubuntu-26.04
+            os: ubuntu-26.04
+            cc: gcc
+            cxx: g++
+            cxxflags: -Werror -fsanitize=alignment -fno-sanitize-recover=alignment
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
