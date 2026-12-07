@@ -19,7 +19,8 @@ const USAGE: &str = "usage:
       --partitions A..B[/STEP]  index only these of the 4096 gram partitions
       --workers N               scanning and merging threads (default: one per
                                 core, at most 8)
-      --run-mib N               pairs a worker sorts at once (default 128)
+      --run-mib N               pairs a worker sorts at once; peak memory can
+                                reach about 2x on skewed input (default 128)
       --fan-in N                runs merged at once (default 256); a resumed
                                 build must use the value it started with
       --scratch DIR             where the build makes its working directory;
