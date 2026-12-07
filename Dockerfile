@@ -1,33 +1,22 @@
-FROM debian:bookworm AS build
+# syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-RUN apt update && apt install -y gcc g++ libzmq3-dev cmake build-essential git
+# The `s2` command-line tool: build, merge, compact, verify and query
+# index segments. mquery's image builds its own copy; this one is for
+# running the tool on its own, for example
+#   docker run --rm -v /data:/data ursadb verify /data/segment.s2seg
 
-RUN mkdir src && mkdir src/build
-COPY . src/
-WORKDIR /src/build
-RUN cmake -D CMAKE_POLICY_VERSION_MINIMUM=3.5 -D CMAKE_BUILD_TYPE=Release .. && make -j$(nproc)
+# Same release as stage2/rust-toolchain.toml. RUSTUP_TOOLCHAIN skips the
+# clippy and rustfmt the file asks for, so rustup downloads nothing.
+FROM rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e838c3ec55f46b5fc235b025756396ac823bdc51 AS build
+ENV RUSTUP_TOOLCHAIN=1.97.0
+WORKDIR /src
+COPY stage2 .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p s2 \
+    && install -D -s target/release/s2 /out/s2
 
-FROM debian:bookworm
-
-COPY --from=build /src/build/ursadb /usr/bin/ursadb
-COPY --from=build /src/build/ursadb_new /usr/bin/ursadb_new
-COPY --from=build /src/build/ursadb_bench /usr/bin/ursadb_bench
-COPY --from=build /src/build/ursadb_test /usr/bin/ursadb_test
-COPY --from=build /src/build/ursacli /usr/bin/ursacli
-COPY --from=build /src/build/ursadb_trim /usr/bin/ursadb_trim
-COPY entrypoint.sh /entrypoint.sh
-
-RUN mkdir /var/lib/ursadb \
-    && apt update && apt install -y libzmq3-dev dumb-init \
-    && chmod +x /entrypoint.sh /usr/bin/ursadb /usr/bin/ursadb_new \
-    && useradd -u 1000 -d /var/lib/ursadb ursa \
-    && chown -R ursa: /var/lib/ursadb /entrypoint.sh
-
-USER ursa
-
-EXPOSE 9281
-VOLUME ["/var/lib/ursadb"]
-WORKDIR /var/lib/ursadb
-ENTRYPOINT ["/entrypoint.sh"]
-CMD ["db.ursa", "tcp://0.0.0.0:9281"]
-
+# glibc and libgcc only, no shell, runs as uid 65532.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
+COPY --from=build /out/s2 /usr/local/bin/s2
+ENTRYPOINT ["/usr/local/bin/s2"]
