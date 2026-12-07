@@ -1,6 +1,4 @@
 .vscode
-build
-libursa/Version.h
 stage2/target
 __pycache__/
 .venv/
