@@ -1,5 +1,5 @@
-# Python tooling for the end-to-end tests, the benchmarks and the stage-2
-# binding. Nothing here is packaged: `uv sync` sets up the dev environment.
+# Python tooling for the benchmarks and the stage-2 binding. Nothing here is
+# packaged: `uv sync` sets up the dev environment.
 [project]
 name = "ursadb-dev"
 version = "0"
@@ -8,7 +8,6 @@ requires-python = ">=3.12"
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "pyzmq>=26",
     "ruff==0.17.6",
     "maturin>=1.16,<2",
 ]
@@ -19,8 +18,6 @@ package = false
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-# teste2e drives the C++ engine and goes away with it.
-extend-exclude = ["teste2e", "extern"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "W", "B"]
