@@ -177,7 +177,7 @@ impl Scratch {
         sync_dir(dir.parent().unwrap())?;
         let lock = lock_dir(dir)?;
         let path = dir.join("manifest");
-        let header = format!("s2-build 2 {fingerprint}\n");
+        let header = format!("s2-build 3 {fingerprint}\n");
         if !path.try_exists()? {
             // Everything else in the directory is deleted below and at the
             // end, so it must be ours: new, or left before the manifest was.
@@ -193,7 +193,7 @@ impl Scratch {
         let text = &text[..text.rfind('\n').map_or(0, |at| at + 1)];
         if !text.starts_with(&header) {
             return Err(Error::Invalid(
-                "scratch directory belongs to another build; delete it to start over",
+                "scratch directory is incompatible or belongs to another build; delete it to start over",
             ));
         }
         let manifest = OpenOptions::new().append(true).open(&path)?;
@@ -771,6 +771,10 @@ fn merge_pass(scratch: &mut Scratch, options: &BuildOptions) -> Result<()> {
     let mut run = RunWriter::create(&tmp, files.start)?;
     for (kind, key) in keys(options) {
         merger.partition(key, |gram, ids| Ok(run.push(kind, gram, ids)?))?;
+    }
+    // A frame keyed past the build's partitions would never be read.
+    if !merger.readers.iter().all(|reader| reader.at_end()) {
+        return Err(Error::Invalid("a run has frames the build does not cover"));
     }
     let bytes = run.finish(keys(options).map(|(_, key)| key))?;
     scratch.record(Run { id, files, bytes }, replaces, &tmp)

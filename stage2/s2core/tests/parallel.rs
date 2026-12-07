@@ -148,9 +148,15 @@ fn failed_build_resumes_from_its_scratch() {
     std::fs::remove_file(&segment).unwrap();
     assert!(scratch.join("checkpoint").exists());
 
-    // What a kill can leave behind: a half-written run and a manifest line cut short.
     let manifest = std::fs::read_to_string(scratch.join("manifest")).unwrap();
     assert!(manifest.lines().count() > 3);
+    // Runs from the previous scratch format must be refused.
+    let fingerprint_and_runs = manifest.splitn(3, ' ').nth(2).unwrap();
+    std::fs::write(scratch.join("manifest"), format!("s2-build 2 {fingerprint_and_runs}")).unwrap();
+    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Invalid(_))));
+    assert!(!segment.exists());
+
+    // What a kill can leave behind: a half-written run and a manifest line cut short.
     std::fs::write(scratch.join("manifest"), manifest + "run 99999 0 1").unwrap();
     std::fs::write(scratch.join("99999.tmp"), "half a run").unwrap();
 
@@ -438,48 +444,69 @@ fn writer_refuses_a_damaged_checkpoint() {
 #[test]
 fn corrupt_run_frame_fails_the_merge() {
     let dir = tempfile::tempdir().unwrap();
-    let files = corpus(&mut Rng(0x0bad_c0de_dead_beef));
-    let inputs = inputs(dir.path(), &files);
+    // Partition zero alone needs more than one frame, even with one id per gram.
+    let grams = (0u32..70_000).chain((1 << 20)..(1 << 20) + 256);
+    let data: Vec<_> = grams.flat_map(u32::to_be_bytes).collect();
+    let inputs = inputs(dir.path(), &[data]);
     let segment = dir.path().join("segment");
     let scratch = dir.path().join("s2-build-segment");
-    for workers in [2, 4] {
-        let options = BuildOptions { workers, run_bytes: 1 << 16, ..Default::default() };
-        // Fails at publishing, leaving its runs and a checkpoint before the merge.
-        std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-        assert!(build(&segment, dir.path(), &inputs, &options).is_err());
-        std::fs::remove_file(&segment).unwrap();
+    let options = BuildOptions {
+        workers: 1,
+        caps: CAP_G4,
+        slice: Some("0..4".parse().unwrap()),
+        ..Default::default()
+    };
+    // Block the publish link and keep the run and the checkpoint before the merge.
+    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+    let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+        panic!("expected a publish error");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    std::fs::remove_file(&segment).unwrap();
 
-        let run = scratch
-            .read_dir()
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "run"))
-            .unwrap();
-        // The data frames: a header of key, raw and packed length, then the zstd block.
-        let mut data = std::fs::read(&run).unwrap();
-        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-        let mut frames = Vec::new();
-        let mut at = 0;
-        while word(at) != u32::MAX {
-            frames.push(at + 12);
-            at += 12 + word(at + 8) as usize;
-        }
-        for frame in [frames[0], *frames.last().unwrap()] {
-            data[frame] ^= 1; // the zstd magic
-            std::fs::write(&run, &data).unwrap();
-            let options = BuildOptions { workers, run_bytes: 1 << 16, ..Default::default() };
-            let (inputs, segment) = (inputs.clone(), segment.clone());
-            let dir = dir.path().to_owned();
-            let (done, result) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                done.send(build(&segment, &dir, &inputs, &options).is_err())
-            });
-            let failed = result.recv_timeout(std::time::Duration::from_secs(60));
-            assert_eq!(failed, Ok(true), "{workers} workers, frame at {frame}");
-            data[frame] ^= 1;
-        }
-        std::fs::write(&run, &data).unwrap();
-        build(&segment, dir.path(), &inputs, &options).unwrap();
-        std::fs::remove_file(&segment).unwrap();
+    let run = OpenOptions::new().read(true).write(true).open(scratch.join("0.run")).unwrap();
+    let data = std::fs::read(scratch.join("0.run")).unwrap();
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let header = 16;
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while word(at) != u32::MAX {
+        let start = at + header;
+        at = start + word(at + 8) as usize;
+        frames.push(start..at);
     }
+    assert_eq!(word(frames[1].start - header), 0, "expected a continuation frame");
+
+    for workers in [1, 2, 4] {
+        for frame in &frames {
+            // Zstd ignores bit 4 of its frame descriptor. The run checksum must
+            // also catch damage that leaves the decompressed bytes unchanged.
+            for (at, bit) in [
+                (frame.start + 4, 0x10),
+                (frame.start + frame.len() / 2, 1),
+                (frame.end - 1, 1),
+                (frame.start - 1, 1),
+            ] {
+                run.write_all_at(&[data[at] ^ bit], at as u64).unwrap();
+                let (inputs, output, scratch_root) =
+                    (inputs.clone(), segment.clone(), dir.path().to_owned());
+                let options = BuildOptions { workers, ..options };
+                let (done, result) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    done.send(build(&output, &scratch_root, &inputs, &options))
+                });
+                let result = result.recv_timeout(std::time::Duration::from_secs(60));
+                assert!(!segment.exists(), "{workers} workers, byte {at}: published");
+                assert!(
+                    matches!(result, Ok(Err(Error::Io(ref error)))
+                        if error.kind() == std::io::ErrorKind::InvalidData
+                            && error.to_string() == "corrupt run file"),
+                    "{workers} workers, byte {at}: {result:?}"
+                );
+                run.write_all_at(&[data[at]], at as u64).unwrap();
+            }
+        }
+    }
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    Segment::open(&segment).unwrap().verify().unwrap();
 }
