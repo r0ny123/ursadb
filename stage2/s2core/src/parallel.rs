@@ -369,7 +369,7 @@ impl Worker<'_> {
     fn add(&mut self, id: u32) -> Result<()> {
         let path = &self.inputs[id as usize].1;
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let mut file = File::open(path).map_err(named)?;
+        let mut file = crate::open_input(path).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut data = Vec::new();
         loop {

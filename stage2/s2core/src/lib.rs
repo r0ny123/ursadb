@@ -252,6 +252,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Opens an input file to read its content. A file named `*.zst` is a
+/// sample stored as zstd frames and reads as the bytes they hold; a damaged
+/// or cut short frame is an error, never a shorter file.
+pub fn open_input(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
+    let file = std::fs::File::open(path)?;
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        return Ok(Box::new(zstd::Decoder::new(file)?));
+    }
+    Ok(Box::new(file))
+}
+
 /// The directory `path` is in.
 pub(crate) fn beside(path: &std::path::Path) -> &std::path::Path {
     use std::path::Path;

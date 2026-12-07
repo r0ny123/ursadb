@@ -5,15 +5,16 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   s2 build SEGMENT MANIFEST [OPTION...]
-      MANIFEST lines: CATALOG_ID<tab>PATH. An interrupted build carries on
-      when the same command is run again.
+      MANIFEST lines: CATALOG_ID<tab>PATH. A PATH ending in .zst is read as
+      the bytes its zstd frames hold. An interrupted build carries on when
+      the same command is run again.
       --partitions A..B[/STEP]  index only these of the 4096 gram partitions
       --workers N               scanning and merging threads (default: one per
                                 core, at most 8)
@@ -87,7 +88,10 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     if reference {
         let mut builder = Builder::new(options.caps, options.slice);
         for (id, path) in inputs {
-            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut data = Vec::new();
+            s2core::open_input(&path)
+                .and_then(|mut input| input.read_to_end(&mut data))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             builder.add(id, &data)?;
         }
         return Ok(builder.finish(Path::new(segment))?);
