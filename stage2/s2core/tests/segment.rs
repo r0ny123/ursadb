@@ -126,6 +126,39 @@ fn postings_equal_direct_enumeration() {
     assert_eq!(hex, "bbf9c82978de294942a1950491134a982b51063de81c4e2750b1b00e0548cadb");
 }
 
+/// How many pages of the file are in memory.
+#[cfg(target_os = "linux")]
+fn cached_pages(path: &Path) -> usize {
+    let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).unwrap()).unwrap() };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut cached = vec![0u8; map.len().div_ceil(page)];
+    let addr = map.as_ptr().cast_mut().cast();
+    assert_eq!(unsafe { libc::mincore(addr, map.len(), cached.as_mut_ptr()) }, 0);
+    cached.iter().filter(|&&page| page & 1 != 0).count()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lookup_reads_only_the_pages_it_walks() {
+    use std::os::fd::AsRawFd;
+    // One-file lists all over the key space: megabytes of directory and lists.
+    let data = Rng(7).bytes(400_000, &(0..=255).collect::<Vec<u8>>());
+    let (_dir, path) = build(std::slice::from_ref(&data), CAP_G4);
+    let file = std::fs::File::open(&path).unwrap();
+    file.sync_all().unwrap();
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if cached_pages(&path) != 0 {
+        return; // a filesystem that keeps its files in memory
+    }
+    let segment = Segment::open(&path).unwrap();
+    let opened = cached_pages(&path);
+    let gram = u32::from_be_bytes(data[200_000..200_004].try_into().unwrap());
+    assert_eq!(segment.postings(Kind::G4, gram).unwrap().unwrap().to_vec().unwrap(), [0]);
+    // A mid node, a block and a list. Read-ahead would add dozens around each.
+    let read = cached_pages(&path) - opened;
+    assert!(read <= 8, "one lookup read {read} pages");
+}
+
 #[test]
 fn partitions_follow_each_kinds_key_width() {
     assert_eq!(Kind::G4.partition(0xabcd_ef01), 0xabc);

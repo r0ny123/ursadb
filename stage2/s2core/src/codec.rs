@@ -286,6 +286,17 @@ impl<'a> Postings<'a> {
             .ok_or(Error::Corrupt("posting list outside its section"))
     }
 
+    /// Asks the system to start reading the list from the file, for a
+    /// caller that found it by lookup and is about to decode it.
+    pub(crate) fn prefetch(&self) {
+        // The varint coding is only used where it is the shorter one. The
+        // lookup has read the start of the list already.
+        let len = self.body.len().min(Ef::new(self.count, self.universe).byte_len());
+        if len > 4096 {
+            crate::reader::prefetch(&self.body[..len]);
+        }
+    }
+
     /// Replaces `ids` with the list's file ids, ascending.
     pub fn decode(&self, ids: &mut Vec<u32>) -> Result<()> {
         ids.clear();

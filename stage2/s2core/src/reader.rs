@@ -39,6 +39,36 @@ unsafe fn release(bytes: &[u8]) -> usize {
     to - start
 }
 
+/// How much one read-ahead request asks for. Linux cuts a longer request
+/// down to the device's read-ahead or I/O size, and 128 KiB is the smallest
+/// of those by default.
+const AHEAD_BYTES: usize = 128 << 10;
+
+/// Asks the system to start reading the pages of `bytes` from the file. A
+/// segment is mapped for random access, where a page fault reads one page,
+/// so whoever is about to read a long run of it says so first.
+pub(crate) fn prefetch(bytes: &[u8]) {
+    let page = page_size();
+    for chunk in bytes.chunks(AHEAD_BYTES) {
+        let start = chunk.as_ptr() as usize;
+        let from = start / page * page;
+        // SAFETY: MADV_WILLNEED is only a hint: it leaves the contents of
+        // any memory alone.
+        unsafe { libc::madvise(from as *mut _, start + chunk.len() - from, libc::MADV_WILLNEED) };
+    }
+}
+
+/// [`prefetch`] for a reader that walks `bytes` in order and is now at
+/// `pos`: keeps the reads one request ahead of it. `ahead` is how far they
+/// have been asked for.
+fn prefetch_ahead(bytes: &[u8], pos: usize, ahead: &mut usize) {
+    if pos + AHEAD_BYTES > *ahead {
+        let from = pos.max(*ahead).min(bytes.len());
+        *ahead = from + AHEAD_BYTES;
+        prefetch(&bytes[from..bytes.len().min(*ahead)]);
+    }
+}
+
 /// One section-table entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
@@ -251,6 +281,13 @@ impl Segment {
                 return Err(Error::Corrupt("sections do not match the capabilities"));
             }
         }
+        // A lookup reads a few pages scattered over the directories and the
+        // lists. Reading ahead around each one would fill memory with pages
+        // nobody asked for.
+        for section in sections[..SECTION_SIZES].iter().flatten() {
+            // Only a hint: a mapping that can't be split stays as it is.
+            let _ = map.advise_range(Advice::Random, section.offset, section.len);
+        }
         let stored = table.iter().find(|section| section.id as usize == SECTION_SLICE);
         let slice = match (caps & CAP_SLICE != 0, stored) {
             (false, None) => None,
@@ -273,6 +310,7 @@ impl Segment {
         for section in &self.table {
             let mut crc = 0;
             for chunk in self.map[section.offset..][..section.len].chunks(RELEASE_BYTES) {
+                prefetch(chunk);
                 crc = crc32c::crc32c_append(crc, chunk);
                 // SAFETY: a part of the mapping.
                 unsafe { release(chunk) };
@@ -447,6 +485,7 @@ impl Segment {
             pos: 0,
             block_at: 0,
             released: [0; 2],
+            ahead: [0; 2],
         })
     }
 }
@@ -471,6 +510,8 @@ pub struct Cursor<'a> {
     block_at: usize,
     /// How much of the postings and of the directory `release` has dealt with.
     released: [usize; 2],
+    /// How far into the postings and the directory reads have been asked for.
+    ahead: [usize; 2],
 }
 
 impl<'a> Cursor<'a> {
@@ -493,6 +534,7 @@ impl<'a> Cursor<'a> {
             let block = self.next_block;
             self.next_block += 1;
             if let Some(at) = child(self.dir, self.mid, block % 1024)? {
+                prefetch_ahead(self.dir, at, &mut self.ahead[1]);
                 self.base = (block as u32) << BLOCK_BITS;
                 self.slots.clear();
                 Block::parse(self.dir, at)?.slots(&mut self.slots);
@@ -528,8 +570,14 @@ impl<'a> Cursor<'a> {
         }
         let gram = self.base | u32::from(self.slots[self.next_slot]);
         self.next_slot += 1;
+        prefetch_ahead(self.postings, self.pos, &mut self.ahead[0]);
         let (list, tag_len) = Postings::parse(&self.postings[self.pos..], self.universe)?;
         self.pos += tag_len + list.byte_len()?;
+        // A list longer than one request is asked for whole.
+        if self.pos > self.ahead[0] {
+            prefetch(&self.postings[self.ahead[0]..self.pos]);
+            self.ahead[0] = self.pos;
+        }
         Ok(Some((gram, list)))
     }
 }
