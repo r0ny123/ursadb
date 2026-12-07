@@ -1,0 +1,31 @@
+[package]
+name = "s2core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+crc32c = "0.6"
+libfuzzer-sys = "0.4"
+s2core = { path = "../s2core" }
+tempfile = "3"
+
+# Not part of the stage2 workspace: it builds on nightly with sanitizers.
+[workspace]
+
+[[bin]]
+name = "segment"
+path = "fuzz_targets/segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false

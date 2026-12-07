@@ -583,3 +583,20 @@ fn golden_segment_is_reproduced_byte_for_byte() {
     assert_eq!(ids(Kind::G3, b"\0abc"), Some(vec![2]));
     assert_eq!(ids(Kind::G3, b"\0e\0 "), Some(vec![1]));
 }
+
+#[test]
+fn a_directory_offset_near_the_top_of_the_address_space_does_not_panic() {
+    // Found by the segment fuzzer: read-ahead added its window to a child
+    // offset straight from the directory and overflowed.
+    let mut bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fuzz/seeds/segment/overflow-prefetch"
+    ))
+    .unwrap();
+    reseal(&mut bytes);
+    let segment = open(&bytes).unwrap();
+    for kind in Kind::ALL {
+        let Ok(mut cursor) = segment.cursor(kind) else { continue };
+        while let Ok(Some(_)) = cursor.next() {}
+    }
+}
