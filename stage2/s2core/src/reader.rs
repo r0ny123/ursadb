@@ -7,8 +7,10 @@ use crate::{
     CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN,
     SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, VERSION,
 };
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// A long sequential read releases its mapped pages each time it has got this far.
@@ -46,6 +48,8 @@ pub struct Section {
 /// An open segment. Lookups read the mapping directly and allocate nothing.
 pub struct Segment {
     map: Mmap,
+    #[cfg(target_os = "linux")]
+    owns_file: bool,
     caps: u32,
     slice: Option<Slice>,
     files: u32,
@@ -167,6 +171,10 @@ impl Segment {
     /// are immutable.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
+        // Linux can report all pages as resident to readers without file access.
+        // SAFETY: geteuid takes no arguments and has no failure mode.
+        #[cfg(target_os = "linux")]
+        let owns_file = file.metadata()?.uid() == unsafe { libc::geteuid() };
         let map = unsafe { Mmap::map(&file)? };
         if map.len() < MAGIC.len() {
             return Err(Error::Truncated);
@@ -260,7 +268,16 @@ impl Segment {
             }
             _ => return Err(Error::Corrupt("sections do not match the capabilities")),
         };
-        Ok(Self { map, caps, slice, files, table, sections })
+        Ok(Self {
+            map,
+            #[cfg(target_os = "linux")]
+            owns_file,
+            caps,
+            slice,
+            files,
+            table,
+            sections,
+        })
     }
 
     /// Reads the whole segment and accepts it only if it is, byte for byte,
@@ -363,6 +380,41 @@ impl Segment {
         let entry = slice(self.section(SECTION_FILE_IDS), FILE_ID_LEN * id as usize, FILE_ID_LEN)?;
         let catalog_id = u64::from_le_bytes(entry[..8].try_into().unwrap());
         Ok((catalog_id, entry[8..].try_into().unwrap()))
+    }
+
+    /// Queues reads of the mapped ranges before touching the catalog ids.
+    /// The ids from the query evaluator are already sorted.
+    pub(crate) fn prefetch_file_ids(&self, ids: &[u32]) {
+        if ids.len() < 32 {
+            return;
+        }
+        debug_assert!(ids.is_sorted());
+        // SAFETY: _SC_PAGESIZE is a valid selector and takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let section = self.sections[SECTION_FILE_IDS].unwrap();
+        let offset = |id| section.offset + FILE_ID_LEN * id as usize;
+        #[cfg(target_os = "linux")]
+        if self.owns_file
+            && [ids[0], ids[ids.len() / 2], ids[ids.len() - 1]]
+                .into_iter()
+                .all(|id| self.page_resident(offset(id), page))
+        {
+            return;
+        }
+        for range in ids.chunk_by(|&a, &b| (b - a) as usize <= page / FILE_ID_LEN) {
+            let start = offset(range[0]);
+            let end = offset(*range.last().unwrap()) + size_of::<u64>();
+            let _ = self.map.advise_range(Advice::WillNeed, start, end - start);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn page_resident(&self, offset: usize, page: usize) -> bool {
+        let mut resident = 0;
+        // Probe the page cache without faulting in the record.
+        let ptr = self.map.as_ptr().wrapping_add(offset / page * page).cast_mut().cast();
+        // SAFETY: the address is in the mapping and one byte holds the result.
+        unsafe { libc::mincore(ptr, 1, &mut resident) == 0 && resident & 1 != 0 }
     }
 
     fn check_id(&self, id: u32) -> Result<()> {

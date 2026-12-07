@@ -192,7 +192,14 @@ fn select_segment(
     match eval_plan(segment, &plan, deadline, &mut scratch)? {
         MatchSet::Empty => Ok(()),
         MatchSet::All => push_catalog_ids(segment, 0..segment.file_count(), deadline, out),
-        MatchSet::Ids(local) => push_catalog_ids(segment, local.into_iter(), deadline, out),
+        MatchSet::Ids(local) => {
+            for batch in local.chunks(4096) {
+                deadline.check()?;
+                segment.prefetch_file_ids(batch);
+                push_catalog_ids(segment, batch.iter().copied(), deadline, out)?;
+            }
+            Ok(())
+        }
     }
 }
 

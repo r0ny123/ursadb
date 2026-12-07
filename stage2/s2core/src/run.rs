@@ -94,7 +94,10 @@ impl RunWriter {
         for pair in ids.windows(2) {
             put_vlq(&mut self.raw, u64::from(pair[1] - pair[0] - 1));
         }
-        self.write_frames(false)
+        if self.raw.len() >= FRAME {
+            self.write_frames(false)?;
+        }
+        Ok(())
     }
 
     /// Writes the full frames in the buffer, and with `all` the partial one too.
@@ -274,6 +277,10 @@ impl RunReader {
 
     /// The next varint of the partition, or `None` at its end.
     fn next_value(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u64>> {
+        if let Some(&byte) = self.raw.get(self.pos).filter(|&&byte| byte < 128) {
+            self.pos += 1;
+            return Ok(Some(u64::from(byte)));
+        }
         // Fast path: the varint lies within the frame at hand.
         if let Some(Ok((value, len))) = self.raw.get(self.pos..self.pos + 5).map(get_vlq) {
             self.pos += len;
