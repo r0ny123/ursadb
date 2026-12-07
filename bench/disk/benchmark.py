@@ -44,14 +44,10 @@ def sparse_reads(source: Path, count: int, file_bytes: int, seed: int) -> Reads:
         for number, row in enumerate(rows, 1):
             fields = row.split()
             if len(fields) != 2 or not fields[1].isdecimal() or int(fields[1]) <= 0:
-                raise ValueError(
-                    f"{source}:{number}: expected a hash and a positive byte size"
-                )
+                raise ValueError(f"{source}:{number}: expected a hash and a positive byte size")
             sizes.append(int(fields[1]))
     if count > len(sizes):
-        raise ValueError(
-            f"requested {count} SOREL files but the size list has {len(sizes)}"
-        )
+        raise ValueError(f"requested {count} SOREL files but the size list has {len(sizes)}")
 
     rng = random.Random(seed)
     sampled = rng.sample(sizes, count)
@@ -66,7 +62,7 @@ def sparse_reads(source: Path, count: int, file_bytes: int, seed: int) -> Reads:
     gaps = sorted(rng.randrange(free_blocks + 1) for _ in sampled)
     reads = []
     used = 0
-    for size, length, gap in zip(sampled, blocks, gaps):
+    for size, length, gap in zip(sampled, blocks, gaps, strict=True):
         reads.append(((used + gap) * ALIGNMENT, size))
         used += length
     rng.shuffle(reads)
@@ -110,9 +106,7 @@ def read_pass(fd: int, reads: Reads, depth: int, latency: bool) -> dict[str, flo
     else:
         with ThreadPoolExecutor(max_workers=depth) as pool:
             try:
-                futures = [
-                    pool.submit(worker, reads[lane::depth]) for lane in range(depth)
-                ]
+                futures = [pool.submit(worker, reads[lane::depth]) for lane in range(depth)]
                 results = [future.result() for future in futures]
             finally:
                 ready.abort()
@@ -130,23 +124,17 @@ def read_pass(fd: int, reads: Reads, depth: int, latency: bool) -> dict[str, flo
     return metrics
 
 
-def aggregate(
-    runs: list[dict[str, float]], cache: str, **details: object
-) -> Measurement:
+def aggregate(runs: list[dict[str, float]], cache: str, **details: object) -> Measurement:
     medians = {key: statistics.median(run[key] for run in runs) for key in runs[0]}
     spreads = {
-        key: 100
-        * (max(run[key] for run in runs) - min(run[key] for run in runs))
-        / value
+        key: 100 * (max(run[key] for run in runs) - min(run[key] for run in runs)) / value
         for key, value in medians.items()
     }
     return {
         "runs": runs,
         "median": medians,
         "spread_pct": spreads,
-        "unstable_metrics": [
-            key for key, spread in spreads.items() if spread > SPREAD_LIMIT_PCT
-        ],
+        "unstable_metrics": [key for key, spread in spreads.items() if spread > SPREAD_LIMIT_PCT],
         "cache": cache,
         "details": details,
     }
@@ -200,9 +188,7 @@ def sweep(rules_path: Path, manifest: Path) -> Measurement:
         import yara_x
         from backports import zstd
     except ImportError as error:
-        raise ValueError(
-            "install yara-x and backports.zstd to run the sweep"
-        ) from error
+        raise ValueError("install yara-x and backports.zstd to run the sweep") from error
 
     with rules_path.open("rb") as pack:
         rules = yara_x.Rules.deserialize_from(pack)
@@ -227,8 +213,7 @@ def sweep(rules_path: Path, manifest: Path) -> Measurement:
         scanner = yara_x.Scanner(rules)
         scanner.set_timeout(600)
         rule_matches = sum(
-            len(scanner.scan(zstd.decompress(frame)).matching_rules)
-            for frame in encoded
+            len(scanner.scan(zstd.decompress(frame)).matching_rules) for frame in encoded
         )
         runs = []
         for _ in range(REPEATS):
@@ -295,9 +280,7 @@ def projection(
         "transfer_ms": transfer_us / 1_000,
         "grams_per_query": grams_per_query,
         "posting_lists_per_segment": sum(count for count, _ in posting_lists),
-        "posting_lists": [
-            {"count": count, "bytes": size} for count, size in posting_lists
-        ],
+        "posting_lists": [{"count": count, "bytes": size} for count, size in posting_lists],
         "requests_per_segment": sum(requests.values()),
         "requests_by_kib": requests,
         "target_ms": target_ms,
@@ -322,16 +305,12 @@ def storage_details(directory: Path) -> dict[str, str | None]:
     major_minor = f"{os.major(device)}:{os.minor(device)}"
     mount = Path("/")
     filesystem = source = None
-    for line in (
-        Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines()
-    ):
+    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
         fields = line.split()
         if fields[2] != major_minor:
             continue
         mountpoint = Path(unescape_mount_field(fields[4]))
-        if directory.is_relative_to(mountpoint) and len(mountpoint.parts) >= len(
-            mount.parts
-        ):
+        if directory.is_relative_to(mountpoint) and len(mountpoint.parts) >= len(mount.parts):
             mount = mountpoint
             separator = fields.index("-")
             filesystem, source = fields[separator + 1 : separator + 3]
@@ -414,9 +393,7 @@ def arguments() -> argparse.Namespace:
         default=12,
         help="seed for sampling, layout and random offsets",
     )
-    parser.add_argument(
-        "--rules", type=Path, help="compiled YARA-X pack for the optional sweep"
-    )
+    parser.add_argument("--rules", type=Path, help="compiled YARA-X pack for the optional sweep")
     parser.add_argument(
         "--sweep-files", type=Path, help="manifest of raw sweep paths, one per line"
     )
@@ -442,22 +419,14 @@ def arguments() -> argparse.Namespace:
         parser.error("this benchmark requires Linux")
     if sys.version_info < (3, 11):
         parser.error("this benchmark requires Python 3.11 or later")
-    if (
-        not 1 <= args.size_mib <= 2048
-        or args.random_reads < 32
-        or args.sparse_count < 1
-    ):
-        parser.error(
-            "use 1–2048 MiB, at least 32 random reads and at least one sparse file"
-        )
+    if not 1 <= args.size_mib <= 2048 or args.random_reads < 32 or args.sparse_count < 1:
+        parser.error("use 1–2048 MiB, at least 32 random reads and at least one sparse file")
     if (args.rules is None) != (args.sweep_files is None):
         parser.error("--rules and --sweep-files must be given together")
     projection_args = (args.grams_per_query, args.posting_list, args.target_ms)
     if any(value is not None for value in projection_args):
         if any(value is None for value in projection_args):
-            parser.error(
-                "--grams-per-query, --posting-list and --target-ms must be given together"
-            )
+            parser.error("--grams-per-query, --posting-list and --target-ms must be given together")
         if sum(count for count, _ in args.posting_list) > args.grams_per_query:
             parser.error("posting-list count cannot exceed the query's gram count")
         if not math.isfinite(args.target_ms) or args.target_ms <= 0:
@@ -471,9 +440,7 @@ def main() -> None:
     file_bytes = args.size_mib * MIB
     space = os.statvfs(args.directory)
     if file_bytes > space.f_bavail * space.f_frsize:
-        raise ValueError(
-            "not enough free space for the scratch file; reduce --size-mib"
-        )
+        raise ValueError("not enough free space for the scratch file; reduce --size-mib")
     storage = storage_details(args.directory)
     load_start = os.getloadavg()
     sparse = (
@@ -495,9 +462,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ursadb-disk-", dir=args.directory) as tmp:
         path = Path(tmp) / "data"
         fill_file(path, file_bytes)
-        rates["sequential_direct_qd1"] = measure_reads(
-            path, [sequential] * REPEATS, latency=False
-        )
+        rates["sequential_direct_qd1"] = measure_reads(path, [sequential] * REPEATS, latency=False)
         rates["sequential_buffered"] = measure_reads(
             path, [sequential] * REPEATS, direct=False, latency=False
         )
@@ -515,9 +480,7 @@ def main() -> None:
             )
             posting[size] = rates[f"posting_{size}k"] = measure_reads(path, batches)
         if sparse is not None:
-            rates["sparse_fetch"] = measure_reads(
-                path, [sparse] * REPEATS, direct=False
-            )
+            rates["sparse_fetch"] = measure_reads(path, [sparse] * REPEATS, direct=False)
     if args.rules is not None:
         rates["sweep"] = sweep(args.rules, args.sweep_files)
 
@@ -548,9 +511,7 @@ def main() -> None:
     write_report(args.output, report)
     print(cache_note)
     for name, result in rates.items():
-        metrics = ", ".join(
-            f"{key} {value:.2f}" for key, value in result["median"].items()
-        )
+        metrics = ", ".join(f"{key} {value:.2f}" for key, value in result["median"].items())
         unstable = ", ".join(result["unstable_metrics"])
         flag = f" [spread >{SPREAD_LIMIT_PCT}%: {unstable}]" if unstable else ""
         print(f"{name} ({result['cache']}): {metrics}{flag}")

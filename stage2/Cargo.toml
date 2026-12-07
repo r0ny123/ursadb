@@ -6,6 +6,7 @@ members = ["s2core", "s2", "s2py"]
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+publish = false
 
 [profile.release]
 debug = 1

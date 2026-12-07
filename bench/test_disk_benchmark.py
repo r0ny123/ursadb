@@ -67,17 +67,15 @@ def test_disk_benchmark(tmp_path, with_sweep):
     if with_sweep:
         pack = tmp_path / "pack.yarc"
         with pack.open("wb") as output:
-            yara_x.compile(
-                'rule marker { strings: $a = "marker" condition: $a }'
-            ).serialize_into(output)
+            yara_x.compile('rule marker { strings: $a = "marker" condition: $a }').serialize_into(
+                output
+            )
         (tmp_path / "sample").write_bytes(b"marker" * 4096)
         manifest = tmp_path / "files.txt"
         manifest.write_text("sample\n", encoding="ascii")
         command.extend(["--rules", str(pack), "--sweep-files", str(manifest)])
 
-    result = subprocess.run(
-        command, capture_output=True, text=True, timeout=30, check=False
-    )
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     data = json.loads(report.read_text(encoding="utf-8"))
     measurements = data["measurements"]
@@ -98,10 +96,7 @@ def test_disk_benchmark(tmp_path, with_sweep):
     for run in measurements["random_4k_qd32"]["runs"]:
         assert 0 < run["mean_in_flight"] <= 32
     for size in (4, 16, 64):
-        assert (
-            measurements[f"posting_{size}k"]["details"]["bytes_per_run"]
-            == size * 1024 * 64
-        )
+        assert measurements[f"posting_{size}k"]["details"]["bytes_per_run"] == size * 1024 * 64
     sparse = measurements["sparse_fetch"]
     assert sparse["cache"] == "scratch_file_evicted"
     assert sparse["details"]["bytes_per_run"] == 129497
@@ -131,17 +126,13 @@ def test_disk_benchmark(tmp_path, with_sweep):
         assert sweep["details"]["warmup_passes"] == 1
         assert sweep["details"]["rule_matches"] == 1
         for run in sweep["runs"]:
-            assert run["MBps_per_core_cpu"] == pytest.approx(
-                6 * 4096 / 1e6 / run["cpu_s"]
-            )
+            assert run["MBps_per_core_cpu"] == pytest.approx(6 * 4096 / 1e6 / run["cpu_s"])
 
     projection = data["projection"]
     assert projection["grams_per_query"] == 10
     assert projection["posting_lists_per_segment"] == 8
     assert projection["requests_per_segment"] == 10
-    assert projection["segments_per_disk"] == math.floor(
-        500 / projection["ms_per_segment"]
-    )
+    assert projection["segments_per_disk"] == math.floor(500 / projection["ms_per_segment"])
     sequential_MBps = measurements["sequential_direct_qd1"]["median"]["MBps"]
     expected_us = sum(
         count
@@ -152,10 +143,7 @@ def test_disk_benchmark(tmp_path, with_sweep):
         for size, count in [(4, 6), (16, 2), (64, 2)]
     )
     assert projection["ms_per_segment"] == pytest.approx(expected_us / 1_000)
-    assert (
-        f"Projected segments per disk: {projection['segments_per_disk']}"
-        in result.stdout
-    )
+    assert f"Projected segments per disk: {projection['segments_per_disk']}" in result.stdout
     assert not list(tmp_path.glob("ursadb-disk-*"))
 
 
@@ -299,9 +287,7 @@ def test_requires_python_311(monkeypatch, capsys):
 
 
 def test_rejects_scratch_file_larger_than_free_space(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        os, "statvfs", lambda _path: SimpleNamespace(f_bavail=1, f_frsize=4096)
-    )
+    monkeypatch.setattr(os, "statvfs", lambda _path: SimpleNamespace(f_bavail=1, f_frsize=4096))
     monkeypatch.setattr(
         sys, "argv", [str(BENCHMARK), "--directory", str(tmp_path), "--size-mib", "1"]
     )
@@ -352,14 +338,10 @@ def test_signal_removes_scratch_file(tmp_path, signum):
         "--sparse-count",
         "1",
     ]
-    with subprocess.Popen(
-        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-    ) as process:
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
         try:
             deadline = time.monotonic() + 5
-            while (
-                not list(tmp_path.glob("ursadb-disk-*/data")) and process.poll() is None
-            ):
+            while not list(tmp_path.glob("ursadb-disk-*/data")) and process.poll() is None:
                 assert time.monotonic() < deadline, "scratch file was never created"
                 time.sleep(0.001)
             assert process.poll() is None
