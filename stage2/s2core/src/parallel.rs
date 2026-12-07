@@ -13,7 +13,7 @@
 //! into one. In the final merge, workers each merge and encode whole
 //! partitions, and one thread appends them to the segment in gram order.
 //!
-//! Memory: a worker holds its buffer of pairs (and half as much again while
+//! Memory: a worker holds its buffer of pairs (and as much again while
 //! sorting) plus one 4 MiB chunk with its grams, some tens of megabytes,
 //! however large the files. A merge holds one frame per run and the longest
 //! posting list, 4 bytes per file. In the final merge every worker does,
@@ -59,7 +59,7 @@ pub struct BuildOptions {
     /// one per core, at most 8.
     pub workers: usize,
     /// Bytes of (gram, file) pairs a worker buffers before it spills a run.
-    /// Sorting them takes half as much again.
+    /// Sorting may take as much again.
     pub run_bytes: usize,
     /// The most runs one merge reads at once. An interrupted build cannot
     /// be continued with another value.
@@ -97,6 +97,7 @@ const CHECKPOINT_BYTES: u64 = 16 << 20;
 const ENTRY_LEN: usize = 40;
 /// Files are scanned this many bytes at a time.
 const CHUNK: usize = 4 << 20;
+const PAIR_BUCKET_BITS: u32 = 8;
 
 struct Run {
     id: u64,
@@ -334,9 +335,11 @@ struct Worker<'a> {
     options: &'a BuildOptions,
     table: &'a File,
     shared: &'a Mutex<Shared<'a>>,
-    /// Per gram kind, `gram << 32 | file id`, of the files `first..end` and
-    /// of file `end` as far as it has been read.
-    pairs: [Vec<u64>; 3],
+    /// Pairs (`gram << 32 | file id`) bucketed by gram kind and prefix.
+    pairs: [Vec<Vec<u64>>; 3],
+    buffered: usize,
+    found: [Vec<u32>; 3],
+    data: Vec<u8>,
     first: u32,
     end: u32,
     /// Bytes of input behind `pairs`.
@@ -371,7 +374,8 @@ impl Worker<'_> {
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let mut file = crate::open_input(path, *stored).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
-        let mut data = Vec::new();
+        let mut data = std::mem::take(&mut self.data);
+        data.clear();
         loop {
             // Keep the last 7 bytes, so that grams across the cut are seen.
             // The grams within them come up twice, as does every gram that
@@ -381,19 +385,7 @@ impl Worker<'_> {
             let read = (&mut file).take(CHUNK as u64).read_to_end(&mut data).map_err(named)?;
             hasher.update(&data[kept..]);
             size += read as u64;
-            let mut found: [Vec<u32>; 3] = Default::default();
-            grams::scan(&data, |kind, gram| {
-                let found = &mut found[kind as usize];
-                // Skipping an immediate repeat is cheap and thins out padding.
-                if self.wanted[key_of(kind, gram) as usize] && found.last() != Some(&gram) {
-                    found.push(gram);
-                }
-            });
-            for (pairs, mut grams) in self.pairs.iter_mut().zip(found) {
-                grams.sort_unstable();
-                grams.dedup();
-                pairs.extend(grams.iter().map(|&gram| u64::from(gram) << 32 | u64::from(id)));
-            }
+            self.collect_pairs(id, &data);
             self.input += read as u64;
             let last = read < CHUNK;
             if last {
@@ -405,20 +397,83 @@ impl Worker<'_> {
             }
             // The input bound keeps runs coming, and so limits the work a
             // crash can lose, when a slice keeps few grams.
-            let buffered = 8 * self.pairs.iter().map(Vec::len).sum::<usize>();
             let run_bytes = self.options.run_bytes;
-            if buffered >= run_bytes || self.input / 8 >= run_bytes as u64 {
+            if self.buffered >= run_bytes || self.input / 8 >= run_bytes as u64 {
                 self.spill()?;
             }
             if last {
+                self.data = data;
                 return Ok(());
             }
         }
     }
 
+    fn collect_pairs(&mut self, id: u32, data: &[u8]) {
+        let g3_enabled = self.options.caps & Kind::G3.cap() != 0;
+        let derived_g3 = g3_enabled && self.options.caps & Kind::G4.cap() != 0;
+        let found = &mut self.found;
+        // A small cache drops nearby exact repeats before sorting. A
+        // collision only makes a repeat make it through to the sort.
+        let mut recent_g4 = [0; 4096];
+        let emit = |kind: Kind, gram: u32| {
+            if !self.wanted[key_of(kind, gram) as usize] {
+                return;
+            }
+            if kind == Kind::G4 && gram != 0 {
+                let slot = (gram.wrapping_mul(0x9e37_79b9) >> 20) as usize;
+                let last = &mut recent_g4[slot];
+                if *last == gram {
+                    return;
+                }
+                *last = gram;
+            }
+            let found = &mut found[kind as usize];
+            if found.last() != Some(&gram) {
+                found.push(gram);
+            }
+        };
+        if derived_g3 || !g3_enabled {
+            grams::scan_windows::<false>(data, emit);
+        } else {
+            grams::scan(data, emit);
+        }
+        for grams in found.iter_mut() {
+            if grams.len() < 512 {
+                grams.sort_unstable();
+            } else {
+                radsort::sort(grams);
+            }
+            grams.dedup();
+        }
+        if derived_g3 {
+            // A g4 and its g3 prefix share a partition. Only the last
+            // three bytes of the chunk have no corresponding g4.
+            let [g4, _, g3] = found;
+            g3.extend(g4.iter().map(|gram| gram >> 8));
+            g3.dedup();
+            if let Some(&[a, b, c]) = data.last_chunk::<3>() {
+                let gram = u32::from_be_bytes([0, a, b, c]);
+                if self.wanted[key_of(Kind::G3, gram) as usize] {
+                    if let Err(at) = g3.binary_search(&gram) {
+                        g3.insert(at, gram);
+                    }
+                }
+            }
+        }
+        for ((kind, buckets), grams) in Kind::ALL.into_iter().zip(&mut self.pairs).zip(found) {
+            let bucket = |gram| (gram >> (kind.key_bits() - PAIR_BUCKET_BITS)) as usize;
+            for group in grams.chunk_by(|&a, &b| bucket(a) == bucket(b)) {
+                buckets[bucket(group[0])]
+                    .extend(group.iter().map(|&gram| u64::from(gram) << 32 | u64::from(id)));
+            }
+            self.buffered += 8 * grams.len();
+            grams.clear();
+        }
+    }
+
     /// Writes the buffered pairs as a run that completes the files `first..end`.
     fn spill(&mut self) -> Result<()> {
-        if self.first == self.end && self.pairs.iter().all(Vec::is_empty) {
+        if self.first == self.end && self.buffered == 0 {
             return Ok(());
         }
         let (id, tmp) = {
@@ -428,23 +483,28 @@ impl Worker<'_> {
         };
         let mut run = RunWriter::create(&tmp, self.first)?;
         let mut ids = Vec::new();
-        for (kind, pairs) in Kind::ALL.into_iter().zip(&mut self.pairs) {
-            // The buffer is one sorted stretch per chunk, which this sort
-            // merges rather than starting over.
-            pairs.sort();
-            for list in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
-                ids.clear();
-                ids.extend(list.iter().map(|&pair| pair as u32));
-                ids.dedup();
-                run.push(kind, (list[0] >> 32) as u32, &ids)?;
+        for (kind, buckets) in Kind::ALL.into_iter().zip(&mut self.pairs) {
+            for pairs in buckets {
+                let mut pairs = std::mem::take(pairs);
+                // Pairs arrive in file order. Stable sorting by gram preserves it.
+                if pairs.len() < 512 {
+                    pairs.sort_unstable();
+                } else {
+                    radsort::sort_by_key(&mut pairs, |pair| (pair >> 32) as u32);
+                }
+                for list in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
+                    ids.clear();
+                    ids.extend(list.iter().map(|&pair| pair as u32));
+                    ids.dedup();
+                    run.push(kind, (list[0] >> 32) as u32, &ids)?;
+                }
             }
-            pairs.clear();
         }
         let bytes = run.finish(keys(self.options).map(|(_, key)| key))?;
         let run = Run { id, files: self.first..self.end, bytes };
         self.table.sync_data()?;
         self.shared.lock().unwrap().scratch.record(run, None, &tmp)?;
-        (self.first, self.input) = (self.end, 0);
+        (self.first, self.input, self.buffered) = (self.end, 0, 0);
         Ok(())
     }
 }
@@ -471,9 +531,22 @@ fn shingle(
     let shared = &Mutex::new(Shared { scratch, spans });
     std::thread::scope(|scope| {
         let work = || {
-            let (pairs, first, end, input) = Default::default();
-            let mut worker =
-                Worker { inputs, wanted, options, table, shared, pairs, first, end, input };
+            let pairs = std::array::from_fn(|_| vec![Vec::new(); 1 << PAIR_BUCKET_BITS]);
+            let (buffered, found, data, first, end, input) = Default::default();
+            let mut worker = Worker {
+                inputs,
+                wanted,
+                options,
+                table,
+                shared,
+                pairs,
+                buffered,
+                found,
+                data,
+                first,
+                end,
+                input,
+            };
             let result = worker.run();
             if result.is_err() {
                 // Let the other workers spill what they have and stop.
@@ -500,8 +573,8 @@ fn keys(options: &BuildOptions) -> impl Iterator<Item = (Kind, u32)> + '_ {
 struct Merger {
     readers: Vec<RunReader>,
     unpack: Unpacker,
-    /// The next gram of each reader that has one in the current partition.
-    heap: BinaryHeap<Reverse<(u32, usize)>>,
+    /// The next gram and reader index, packed as `gram << 32 | reader`.
+    heap: BinaryHeap<Reverse<u64>>,
     ids: Vec<u32>,
 }
 
@@ -524,12 +597,18 @@ impl Merger {
         mut sink: impl FnMut(u32, &[u32]) -> Result<()>,
     ) -> Result<()> {
         for (at, reader) in self.readers.iter_mut().enumerate() {
+            let at = u32::try_from(at).map_err(|_| Error::Invalid("too many runs to merge"))?;
             reader.enter(key)?;
-            self.heap.extend(reader.next_gram(&mut self.unpack)?.map(|gram| Reverse((gram, at))));
+            self.heap.extend(
+                reader
+                    .next_gram(&mut self.unpack)?
+                    .map(|gram| Reverse(u64::from(gram) << 32 | u64::from(at))),
+            );
         }
         let mut current = None;
         while let Some(mut top) = self.heap.peek_mut() {
-            let Reverse((gram, at)) = *top;
+            let Reverse(entry) = *top;
+            let (gram, at) = ((entry >> 32) as u32, entry as u32);
             if current != Some(gram) {
                 if let Some(done) = current.replace(gram) {
                     sink(done, &self.ids)?;
@@ -537,7 +616,7 @@ impl Merger {
                 self.ids.clear();
             }
             // Readers come up in file order, so the ids stay ascending.
-            let (reader, had) = (&mut self.readers[at], self.ids.len());
+            let (reader, had) = (&mut self.readers[at as usize], self.ids.len());
             reader.ids(&mut self.unpack, &mut self.ids)?;
             // A file cut across two runs is in both.
             if had > 0 && self.ids[had] <= self.ids[had - 1] {
@@ -547,7 +626,7 @@ impl Merger {
                 self.ids.remove(had);
             }
             match reader.next_gram(&mut self.unpack)? {
-                Some(gram) => *top = Reverse((gram, at)),
+                Some(gram) => *top = Reverse(u64::from(gram) << 32 | u64::from(at)),
                 None => drop(PeekMut::pop(top)),
             }
         }

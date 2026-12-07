@@ -1,4 +1,7 @@
-use s2core::{select, Builder, Error, Query, Segment, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
+use s2core::{
+    select, Builder, Error, FileEntry, Kind, Query, Segment, SegmentWriter, CAP_ALL, CAP_G3,
+    CAP_G4, CAP_SIZE, CAP_W4,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -203,6 +206,27 @@ fn multi_segment_sorted_and_deduped() {
     let json = r#"{"or":[{"and":[{"lit":"616c706861"},{"size":[[6,100]]}]},
         {"min":2,"of":[{"lit":"62657461"},{"lit":"657461"}]}]}"#;
     assert_eq!(ids(&[&s1, &s2], json), [10, 30, 50]);
+}
+
+#[test]
+fn maps_sparse_candidates_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let count = 8_192;
+    let local: Vec<_> = (0..count).filter(|&id| id < 1024 || id % 2 == 0 && id > 1536).collect();
+    let catalog_id = |id| u64::MAX - u64::from(id) / 2;
+    let mut writer = SegmentWriter::create(&path, CAP_G4, None, count).unwrap();
+    writer.push(Kind::G4, u32::from_be_bytes(*b"abcd"), &local).unwrap();
+    writer
+        .finish((0..count).map(|id| FileEntry {
+            catalog_id: catalog_id(id),
+            size: 4,
+            sha256: [0; 32],
+        }))
+        .unwrap();
+    let segment = Segment::open(&path).unwrap();
+    let want: BTreeSet<_> = local.into_iter().map(catalog_id).collect();
+    assert_eq!(ids(&[&segment], r#"{"lit":"61626364"}"#), want.into_iter().collect::<Vec<_>>());
 }
 
 fn gen_query(rng: &mut Rng, depth: usize, tokens: &[&[u8]]) -> Query {

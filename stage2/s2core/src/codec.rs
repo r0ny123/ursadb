@@ -170,6 +170,12 @@ fn gaps(ids: &[u32]) -> impl Iterator<Item = u64> + '_ {
 
 /// Appends one list. `ids` must be non-empty, strictly ascending and below `universe`.
 pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
+    if let [id] = *ids {
+        // For one u32, Elias-Fano is at least as long as the varint.
+        out.push(2);
+        put_vlq(out, u64::from(id));
+        return;
+    }
     let ef = Ef::new(ids.len(), universe);
     let use_ef = ef.byte_len() < gaps(ids).map(vlq_len).sum();
     put_vlq(out, (ids.len() as u64) << 1 | u64::from(use_ef));

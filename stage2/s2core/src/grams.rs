@@ -19,11 +19,15 @@
 use crate::Kind;
 
 /// Calls `emit` for every gram occurrence in `data`, in offset order.
-pub fn scan(data: &[u8], mut emit: impl FnMut(Kind, u32)) {
+pub fn scan(data: &[u8], emit: impl FnMut(Kind, u32)) {
+    scan_windows::<true>(data, emit);
+}
+
+pub(crate) fn scan_windows<const G3: bool>(data: &[u8], mut emit: impl FnMut(Kind, u32)) {
     let mut window = 0u64;
     for (i, &byte) in data.iter().enumerate() {
         window = window << 8 | u64::from(byte);
-        if i >= 2 {
+        if G3 && i >= 2 {
             emit(Kind::G3, window as u32 & 0xff_ffff);
         }
         if i >= 3 {

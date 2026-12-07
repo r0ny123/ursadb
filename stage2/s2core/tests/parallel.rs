@@ -2,7 +2,7 @@
 
 use s2core::{
     build, BuildOptions, Builder, Error, FileEntry, Kind, Segment, SegmentWriter, Slice, CAP_ALL,
-    CAP_SLICE,
+    CAP_G3, CAP_G4, CAP_SLICE,
 };
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
@@ -109,6 +109,24 @@ fn large_file_spans_runs() {
     let options = BuildOptions { workers: 2, run_bytes: 1 << 16, fan_in: 2, ..Default::default() };
     build(&segment, dir.path(), &inputs, &options).unwrap();
     assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, None));
+}
+
+#[test]
+fn three_byte_tail_survives_partition_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [b"xyz".to_vec(), b"ABCDxyz".to_vec(), b"ABxyzCD".to_vec()];
+    let inputs = inputs(dir.path(), &files);
+    let gram = u32::from_be_bytes(*b"\0xyz");
+    let part = Kind::G3.partition(gram) as u16;
+    let slice = Some(Slice::new(part, part + 1, 1).unwrap());
+    for caps in [CAP_G3, CAP_G3 | CAP_G4] {
+        let path = dir.path().join(format!("segment-{caps}"));
+        build(&path, dir.path(), &inputs, &BuildOptions { caps, slice, ..Default::default() })
+            .unwrap();
+        let segment = Segment::open(&path).unwrap();
+        let ids = segment.postings(Kind::G3, gram).unwrap().unwrap().to_vec().unwrap();
+        assert_eq!(ids, [0, 1, 2]);
+    }
 }
 
 #[test]
