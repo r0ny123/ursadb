@@ -4,6 +4,7 @@ description = "Stage-2 index segments: format, writer, reader and reference buil
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 crc32c = "0.6"
