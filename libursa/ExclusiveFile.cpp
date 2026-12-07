@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 ExclusiveFile::ExclusiveFile(const std::string &path) {
-    fd = open(path.c_str(), O_CREAT | O_EXCL, 0666);
+    fd = open(path.c_str(), O_CREAT | O_EXCL | O_CLOEXEC, 0644);
 }
 
 ExclusiveFile::~ExclusiveFile() {
