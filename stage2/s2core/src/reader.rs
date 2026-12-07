@@ -62,7 +62,8 @@ pub(crate) fn prefetch(bytes: &[u8]) {
 /// `pos`: keeps the reads one request ahead of it. `ahead` is how far they
 /// have been asked for.
 fn prefetch_ahead(bytes: &[u8], pos: usize, ahead: &mut usize) {
-    if pos + AHEAD_BYTES > *ahead {
+    // `pos` can come from a damaged directory, so it may be anywhere.
+    if pos.saturating_add(AHEAD_BYTES) > *ahead {
         let from = pos.max(*ahead).min(bytes.len());
         *ahead = from + AHEAD_BYTES;
         prefetch(&bytes[from..bytes.len().min(*ahead)]);

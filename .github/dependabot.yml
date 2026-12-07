@@ -11,7 +11,7 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: cargo
-    directory: /stage2
+    directories: [/stage2, /stage2/fuzz]
     target-branch: dev
     schedule:
       interval: monthly
