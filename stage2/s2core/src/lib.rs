@@ -145,7 +145,7 @@ impl Kind {
     }
 
     /// Width of this kind's keys: g3 grams are 24-bit numbers.
-    pub fn key_bits(self) -> u32 {
+    pub const fn key_bits(self) -> u32 {
         [32, 32, 24][self as usize]
     }
 

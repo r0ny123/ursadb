@@ -1,6 +1,6 @@
 //! Streaming segment writer.
 
-use crate::codec::{put_list, Ef};
+use crate::codec::{put_list_into, Ef};
 use crate::{
     beside, header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE,
     CAP_SLICE, MAGIC, PARTITION_BITS, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE,
@@ -9,6 +9,7 @@ use crate::{
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +37,20 @@ pub(crate) trait Out {
     fn write(&mut self, bytes: &[u8]) -> Result<()>;
 }
 
+/// Computes the CRC32C of `len` bytes starting at `offset` in `file`.
+fn crc_file(file: &File, mut offset: u64, mut len: u64) -> io::Result<u32> {
+    let mut buf = vec![0u8; (len as usize).min(1 << 20)];
+    let mut crc = 0;
+    while len > 0 {
+        let chunk = (len as usize).min(buf.len());
+        file.read_exact_at(&mut buf[..chunk], offset)?;
+        crc = crc32c::crc32c_append(crc, &buf[..chunk]);
+        offset += chunk as u64;
+        len -= chunk as u64;
+    }
+    Ok(crc)
+}
+
 /// A buffered file that tracks the checksum and extent of the section being written.
 struct Sink {
     file: BufWriter<File>,
@@ -51,14 +66,19 @@ impl Sink {
         Ok(Self { file: BufWriter::with_capacity(1 << 20, file), pos: 0, start: 0, crc: 0 })
     }
 
-    /// Reopens a file cut back to the `pos` bytes a checkpoint covers.
-    fn reopen(path: &Path, [pos, start, crc]: [u64; 3]) -> io::Result<Self> {
+    /// Reopens a file cut back to the `pos` bytes a checkpoint covers,
+    /// checking the partial section's checksum.
+    fn reopen(path: &Path, [pos, start, crc]: [u64; 3]) -> Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        if file.metadata()?.len() < pos {
+        if file.metadata()?.len() < pos || start > pos {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "file shorter than its checkpoint",
-            ));
+            )
+            .into());
+        }
+        if crc_file(&file, start, pos - start)? != crc as u32 {
+            return Err(Error::Checksum("resumed section"));
         }
         file.set_len(pos)?;
         file.seek(SeekFrom::End(0))?;
@@ -252,8 +272,9 @@ const _: () = assert!(PARTITION_BITS + BLOCK_BITS <= 24);
 /// [`SegmentWriter::push_partition`] adds them.
 pub(crate) struct Partition {
     files: u64,
-    /// Grams pushed: the first and the last.
-    grams: Option<(u32, u32)>,
+    /// Grams pushed: the first and the last (valid iff `!lists.is_empty()`).
+    first_gram: u32,
+    last_gram: u32,
     lists: Vec<u8>,
     /// Finished blocks, their posting offsets counted from the partition's
     /// start; each block's number and where it ends.
@@ -263,6 +284,7 @@ pub(crate) struct Partition {
     block: u32,
     slots: Vec<u16>,
     offsets: Vec<u64>,
+    scratch: Vec<u8>,
 }
 
 impl Partition {
@@ -270,32 +292,58 @@ impl Partition {
     pub(crate) fn new(files: u64) -> Self {
         Self {
             files,
-            grams: None,
+            first_gram: 0,
+            last_gram: 0,
             lists: Vec::new(),
             blocks: Vec::new(),
             ends: Vec::new(),
             block: 0,
             slots: Vec::new(),
             offsets: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
+    pub(crate) fn reset(&mut self, files: u64) {
+        self.files = files;
+        self.first_gram = 0;
+        self.last_gram = 0;
+        self.lists.clear();
+        self.blocks.clear();
+        self.ends.clear();
+        self.block = 0;
+        self.slots.clear();
+        self.offsets.clear();
+    }
+
     /// Adds the posting list of `gram`, as [`SegmentWriter::push`] does.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, gram: u32, ids: &[u32]) -> Result<()> {
         check_ids(ids, self.files)?;
-        let first = match self.grams {
-            Some((_, last)) if last >= gram => return Err(Error::Invalid("grams out of order")),
-            Some((first, _)) => first,
-            None => gram,
-        };
-        self.grams = Some((first, gram));
+        self.push_ascending(gram, ids)
+    }
+
+    /// Adds a non-empty, strictly ascending posting list of `gram`.
+    #[inline]
+    pub(crate) fn push_ascending(&mut self, gram: u32, ids: &[u32]) -> Result<()> {
+        if ids.last().is_none_or(|&id| u64::from(id) >= self.files)
+            || !ids.is_sorted_by(|a, b| a < b)
+        {
+            return Err(Error::Invalid("file ids empty, out of range or not ascending"));
+        }
+        if self.lists.is_empty() {
+            self.first_gram = gram;
+        } else if self.last_gram >= gram {
+            return Err(Error::Invalid("grams out of order"));
+        }
+        self.last_gram = gram;
         if gram >> BLOCK_BITS != self.block {
             self.end_block();
             self.block = gram >> BLOCK_BITS;
         }
         self.slots.push((gram as usize % BLOCK_GRAMS) as u16);
         self.offsets.push(self.lists.len() as u64);
-        put_list(&mut self.lists, ids, self.files);
+        put_list_into(&mut self.lists, ids, self.files, &mut self.scratch);
         Ok(())
     }
 
@@ -384,6 +432,7 @@ pub struct SegmentWriter {
     last_gram: Option<u32>,
     directory: Directory,
     encoded: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 impl Drop for SegmentWriter {
@@ -455,6 +504,7 @@ impl SegmentWriter {
             last_gram: None,
             directory: Directory::new(),
             encoded: Vec::new(),
+            scratch: Vec::new(),
         };
         // The header is written last; leave room for it.
         writer.out.write(&vec![0; header_len(writer.section_count())])?;
@@ -475,17 +525,18 @@ impl SegmentWriter {
         self.begin(kind, gram)?;
         self.directory.add(gram, self.out.offset(), &mut self.spool)?;
         self.encoded.clear();
-        put_list(&mut self.encoded, ids, self.files);
+        put_list_into(&mut self.encoded, ids, self.files, &mut self.scratch);
         self.out.write(&self.encoded)
     }
 
     /// Adds a partition's lists of grams of `kind`, after those pushed
     /// before. It must have been made for this writer's file count, and no
     /// list of the partition may be pushed by [`push`](Self::push).
-    pub(crate) fn push_partition(&mut self, kind: Kind, mut partition: Partition) -> Result<()> {
-        let Some((first, last)) = partition.grams else {
+    pub(crate) fn push_partition(&mut self, kind: Kind, partition: &mut Partition) -> Result<()> {
+        if partition.lists.is_empty() {
             return Ok(());
-        };
+        }
+        let (first, last) = (partition.first_gram, partition.last_gram);
         if partition.files != self.files || kind.partition(first) != kind.partition(last) {
             return Err(Error::Invalid("partition of another segment"));
         }
@@ -573,13 +624,23 @@ impl SegmentWriter {
         words.extend(directory.slots.iter().map(|&slot| u64::from(slot)));
         words.push(directory.offsets.len() as u64);
         words.extend(&directory.offsets);
-        Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
+        let mut blob: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        blob.extend(u64::from(crc32c::crc32c(&blob)).to_le_bytes());
+        Ok(blob)
     }
 
     /// Continues a writer made with [`create_in`](Self::create_in) from one
     /// of its [`checkpoint`](Self::checkpoint)s, dropping whatever was
     /// written after it.
     pub fn resume(dir: &Path, path: &Path, checkpoint: &[u8]) -> Result<Self> {
+        // A CRC32C of the rest closes the checkpoint: the checks below
+        // cannot tell a damaged directory offset from a real one.
+        let Some((checkpoint, _)) = checkpoint
+            .split_last_chunk::<8>()
+            .filter(|(rest, crc)| u64::from(crc32c::crc32c(rest)) == u64::from_le_bytes(**crc))
+        else {
+            return Err(Error::Invalid("checkpoint is damaged"));
+        };
         let mut words = Words(checkpoint.chunks_exact(8));
         let [tmp, spool_path] = part_paths(dir);
         let out = Sink::reopen(&tmp, words.take()?)?;
@@ -595,6 +656,13 @@ impl SegmentWriter {
         let mut spans = Vec::new();
         for _ in 0..words.next()? {
             let [id, offset, len, crc] = words.take()?;
+            let sink = if id % 2 == 0 { &out } else { &spool };
+            if offset.checked_add(len).is_none_or(|end| end > sink.start)
+                || crc_file(sink.file.get_ref(), offset, len)? != crc as u32
+            {
+                let name = crate::SECTION_NAMES.get(id as usize);
+                return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
+            }
             spans.push((id as usize, Span { offset, len, crc: crc as u32 }));
         }
         let block = words.next()? as u32;
@@ -625,6 +693,7 @@ impl SegmentWriter {
             last_gram: last_gram.checked_sub(1).map(|gram| gram as u32),
             directory,
             encoded: Vec::new(),
+            scratch: Vec::new(),
         })
     }
 
@@ -707,8 +776,9 @@ impl SegmentWriter {
         file.sync_all()?;
 
         if self.keep {
-            // A resumed build has more ways to go wrong; read it all back first.
-            crate::Segment::open(&self.tmp)?.verify()?;
+            // Header, layout and section checksums are checked before publishing;
+            // lists and directories were validated and encoded as they were written.
+            crate::Segment::open(&self.tmp)?.verify_checksums()?;
         }
         fs::hard_link(&self.tmp, &self.path)?;
         self.keep = false;
@@ -729,7 +799,7 @@ mod tests {
         writer.push(Kind::G4, 0, &[0]).unwrap();
         let mut partition = Partition::new(1);
         partition.push(1, &[0]).unwrap();
-        assert!(writer.push_partition(Kind::G4, partition).is_err());
+        assert!(writer.push_partition(Kind::G4, &mut partition).is_err());
     }
 
     impl Out for Vec<u8> {

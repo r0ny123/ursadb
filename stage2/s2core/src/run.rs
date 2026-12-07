@@ -15,7 +15,7 @@
 //! is read once, and they are finished in order, which lets the space a run
 //! has given up be freed early.
 
-use crate::codec::{get_vlq, put_vlq};
+use crate::codec::put_vlq;
 use crate::{Kind, PARTITION_BITS};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -27,6 +27,7 @@ use zstd::bulk::{Compressor, Decompressor};
 /// Raw bytes per frame. A merge holds this much, raw and compressed, per run.
 const FRAME: usize = 128 << 10;
 const HEADER: usize = 12;
+const UNREAD: u32 = u32::MAX - 1;
 const END: u32 = u32::MAX;
 
 /// Where a partition sorts within a run.
@@ -75,18 +76,34 @@ impl RunWriter {
         })
     }
 
-    /// Adds a posting list. Lists come in the order the segment writer wants
-    /// them, with ascending ids no lower than the run's first.
-    pub fn push(&mut self, kind: Kind, gram: u32, ids: &[u32]) -> io::Result<()> {
+    #[inline]
+    fn enter_gram(&mut self, kind: Kind, gram: u32) -> io::Result<u64> {
         let key = key_of(kind, gram);
         if key != self.key {
             self.write_frames(true)?;
             self.starts.push((key, self.bytes));
             (self.key, self.last_gram) = (key, first_gram(key));
         }
-        let several = ids.len() > 1;
-        put_vlq(&mut self.raw, u64::from(gram - self.last_gram) << 1 | u64::from(several));
+        let delta = u64::from(gram - self.last_gram);
         self.last_gram = gram;
+        Ok(delta)
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        if self.raw.len() >= FRAME {
+            self.write_frames(false)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a posting list. Lists come in the order the segment writer wants
+    /// them, with ascending ids no lower than the run's first.
+    #[inline]
+    pub fn push(&mut self, kind: Kind, gram: u32, ids: &[u32]) -> io::Result<()> {
+        let delta = self.enter_gram(kind, gram)?;
+        let several = ids.len() > 1;
+        put_vlq(&mut self.raw, delta << 1 | u64::from(several));
         if several {
             put_vlq(&mut self.raw, ids.len() as u64 - 2);
         }
@@ -94,10 +111,15 @@ impl RunWriter {
         for pair in ids.windows(2) {
             put_vlq(&mut self.raw, u64::from(pair[1] - pair[0] - 1));
         }
-        if self.raw.len() >= FRAME {
-            self.write_frames(false)?;
-        }
-        Ok(())
+        self.maybe_flush()
+    }
+
+    #[inline]
+    pub fn push_one(&mut self, kind: Kind, gram: u32, id: u32) -> io::Result<()> {
+        let delta = self.enter_gram(kind, gram)?;
+        put_vlq(&mut self.raw, delta << 1);
+        put_vlq(&mut self.raw, u64::from(id - self.first_id));
+        self.maybe_flush()
     }
 
     /// Writes the full frames in the buffer, and with `all` the partial one too.
@@ -117,9 +139,11 @@ impl RunWriter {
     }
 
     fn header(&mut self, key: u32, raw: usize, packed: usize) -> io::Result<()> {
-        for word in [key, raw as u32, packed as u32] {
-            self.file.write_all(&word.to_le_bytes())?;
-        }
+        let mut buf = [0u8; HEADER];
+        buf[0..4].copy_from_slice(&key.to_le_bytes());
+        buf[4..8].copy_from_slice(&(raw as u32).to_le_bytes());
+        buf[8..12].copy_from_slice(&(packed as u32).to_le_bytes());
+        self.file.write_all(&buf)?;
         self.bytes += HEADER as u64;
         Ok(())
     }
@@ -195,6 +219,7 @@ pub(crate) struct RunReader {
     first_id: u32,
     /// File offset of the header in `next`: everything before it has been read.
     pub offset: u64,
+    end: Option<u64>,
     /// Key and lengths of the next frame to load.
     next: [u32; 3],
     key: u32,
@@ -215,6 +240,7 @@ impl RunReader {
             file,
             first_id,
             offset: UNSEEKED,
+            end: None,
             next: [END, 0, 0],
             key: 0,
             raw: Vec::new(),
@@ -227,11 +253,16 @@ impl RunReader {
     /// Moves to `offset`, where a partition starts. With the offset where
     /// it ends, an empty partition is not read at all.
     pub fn seek(&mut self, offset: u64, end: Option<u64>) -> io::Result<()> {
-        (self.offset, self.pos) = (offset, 0);
+        (self.offset, self.end, self.pos) = (offset, end, 0);
         self.raw.clear();
         if end == Some(offset) {
             // As if the frame at `offset` were of a later partition.
             self.next = [END, 0, 0];
+            return Ok(());
+        }
+        if end.is_some() {
+            // Defer the first read to `byte()`, which fetches header + frame together.
+            self.next = [UNREAD, 0, 0];
             return Ok(());
         }
         let mut header = [0; HEADER];
@@ -243,7 +274,10 @@ impl RunReader {
     /// Moves on to the partition `key`. Partitions must be visited in order
     /// and each read to its end.
     pub fn enter(&mut self, key: u32) -> io::Result<()> {
-        if self.offset == UNSEEKED || self.pos != self.raw.len() || self.next[0] < key {
+        if self.offset == UNSEEKED
+            || self.pos != self.raw.len()
+            || (self.next[0] != UNREAD && self.next[0] < key)
+        {
             return Err(corrupt());
         }
         (self.key, self.gram) = (key, first_gram(key));
@@ -253,39 +287,109 @@ impl RunReader {
     /// The next byte of the partition, or `None` at its end.
     fn byte(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u8>> {
         if self.pos == self.raw.len() {
-            let [key, raw, packed] = self.next;
-            if key != self.key {
-                return Ok(None);
+            if self.next[0] == UNREAD {
+                let end = self.end.unwrap();
+                let avail = end.checked_sub(self.offset).ok_or_else(corrupt)?;
+                if avail < HEADER as u64 {
+                    return Err(corrupt());
+                }
+                let grab = (avail as usize).min(64 << 10);
+                let buf = &mut unpack.packed;
+                buf.resize(grab, 0);
+                self.file.read_exact_at(buf, self.offset)?;
+                let header = parse_header(buf[..HEADER].try_into().unwrap())?;
+                let [key, raw, packed] = header;
+                if key < self.key {
+                    return Err(corrupt());
+                }
+                if key != self.key {
+                    self.next = header;
+                    return Ok(None);
+                }
+                let need = HEADER + packed as usize;
+                if avail < need as u64 {
+                    return Err(corrupt());
+                }
+                if grab < need {
+                    buf.resize(need, 0);
+                    self.file.read_exact_at(&mut buf[grab..], self.offset + grab as u64)?;
+                }
+                self.raw.clear();
+                self.raw.reserve(FRAME);
+                if unpack.zstd.decompress_to_buffer(&buf[HEADER..need], &mut self.raw)?
+                    != raw as usize
+                {
+                    return Err(corrupt());
+                }
+                self.pos = 0;
+                self.offset += need as u64;
+                self.next = if self.offset == end {
+                    [END, 0, 0]
+                } else if grab >= need + HEADER {
+                    parse_header(buf[need..need + HEADER].try_into().unwrap())?
+                } else {
+                    let mut next_hdr = [0; HEADER];
+                    self.file.read_exact_at(&mut next_hdr, self.offset)?;
+                    parse_header(&next_hdr)?
+                };
+            } else {
+                let [key, raw, packed] = self.next;
+                if key != self.key {
+                    return Ok(None);
+                }
+                let packed = packed as usize;
+                let next_offset = self.offset + (HEADER + packed) as u64;
+                if self.end.is_some_and(|end| next_offset > end) {
+                    return Err(corrupt());
+                }
+                let at_end = self.end == Some(next_offset);
+                let extra = if at_end { 0 } else { HEADER };
+                let buffer = &mut unpack.packed;
+                buffer.resize(packed + extra, 0);
+                self.file.read_exact_at(buffer, self.offset + HEADER as u64)?;
+                let (frame, header) = buffer.split_at(packed);
+                self.raw.clear();
+                self.raw.reserve(FRAME);
+                if unpack.zstd.decompress_to_buffer(frame, &mut self.raw)? != raw as usize {
+                    return Err(corrupt());
+                }
+                self.pos = 0;
+                self.offset = next_offset;
+                self.next =
+                    if at_end { [END, 0, 0] } else { parse_header(header.try_into().unwrap())? };
             }
-            // The frame and the header after it, in one read.
-            let (packed, buffer) = (packed as usize, &mut unpack.packed);
-            buffer.resize(packed + HEADER, 0);
-            self.file.read_exact_at(buffer, self.offset + HEADER as u64)?;
-            let (frame, header) = buffer.split_at(packed);
-            self.raw.clear();
-            self.raw.reserve(FRAME);
-            if unpack.zstd.decompress_to_buffer(frame, &mut self.raw)? != raw as usize {
-                return Err(corrupt());
-            }
-            self.pos = 0;
-            self.offset += (HEADER + packed) as u64;
-            self.next = parse_header(header.try_into().unwrap())?;
         }
         self.pos += 1;
         Ok(Some(self.raw[self.pos - 1]))
     }
 
     /// The next varint of the partition, or `None` at its end.
+    #[inline(always)]
     fn next_value(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u64>> {
-        if let Some(&byte) = self.raw.get(self.pos).filter(|&&byte| byte < 128) {
-            self.pos += 1;
-            return Ok(Some(u64::from(byte)));
+        let pos = self.pos;
+        if pos < self.raw.len() {
+            let b0 = self.raw[pos];
+            if b0 < 128 {
+                self.pos = pos + 1;
+                return Ok(Some(u64::from(b0)));
+            }
+            if pos + 1 < self.raw.len() {
+                let b1 = self.raw[pos + 1];
+                if b1 < 128 {
+                    self.pos = pos + 2;
+                    return Ok(Some(u64::from(b0 & 127) | (u64::from(b1) << 7)));
+                }
+            }
+            if let Some((value, len)) = fast_vlq_multi(&self.raw[pos..], b0) {
+                self.pos = pos + len;
+                return Ok(Some(value));
+            }
         }
-        // Fast path: the varint lies within the frame at hand.
-        if let Some(Ok((value, len))) = self.raw.get(self.pos..self.pos + 5).map(get_vlq) {
-            self.pos += len;
-            return Ok(Some(value));
-        }
+        self.next_value_slow(unpack)
+    }
+
+    #[cold]
+    fn next_value_slow(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u64>> {
         let Some(mut byte) = self.byte(unpack)? else {
             return Ok(None);
         };
@@ -300,12 +404,14 @@ impl RunReader {
         }
     }
 
+    #[inline(always)]
     fn value(&mut self, unpack: &mut Unpacker) -> io::Result<u64> {
         self.next_value(unpack)?.ok_or_else(corrupt)
     }
 
     /// The next gram of the partition, if it has one. Its ids must be taken
     /// with [`ids`](Self::ids) before the gram after it is asked for.
+    #[inline]
     pub fn next_gram(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u32>> {
         let Some(head) = self.next_value(unpack)? else {
             return Ok(None);
@@ -315,8 +421,49 @@ impl RunReader {
         Ok(Some(self.gram))
     }
 
+    #[inline(always)]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    #[inline(always)]
+    pub fn single_id(&mut self, unpack: &mut Unpacker) -> io::Result<u32> {
+        let delta = self.value(unpack)?;
+        u32::try_from(u64::from(self.first_id) + delta).map_err(|_| corrupt())
+    }
+
     /// Appends the ids of the current gram to `out`.
+    #[inline]
     pub fn ids(&mut self, unpack: &mut Unpacker, out: &mut Vec<u32>) -> io::Result<()> {
+        if self.count == 1 {
+            let delta = self.value(unpack)?;
+            let id = u32::try_from(u64::from(self.first_id) + delta).map_err(|_| corrupt())?;
+            out.push(id);
+            return Ok(());
+        }
+        // A corrupt count can be huge; a frame holds no more ids than bytes.
+        out.reserve(self.count.min(FRAME));
+        let mut pos = self.pos;
+        if self.raw.len() - pos >= 5 * self.count {
+            let raw = &self.raw;
+            let (delta0, len0) = fast_vlq_slice(&raw[pos..]).ok_or_else(corrupt)?;
+            pos += len0;
+            let mut id = u64::from(self.first_id) + delta0;
+            out.push(u32::try_from(id).map_err(|_| corrupt())?);
+            for _ in 1..self.count {
+                let b0 = raw[pos];
+                let (gap, len) = if b0 < 128 {
+                    (u64::from(b0), 1)
+                } else {
+                    fast_vlq_multi(&raw[pos..], b0).ok_or_else(corrupt)?
+                };
+                pos += len;
+                id += gap + 1;
+                out.push(u32::try_from(id).map_err(|_| corrupt())?);
+            }
+            self.pos = pos;
+            return Ok(());
+        }
         let mut id = u64::from(self.first_id) + self.value(unpack)?;
         for left in (0..self.count).rev() {
             out.push(u32::try_from(id).map_err(|_| corrupt())?);
@@ -328,6 +475,39 @@ impl RunReader {
     }
 }
 
+#[inline(always)]
+fn fast_vlq_slice(buf: &[u8]) -> Option<(u64, usize)> {
+    let &b0 = buf.first()?;
+    if b0 < 128 {
+        return Some((u64::from(b0), 1));
+    }
+    fast_vlq_multi(buf, b0)
+}
+
+#[inline(always)]
+fn fast_vlq_multi(buf: &[u8], b0: u8) -> Option<(u64, usize)> {
+    if buf.len() < 5 {
+        return None;
+    }
+    let b1 = buf[1];
+    let mut v = u64::from(b0 & 127) | (u64::from(b1 & 127) << 7);
+    if b1 < 128 {
+        return Some((v, 2));
+    }
+    let b2 = buf[2];
+    v |= u64::from(b2 & 127) << 14;
+    if b2 < 128 {
+        return Some((v, 3));
+    }
+    let b3 = buf[3];
+    v |= u64::from(b3 & 127) << 21;
+    if b3 < 128 {
+        return Some((v, 4));
+    }
+    let b4 = buf[4];
+    (b4 < 128).then_some((v | (u64::from(b4) << 28), 5))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +517,29 @@ mod tests {
         let file = Arc::new(tempfile::tempfile().unwrap());
         let mut reader = RunReader::new(file, 0);
         assert!(reader.enter(1).is_err());
+    }
+
+    #[test]
+    fn a_corrupt_id_count_is_an_error() {
+        // One gram with 2^34 + 2 ids, as the count claims, but a single id.
+        let raw = [1, 0x80, 0x80, 0x80, 0x80, 0x40, 0];
+        let packed = zstd::bulk::compress(&raw, 1).unwrap();
+        let mut run = Vec::new();
+        for word in [0, raw.len() as u32, packed.len() as u32] {
+            run.extend(word.to_le_bytes());
+        }
+        run.extend(&packed);
+        run.extend([END, 0, 0].iter().flat_map(|word| word.to_le_bytes()));
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&run, 0).unwrap();
+
+        let (mut reader, mut unpack) =
+            (RunReader::new(Arc::new(file), 0), Unpacker::new().unwrap());
+        reader.seek(0, None).unwrap();
+        reader.enter(0).unwrap();
+        assert_eq!(reader.next_gram(&mut unpack).unwrap(), Some(0));
+        let mut ids = Vec::new();
+        assert!(reader.ids(&mut unpack, &mut ids).is_err());
+        assert!(ids.capacity() <= FRAME);
     }
 }

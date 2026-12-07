@@ -37,8 +37,6 @@ use crate::{
     PARTITIONS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
-use std::cmp::Reverse;
-use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -448,6 +446,7 @@ impl Worker<'_> {
         if derived_g3 {
             // A g4 and its g3 prefix share a partition. Only the last
             // three bytes of the chunk have no corresponding g4.
+            const _: () = assert!(Kind::G4.key_bits() - Kind::G3.key_bits() == 8);
             let [g4, _, g3] = found;
             g3.extend(g4.iter().map(|gram| gram >> 8));
             g3.dedup();
@@ -493,10 +492,15 @@ impl Worker<'_> {
                     radsort::sort_by_key(&mut pairs, |pair| (pair >> 32) as u32);
                 }
                 for list in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
-                    ids.clear();
-                    ids.extend(list.iter().map(|&pair| pair as u32));
-                    ids.dedup();
-                    run.push(kind, (list[0] >> 32) as u32, &ids)?;
+                    let gram = (list[0] >> 32) as u32;
+                    if list.len() == 1 {
+                        run.push_one(kind, gram, list[0] as u32)?;
+                    } else {
+                        ids.clear();
+                        ids.extend(list.iter().map(|&pair| pair as u32));
+                        ids.dedup();
+                        run.push(kind, gram, &ids)?;
+                    }
                 }
             }
         }
@@ -573,8 +577,10 @@ fn keys(options: &BuildOptions) -> impl Iterator<Item = (Kind, u32)> + '_ {
 struct Merger {
     readers: Vec<RunReader>,
     unpack: Unpacker,
-    /// The next gram and reader index, packed as `gram << 32 | reader`.
-    heap: BinaryHeap<Reverse<u64>>,
+    /// Branchless direct-entry loser tree reused across partitions.
+    active: Vec<usize>,
+    tree: Vec<u64>,
+    winners: Vec<u64>,
     ids: Vec<u32>,
 }
 
@@ -585,7 +591,9 @@ impl Merger {
         Ok(Self {
             readers: readers.collect(),
             unpack: Unpacker::new()?,
-            heap: BinaryHeap::new(),
+            active: Vec::new(),
+            tree: Vec::new(),
+            winners: Vec::new(),
             ids: Vec::new(),
         })
     }
@@ -596,55 +604,147 @@ impl Merger {
         key: u32,
         mut sink: impl FnMut(u32, &[u32]) -> Result<()>,
     ) -> Result<()> {
+        self.active.clear();
+        let mut first_entry = 0u64;
         for (at, reader) in self.readers.iter_mut().enumerate() {
-            let at = u32::try_from(at).map_err(|_| Error::Invalid("too many runs to merge"))?;
             reader.enter(key)?;
-            self.heap.extend(
-                reader
-                    .next_gram(&mut self.unpack)?
-                    .map(|gram| Reverse(u64::from(gram) << 32 | u64::from(at))),
-            );
+            if let Some(gram) = reader.next_gram(&mut self.unpack)? {
+                let slot = self.active.len();
+                let entry = u64::from(gram) << 32 | slot as u64;
+                if slot == 0 {
+                    first_entry = entry;
+                } else {
+                    if slot == 1 {
+                        self.winners.clear();
+                        self.winners.push(first_entry);
+                    }
+                    self.winners.push(entry);
+                }
+                self.active.push(at);
+            }
         }
-        let mut current = None;
-        while let Some(mut top) = self.heap.peek_mut() {
-            let Reverse(entry) = *top;
-            let (gram, at) = ((entry >> 32) as u32, entry as u32);
-            if current != Some(gram) {
-                if let Some(done) = current.replace(gram) {
-                    sink(done, &self.ids)?;
+        let k = self.active.len();
+        if k == 0 {
+            return Ok(());
+        }
+        if k == 1 {
+            let reader = &mut self.readers[self.active[0]];
+            let mut gram = (first_entry >> 32) as u32;
+            loop {
+                if reader.count() == 1 {
+                    let id0 = reader.single_id(&mut self.unpack)?;
+                    sink(gram, &[id0])?;
+                } else {
+                    self.ids.clear();
+                    reader.ids(&mut self.unpack, &mut self.ids)?;
+                    sink(gram, &self.ids)?;
+                }
+                let Some(next) = reader.next_gram(&mut self.unpack)? else {
+                    return Ok(());
+                };
+                gram = next;
+            }
+        }
+        let k_pow2 = k.next_power_of_two();
+        self.tree.resize(k_pow2, u64::MAX);
+        self.winners.resize(2 * k_pow2, u64::MAX);
+        // Move the `k` initial entries to the leaves `k_pow2..k_pow2 + k`.
+        self.winners.copy_within(0..k, k_pow2);
+        self.winners[k_pow2 + k..2 * k_pow2].fill(u64::MAX);
+        let tree = &mut self.tree[..k_pow2];
+        for node in (1..k_pow2).rev() {
+            let left = self.winners[2 * node];
+            let right = self.winners[2 * node + 1];
+            self.winners[node] = left.min(right);
+            tree[node] = left.max(right);
+        }
+        #[inline(always)]
+        fn step(tree: &mut [u64], idx: usize, w_key: u64) -> u64 {
+            let challenger = tree[idx];
+            tree[idx] = challenger.max(w_key);
+            challenger.min(w_key)
+        }
+        #[inline(always)]
+        fn advance(
+            reader: &mut RunReader,
+            unpack: &mut Unpacker,
+            tree: &mut [u64],
+            k_pow2: usize,
+            slot: usize,
+        ) -> io::Result<u64> {
+            let mut w_key = match reader.next_gram(unpack)? {
+                Some(next) => u64::from(next) << 32 | slot as u64,
+                None => u64::MAX,
+            };
+            let mut idx = (k_pow2 + slot) >> 1;
+            while idx > 0 {
+                w_key = step(tree, idx, w_key);
+                idx >>= 1;
+            }
+            Ok(w_key)
+        }
+        let mut w_key = self.winners[1];
+        while w_key != u64::MAX {
+            let gram = (w_key >> 32) as u32;
+            let slot = (w_key as u32) as usize;
+            let reader = &mut self.readers[self.active[slot]];
+            if reader.count() == 1 {
+                let id0 = reader.single_id(&mut self.unpack)?;
+                w_key = advance(reader, &mut self.unpack, tree, k_pow2, slot)?;
+                if w_key == u64::MAX || (w_key >> 32) as u32 != gram {
+                    sink(gram, &[id0])?;
+                    continue;
                 }
                 self.ids.clear();
-            }
-            // Readers come up in file order, so the ids stay ascending.
-            let (reader, had) = (&mut self.readers[at as usize], self.ids.len());
-            reader.ids(&mut self.unpack, &mut self.ids)?;
-            // A file cut across two runs is in both.
-            if had > 0 && self.ids[had] <= self.ids[had - 1] {
-                if self.ids[had] < self.ids[had - 1] {
-                    return Err(Error::Invalid("runs overlap"));
+                self.ids.push(id0);
+            } else {
+                self.ids.clear();
+                reader.ids(&mut self.unpack, &mut self.ids)?;
+                w_key = advance(reader, &mut self.unpack, tree, k_pow2, slot)?;
+                if w_key == u64::MAX || (w_key >> 32) as u32 != gram {
+                    sink(gram, &self.ids)?;
+                    continue;
                 }
-                self.ids.remove(had);
             }
-            match reader.next_gram(&mut self.unpack)? {
-                Some(gram) => *top = Reverse(u64::from(gram) << 32 | u64::from(at)),
-                None => drop(PeekMut::pop(top)),
+            loop {
+                let slot = (w_key as u32) as usize;
+                let reader = &mut self.readers[self.active[slot]];
+                let had = self.ids.len();
+                reader.ids(&mut self.unpack, &mut self.ids)?;
+                // A file cut across two runs is in both.
+                if self.ids[had] <= self.ids[had - 1] {
+                    if self.ids[had] < self.ids[had - 1] {
+                        return Err(Error::Invalid("runs overlap"));
+                    }
+                    self.ids.remove(had);
+                }
+                w_key = advance(reader, &mut self.unpack, tree, k_pow2, slot)?;
+                if w_key == u64::MAX || (w_key >> 32) as u32 != gram {
+                    break;
+                }
             }
+            sink(gram, &self.ids)?;
         }
-        current.map_or(Ok(()), |gram| sink(gram, &self.ids))
+        Ok(())
     }
 
     /// Moves every reader to `starts` and encodes the partition `key` there,
     /// which must end at `ends`.
-    fn encode(&mut self, key: u32, files: u64, starts: &[u64], ends: &[u64]) -> Result<Partition> {
+    fn encode(
+        &mut self,
+        key: u32,
+        encoded: &mut Partition,
+        starts: &[u64],
+        ends: &[u64],
+    ) -> Result<()> {
         for ((reader, &start), &end) in self.readers.iter_mut().zip(starts).zip(ends) {
             reader.seek(start, Some(end))?;
         }
-        let mut encoded = Partition::new(files);
-        self.partition(key, |gram, ids| encoded.push(gram, ids))?;
+        self.partition(key, |gram, ids| encoded.push_ascending(gram, ids))?;
         if self.readers.iter().map(|reader| reader.offset).ne(ends.iter().copied()) {
             return Err(Error::Invalid("runs end a partition where their headers do not"));
         }
-        Ok(encoded)
+        Ok(())
     }
 }
 
@@ -818,6 +918,7 @@ fn final_merge(
     };
     let (window, budget) = (2 * options.workers, (options.workers * options.run_bytes / 2) as u64);
     let (jobs, queue) = mpsc::sync_channel::<Job>(window);
+    let pool = &Mutex::new((0..window).map(|_| Partition::new(file_count)).collect::<Vec<_>>());
     let queue = &Mutex::new(queue);
     // Set on the first failure, which goes in `failure`, and when the
     // merge ends: workers then take no further partitions.
@@ -833,8 +934,11 @@ fn final_merge(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                match merger.encode(keys[at].1, file_count, starts(at), starts(at + 1)) {
-                    Ok(encoded) => drop(done.send(encoded)),
+                let mut encoded =
+                    pool.lock().unwrap().pop().unwrap_or_else(|| Partition::new(file_count));
+                encoded.reset(file_count);
+                match merger.encode(keys[at].1, &mut encoded, starts(at), starts(at + 1)) {
+                    Ok(()) => drop(done.send(encoded)),
                     Err(error) => {
                         failure.lock().unwrap().get_or_insert(error);
                         stop.store(true, Ordering::Release);
@@ -872,13 +976,14 @@ fn final_merge(
                     free(scratch, starts(at));
                 }
                 let (encoded, cost) = pending.pop_front().unwrap();
-                let Ok(encoded) = encoded.recv() else {
+                let Ok(mut encoded) = encoded.recv() else {
                     // Its worker failed, or stopped for another that did.
                     let failed = failure.lock().unwrap().take();
                     return Err(failed.unwrap_or(Error::Invalid("a merge worker panicked")));
                 };
                 in_flight -= cost;
-                writer.push_partition(kind, encoded)?;
+                writer.push_partition(kind, &mut encoded)?;
+                pool.lock().unwrap().push(encoded);
             }
             Ok(())
         };
@@ -998,6 +1103,7 @@ mod tests {
 
         let runs = [Run { id: 0, files: 0..1, bytes }];
         let mut merger = Merger::new(&[file], &runs).unwrap();
-        merger.encode(1, 1, &starts[1..2], &starts[2..]).unwrap();
+        let mut part = Partition::new(1);
+        merger.encode(1, &mut part, &starts[1..2], &starts[2..]).unwrap();
     }
 }

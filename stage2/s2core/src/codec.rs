@@ -10,11 +10,21 @@
 
 use crate::{Error, Result};
 
+#[cfg(test)]
 pub fn vlq_len(value: u64) -> usize {
     ((64 - value.leading_zeros()) as usize).div_ceil(7).max(1)
 }
 
+#[inline(always)]
 pub fn put_vlq(out: &mut Vec<u8>, mut value: u64) {
+    if value < 128 {
+        out.push(value as u8);
+        return;
+    }
+    if value < 16_384 {
+        out.extend_from_slice(&[(value as u8) | 128, (value >> 7) as u8]);
+        return;
+    }
     while value >= 128 {
         out.push(value as u8 | 128);
         value >>= 7;
@@ -43,8 +53,14 @@ pub struct Ef {
 }
 
 impl Ef {
+    #[inline(always)]
     pub fn new(n: usize, universe: u64) -> Self {
-        let low_bits = (universe / n as u64).ilog2() as usize;
+        let ratio = if universe <= u64::from(u32::MAX) {
+            u64::from((universe as u32) / (n as u32))
+        } else {
+            universe / n as u64
+        };
+        let low_bits = ratio.ilog2() as usize;
         Self {
             low_bits,
             low_bytes: (n * low_bits).div_ceil(8),
@@ -57,18 +73,28 @@ impl Ef {
     }
 
     pub fn encode(self, out: &mut Vec<u8>, values: impl Iterator<Item = u64>) {
+        debug_assert!(self.low_bits <= 56);
         let start = out.len();
         out.resize(start + self.byte_len(), 0);
         let (low, high) = out[start..].split_at_mut(self.low_bytes);
         let mask = (1u64 << self.low_bits) - 1;
+        let (mut acc, mut acc_bits, mut low_pos) = (0u64, 0usize, 0usize);
         for (i, value) in values.enumerate() {
-            let bit = i * self.low_bits;
-            let packed = (value & mask) << (bit % 8);
-            for j in 0..(self.low_bits + bit % 8).div_ceil(8) {
-                low[bit / 8 + j] |= (packed >> (8 * j)) as u8;
+            if self.low_bits > 0 {
+                acc |= (value & mask) << acc_bits;
+                acc_bits += self.low_bits;
+                while acc_bits >= 8 {
+                    low[low_pos] = acc as u8;
+                    low_pos += 1;
+                    acc >>= 8;
+                    acc_bits -= 8;
+                }
             }
             let bit = i + (value >> self.low_bits) as usize;
             high[bit / 8] |= 1 << (bit % 8);
+        }
+        if acc_bits > 0 {
+            low[low_pos] = acc as u8;
         }
     }
 
@@ -160,16 +186,9 @@ pub fn bitmap_rank(bitmap: &[u8], slot: usize) -> Option<usize> {
     (byte & bit != 0).then(|| (before + (byte & (bit - 1)).count_ones()) as usize)
 }
 
-fn gaps(ids: &[u32]) -> impl Iterator<Item = u64> + '_ {
-    ids.iter().scan(0, |previous, &id| {
-        let gap = id - *previous;
-        *previous = id;
-        Some(u64::from(gap))
-    })
-}
-
-/// Appends one list. `ids` must be non-empty, strictly ascending and below `universe`.
-pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
+/// Appends one list, reusing `scratch` to avoid a second pass over `ids`.
+#[inline]
+pub(crate) fn put_list_into(out: &mut Vec<u8>, ids: &[u32], universe: u64, scratch: &mut Vec<u8>) {
     if let [id] = *ids {
         // For one u32, Elias-Fano is at least as long as the varint.
         out.push(2);
@@ -177,13 +196,49 @@ pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
         return;
     }
     let ef = Ef::new(ids.len(), universe);
-    let use_ef = ef.byte_len() < gaps(ids).map(vlq_len).sum();
-    put_vlq(out, (ids.len() as u64) << 1 | u64::from(use_ef));
-    if use_ef {
-        ef.encode(out, ids.iter().map(|&id| u64::from(id)));
-    } else {
-        gaps(ids).for_each(|gap| put_vlq(out, gap));
+    let ef_len = ef.byte_len();
+    if ef_len >= ids.len() {
+        let max_gap_bytes = if universe <= 128 {
+            1
+        } else if universe <= 16_384 {
+            2
+        } else {
+            5
+        };
+        if ids.len() * max_gap_bytes <= ef_len {
+            put_vlq(out, (ids.len() as u64) << 1);
+            let mut prev = 0u32;
+            for &id in ids {
+                put_vlq(out, u64::from(id - prev));
+                prev = id;
+            }
+            return;
+        }
+        scratch.clear();
+        scratch.reserve(ef_len + 5);
+        let mut prev = 0u32;
+        let mut exceeded = false;
+        for &id in ids {
+            put_vlq(scratch, u64::from(id - prev));
+            prev = id;
+            if scratch.len() > ef_len {
+                exceeded = true;
+                break;
+            }
+        }
+        if !exceeded {
+            put_vlq(out, (ids.len() as u64) << 1);
+            out.extend_from_slice(scratch);
+            return;
+        }
     }
+    put_vlq(out, (ids.len() as u64) << 1 | 1);
+    ef.encode(out, ids.iter().map(|&id| u64::from(id)));
+}
+
+/// Appends one list. `ids` must be non-empty, strictly ascending and below `universe`.
+pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
+    put_list_into(out, ids, universe, &mut Vec::new());
 }
 
 /// One encoded posting list, borrowed from a segment.
@@ -330,6 +385,36 @@ mod tests {
         // Three ids: Elias-Fano needs two bytes, varints three.
         assert_eq!(Ef::new(3, 16).byte_len(), 2);
         assert_eq!(encode(&[3, 9, 10]), [3 << 1 | 1, 0b10_01_11, 0b1_1001]);
+    }
+
+    #[test]
+    fn one_id_shortcut_matches_general_size_rule() {
+        let mut universes = (1u64..=100).collect::<Vec<_>>();
+        for b in 1..=32u32 {
+            let pow = 1u64 << b;
+            for delta in 0..=3 {
+                universes.push(pow.saturating_sub(delta).max(1));
+                universes.push((pow + delta).min(1u64 << 32));
+            }
+        }
+        for universe in universes {
+            let ef_len = Ef::new(1, universe).byte_len();
+            let mut edge_ids = vec![0, universe - 1];
+            for step in
+                [1, 127, 128, 16_383, 16_384, (1 << 21) - 1, 1 << 21, (1 << 28) - 1, 1 << 28]
+            {
+                if step < universe {
+                    edge_ids.push(step);
+                }
+            }
+            for id in edge_ids {
+                assert!(
+                    ef_len >= vlq_len(id),
+                    "universe {universe}, id {id}: ef_len {ef_len} < vlq {}",
+                    vlq_len(id)
+                );
+            }
+        }
     }
 
     #[test]
