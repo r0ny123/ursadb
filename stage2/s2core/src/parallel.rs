@@ -328,7 +328,7 @@ impl Shared<'_> {
 
 /// One shingle thread: scans files and spills sorted runs.
 struct Worker<'a> {
-    inputs: &'a [(u64, PathBuf)],
+    inputs: &'a [(u64, PathBuf, bool)],
     /// By run key, whether the build covers the partition.
     wanted: &'a [bool],
     options: &'a BuildOptions,
@@ -367,9 +367,9 @@ impl Worker<'_> {
     }
 
     fn add(&mut self, id: u32) -> Result<()> {
-        let path = &self.inputs[id as usize].1;
+        let (_, path, stored) = &self.inputs[id as usize];
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let mut file = File::open(path).map_err(named)?;
+        let mut file = crate::open_input(path, *stored).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut data = Vec::new();
         loop {
@@ -453,7 +453,7 @@ impl Worker<'_> {
 fn shingle(
     scratch: &mut Scratch,
     table: &File,
-    inputs: &[(u64, PathBuf)],
+    inputs: &[(u64, PathBuf, bool)],
     options: &BuildOptions,
 ) -> Result<()> {
     let mut spans = Vec::new();
@@ -810,8 +810,9 @@ fn final_merge(
     writer.finish(files)
 }
 
-/// Builds the segment at `segment` from `inputs`, pairs of catalog id and
-/// path; a file's id in the segment is its position in the list.
+/// Builds the segment at `segment` from `inputs`: catalog id, path, and
+/// whether the file is a stored sample (see [`crate::open_input`]). A
+/// file's id in the segment is its position in the list.
 ///
 /// The build works in a directory of its own that it creates inside
 /// `scratch`, which must be on the segment's filesystem and have room for
@@ -823,7 +824,7 @@ fn final_merge(
 pub fn build(
     segment: &Path,
     scratch: &Path,
-    inputs: &[(u64, PathBuf)],
+    inputs: &[(u64, PathBuf, bool)],
     options: &BuildOptions,
 ) -> Result<BuildStats> {
     if options.workers == 0 || options.fan_in < 2 {
@@ -850,12 +851,12 @@ pub fn build(
     let mut hasher = Sha256::new();
     let BuildOptions { caps, slice, fan_in, .. } = options;
     hasher.update(format!("{caps} {slice:?} {fan_in} {}\n", inputs.len()));
-    for (catalog_id, path) in inputs {
+    for (catalog_id, path, stored) in inputs {
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let stat = fs::metadata(path).map_err(named)?;
         hasher.update(catalog_id.to_le_bytes());
         hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update(format!("\0{} {:?}\n", stat.len(), stat.modified()?));
+        hasher.update(format!("\0{} {:?} {stored}\n", stat.len(), stat.modified()?));
     }
     let fingerprint: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     let table_len = (ENTRY_LEN * inputs.len()) as u64;

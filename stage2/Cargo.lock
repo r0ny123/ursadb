@@ -298,6 +298,7 @@ dependencies = [
  "s2core",
  "serde_json",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

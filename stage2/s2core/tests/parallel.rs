@@ -37,11 +37,11 @@ fn corpus(rng: &mut Rng) -> Vec<Vec<u8>> {
 }
 
 /// Writes `files` into `dir` and lists them as build inputs.
-fn inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf)> {
+fn inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, bool)> {
     let write = |(i, data)| {
         let path = dir.join(format!("file{i}"));
         std::fs::write(&path, data).unwrap();
-        (1000 + i as u64, path)
+        (1000 + i as u64, path, false)
     };
     files.iter().enumerate().map(write).collect()
 }
