@@ -252,15 +252,58 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Opens an input file to read its content. A file named `*.zst` is a
-/// sample stored as zstd frames and reads as the bytes they hold; a damaged
-/// or cut short frame is an error, never a shorter file.
-pub fn open_input(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
+/// Opens an input file to read its content: as it is, or, when `stored`,
+/// as a sample kept as zstd frames, which reads as the bytes they hold.
+pub fn open_input(path: &std::path::Path, stored: bool) -> std::io::Result<Box<dyn std::io::Read>> {
     let file = std::fs::File::open(path)?;
-    if path.extension().is_some_and(|ext| ext == "zst") {
-        return Ok(Box::new(zstd::Decoder::new(file)?));
+    if stored {
+        return Ok(Box::new(Stored { frame: next_frame(file, 0)? }));
     }
     Ok(Box::new(file))
+}
+
+/// A stored sample, read a frame at a time. Every frame must carry a
+/// checksum; a damaged, cut short or unchecked frame is an error, never a
+/// shorter file.
+struct Stored {
+    frame: Option<zstd::Decoder<'static, std::io::BufReader<std::fs::File>>>,
+}
+
+/// The frame at offset `at` of `file`, or None at the end of a file that
+/// had one before.
+fn next_frame(
+    mut file: std::fs::File,
+    at: u64,
+) -> std::io::Result<Option<zstd::Decoder<'static, std::io::BufReader<std::fs::File>>>> {
+    use std::io::{Error, ErrorKind, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    if at > 0 && at == file.metadata()?.len() {
+        return Ok(None);
+    }
+    // Magic number, then the frame header descriptor: bit 2 says checksum.
+    let mut head = [0; 5];
+    file.read_exact_at(&mut head, at)?;
+    if head[..4] != [0x28, 0xb5, 0x2f, 0xfd] || head[4] & 4 == 0 {
+        return Err(Error::new(ErrorKind::InvalidData, "not a checksummed zstd frame"));
+    }
+    file.seek(SeekFrom::Start(at))?;
+    Ok(Some(zstd::Decoder::new(file)?.single_frame()))
+}
+
+impl std::io::Read for Stored {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek;
+        while let Some(frame) = &mut self.frame {
+            let read = frame.read(buf)?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            let rest = self.frame.take().unwrap().finish();
+            let at = (&mut rest.get_ref()).stream_position()? - rest.buffer().len() as u64;
+            self.frame = next_frame(rest.into_inner(), at)?;
+        }
+        Ok(0)
+    }
 }
 
 /// The directory `path` is in.

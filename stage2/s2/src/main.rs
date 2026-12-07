@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   s2 build SEGMENT MANIFEST [OPTION...]
-      MANIFEST lines: CATALOG_ID<tab>PATH. A PATH ending in .zst is read as
-      the bytes its zstd frames hold. An interrupted build carries on when
-      the same command is run again.
+      MANIFEST lines: CATALOG_ID<tab>PATH, or CATALOG_ID:zstd<tab>PATH for a
+      sample stored as checksummed zstd frames, which is read as the bytes
+      they hold. An interrupted build carries on when the same command is
+      run again.
       --partitions A..B[/STEP]  index only these of the 4096 gram partitions
       --workers N               scanning and merging threads (default: one per
                                 core, at most 8)
@@ -70,7 +71,8 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     let mut inputs = Vec::new();
     for line in std::fs::read_to_string(manifest)?.lines() {
         let (id, path) = line.split_once('\t').ok_or("manifest line without a tab")?;
-        inputs.push((id.parse()?, PathBuf::from(path)));
+        let (id, stored) = id.strip_suffix(":zstd").map_or((id, false), |id| (id, true));
+        inputs.push((id.parse()?, PathBuf::from(path), stored));
     }
     let slice = flags.remove("--partitions").map(str::parse).transpose()?;
     let mut options = BuildOptions { slice, ..Default::default() };
@@ -87,9 +89,9 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     }
     if reference {
         let mut builder = Builder::new(options.caps, options.slice);
-        for (id, path) in inputs {
+        for (id, path, stored) in inputs {
             let mut data = Vec::new();
-            s2core::open_input(&path)
+            s2core::open_input(&path, stored)
                 .and_then(|mut input| input.read_to_end(&mut data))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             builder.add(id, &data)?;
