@@ -408,12 +408,14 @@ fn eval_grams(
     };
     deadline.check()?;
     let mut acc = Vec::new();
+    first.prefetch();
     first.decode(&mut acc)?;
     for list in iter {
         if acc.is_empty() {
             return Ok(MatchSet::Empty);
         }
         deadline.check()?;
+        list.prefetch();
         list.decode(scratch)?;
         intersect_in_place(&mut acc, scratch);
     }
