@@ -1,11 +1,8 @@
-#!/bin/bash
+#!/bin/sh
+set -eu
 
-cd /var/lib/ursadb
-
-if [ ! -f "$1" ]
-then
-    /usr/bin/ursadb_new "$1"
+# Create the database on first start, then hand over to the daemon.
+if [ ! -f "$1" ]; then
+    ursadb_new "$1"
 fi
-
-/usr/bin/dumb-init -- /usr/bin/ursadb $@
-
+exec ursadb "$@"
