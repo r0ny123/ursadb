@@ -2,9 +2,11 @@
 //!
 //! A run holds the posting lists of a contiguous range of file ids, ordered
 //! by gram kind, then gram. It is a sequence of frames, each a header of
-//! three u32 (partition key, raw length, compressed length) and a zstd block,
-//! closed by a header whose key is `END`. A trailer follows with one u64
-//! offset per partition covered by the build, then a CRC32C of the offsets.
+//! four u32 (partition key, raw length, compressed length, CRC32C of the
+//! header's first twelve bytes and the compressed bytes) and a zstd block,
+//! closed by a header whose key is `END`.
+//! A trailer follows with one u64 offset per partition covered by the build,
+//! then a CRC32C of the offsets.
 //! Empty partitions point to the next frame or the end marker. The frames
 //! of one partition form a stream of varints. For each gram it holds
 //! `2 * (gram - previous gram) + (1 if it has several ids)`, then the id
@@ -26,7 +28,7 @@ use zstd::bulk::{Compressor, Decompressor};
 
 /// Raw bytes per frame. A merge holds this much, raw and compressed, per run.
 const FRAME: usize = 128 << 10;
-const HEADER: usize = 12;
+const HEADER: usize = 16;
 const UNREAD: u32 = u32::MAX - 1;
 const END: u32 = u32::MAX;
 
@@ -130,7 +132,9 @@ impl RunWriter {
             done += frame.len();
             self.packed.clear();
             self.zstd.compress_to_buffer(frame, &mut self.packed)?;
-            self.header(self.key, frame.len(), self.packed.len())?;
+            let crc =
+                frame_crc([self.key, frame.len() as u32, self.packed.len() as u32], &self.packed);
+            self.header(self.key, frame.len(), self.packed.len(), crc)?;
             self.file.write_all(&self.packed)?;
             self.bytes += self.packed.len() as u64;
         }
@@ -138,11 +142,12 @@ impl RunWriter {
         Ok(())
     }
 
-    fn header(&mut self, key: u32, raw: usize, packed: usize) -> io::Result<()> {
+    fn header(&mut self, key: u32, raw: usize, packed: usize, crc: u32) -> io::Result<()> {
         let mut buf = [0u8; HEADER];
         buf[0..4].copy_from_slice(&key.to_le_bytes());
         buf[4..8].copy_from_slice(&(raw as u32).to_le_bytes());
         buf[8..12].copy_from_slice(&(packed as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&crc.to_le_bytes());
         self.file.write_all(&buf)?;
         self.bytes += HEADER as u64;
         Ok(())
@@ -152,7 +157,7 @@ impl RunWriter {
     pub fn finish(mut self, keys: impl Iterator<Item = u32>) -> io::Result<u64> {
         self.write_frames(true)?;
         let end = self.bytes;
-        self.header(END, 0, 0)?;
+        self.header(END, 0, 0, frame_crc([END, 0, 0], &[]))?;
         let mut starts = self.starts.into_iter().peekable();
         let mut index = Vec::with_capacity(8 * starts.len() + 4);
         for key in keys {
@@ -169,12 +174,37 @@ impl RunWriter {
     }
 }
 
-/// Key and lengths of a frame, checked.
-fn parse_header(header: &[u8; HEADER]) -> io::Result<[u32; 3]> {
-    let words = [0, 4, 8].map(|at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()));
-    let [key, raw, packed] = words;
+/// CRC32C of a frame: its header's key and lengths, then its compressed bytes.
+fn frame_crc(words: [u32; 3], packed: &[u8]) -> u32 {
+    let mut head = [0u8; 12];
+    for (at, word) in words.iter().enumerate() {
+        head[4 * at..4 * at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    crc32c::crc32c_append(crc32c::crc32c(&head), packed)
+}
+
+/// Checks a frame's CRC against its compressed bytes.
+fn check_frame([key, raw, packed, crc]: [u32; 4], frame: &[u8]) -> io::Result<()> {
+    if frame_crc([key, raw, packed], frame) != crc {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Frame header with checked key and lengths. The end marker is checked
+/// whole here and comes back as `[END, 0, 0, 0]`; a frame's CRC is checked
+/// with its bytes.
+fn parse_header(header: &[u8; HEADER]) -> io::Result<[u32; 4]> {
+    let words = [0, 4, 8, 12].map(|at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()));
+    let [key, raw, packed, crc] = words;
+    if key == END {
+        if raw != 0 || packed != 0 || crc != frame_crc([END, 0, 0], &[]) {
+            return Err(corrupt());
+        }
+        return Ok([END, 0, 0, 0]);
+    }
     let fits = raw as usize <= FRAME && packed as usize <= zstd::zstd_safe::compress_bound(FRAME);
-    if key != END && (!fits || raw == 0 || key >> PARTITION_BITS > 2) {
+    if !fits || raw == 0 || key >> PARTITION_BITS > 2 {
         return Err(corrupt());
     }
     Ok(words)
@@ -186,7 +216,7 @@ pub(crate) fn partition_starts(file: &File, bytes: u64, count: usize) -> io::Res
     let end = bytes.checked_sub(trailer.len() as u64).ok_or_else(corrupt)?;
     file.read_exact_at(&mut trailer, end)?;
     let (offsets, crc) = trailer[HEADER..].split_last_chunk::<4>().unwrap();
-    if parse_header(trailer[..HEADER].try_into().unwrap())? != [END, 0, 0]
+    if parse_header(trailer[..HEADER].try_into().unwrap())? != [END, 0, 0, 0]
         || crc32c::crc32c(offsets) != u32::from_le_bytes(*crc)
     {
         return Err(corrupt());
@@ -220,8 +250,8 @@ pub(crate) struct RunReader {
     /// File offset of the header in `next`: everything before it has been read.
     pub offset: u64,
     end: Option<u64>,
-    /// Key and lengths of the next frame to load.
-    next: [u32; 3],
+    /// The header of the next frame to load.
+    next: [u32; 4],
     key: u32,
     raw: Vec<u8>,
     pos: usize,
@@ -241,7 +271,7 @@ impl RunReader {
             first_id,
             offset: UNSEEKED,
             end: None,
-            next: [END, 0, 0],
+            next: [END, 0, 0, 0],
             key: 0,
             raw: Vec::new(),
             pos: 0,
@@ -257,12 +287,12 @@ impl RunReader {
         self.raw.clear();
         if end == Some(offset) {
             // As if the frame at `offset` were of a later partition.
-            self.next = [END, 0, 0];
+            self.next = [END, 0, 0, 0];
             return Ok(());
         }
         if end.is_some() {
             // Defer the first read to `byte()`, which fetches header + frame together.
-            self.next = [UNREAD, 0, 0];
+            self.next = [UNREAD, 0, 0, 0];
             return Ok(());
         }
         let mut header = [0; HEADER];
@@ -284,6 +314,11 @@ impl RunReader {
         Ok(())
     }
 
+    /// Whether everything up to the end marker has been read.
+    pub fn at_end(&self) -> bool {
+        self.next[0] == END
+    }
+
     /// The next byte of the partition, or `None` at its end.
     fn byte(&mut self, unpack: &mut Unpacker) -> io::Result<Option<u8>> {
         if self.pos == self.raw.len() {
@@ -298,7 +333,7 @@ impl RunReader {
                 buf.resize(grab, 0);
                 self.file.read_exact_at(buf, self.offset)?;
                 let header = parse_header(buf[..HEADER].try_into().unwrap())?;
-                let [key, raw, packed] = header;
+                let [key, raw, packed, _] = header;
                 if key < self.key {
                     return Err(corrupt());
                 }
@@ -314,17 +349,17 @@ impl RunReader {
                     buf.resize(need, 0);
                     self.file.read_exact_at(&mut buf[grab..], self.offset + grab as u64)?;
                 }
+                let frame = &buf[HEADER..need];
                 self.raw.clear();
                 self.raw.reserve(FRAME);
-                if unpack.zstd.decompress_to_buffer(&buf[HEADER..need], &mut self.raw)?
-                    != raw as usize
-                {
+                check_frame(header, frame)?;
+                if unpack.zstd.decompress_to_buffer(frame, &mut self.raw)? != raw as usize {
                     return Err(corrupt());
                 }
                 self.pos = 0;
                 self.offset += need as u64;
                 self.next = if self.offset == end {
-                    [END, 0, 0]
+                    [END, 0, 0, 0]
                 } else if grab >= need + HEADER {
                     parse_header(buf[need..need + HEADER].try_into().unwrap())?
                 } else {
@@ -333,7 +368,8 @@ impl RunReader {
                     parse_header(&next_hdr)?
                 };
             } else {
-                let [key, raw, packed] = self.next;
+                let next = self.next;
+                let [key, raw, packed, _] = next;
                 if key != self.key {
                     return Ok(None);
                 }
@@ -350,13 +386,14 @@ impl RunReader {
                 let (frame, header) = buffer.split_at(packed);
                 self.raw.clear();
                 self.raw.reserve(FRAME);
+                check_frame(next, frame)?;
                 if unpack.zstd.decompress_to_buffer(frame, &mut self.raw)? != raw as usize {
                     return Err(corrupt());
                 }
                 self.pos = 0;
                 self.offset = next_offset;
                 self.next =
-                    if at_end { [END, 0, 0] } else { parse_header(header.try_into().unwrap())? };
+                    if at_end { [END, 0, 0, 0] } else { parse_header(header.try_into().unwrap())? };
             }
         }
         self.pos += 1;
@@ -525,11 +562,8 @@ mod tests {
         let raw = [1, 0x80, 0x80, 0x80, 0x80, 0x40, 0];
         let packed = zstd::bulk::compress(&raw, 1).unwrap();
         let mut run = Vec::new();
-        for word in [0, raw.len() as u32, packed.len() as u32] {
-            run.extend(word.to_le_bytes());
-        }
-        run.extend(&packed);
-        run.extend([END, 0, 0].iter().flat_map(|word| word.to_le_bytes()));
+        run.extend(frame(0, &raw, &packed));
+        run.extend(end_marker());
         let file = tempfile::tempfile().unwrap();
         file.write_all_at(&run, 0).unwrap();
 
@@ -541,5 +575,42 @@ mod tests {
         let mut ids = Vec::new();
         assert!(reader.ids(&mut unpack, &mut ids).is_err());
         assert!(ids.capacity() <= FRAME);
+    }
+
+    fn frame(key: u32, raw: &[u8], packed: &[u8]) -> Vec<u8> {
+        let words = [key, raw.len() as u32, packed.len() as u32];
+        let mut out: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        out.extend(frame_crc(words, packed).to_le_bytes());
+        out.extend(packed);
+        out
+    }
+
+    fn end_marker() -> Vec<u8> {
+        let words = [END, 0, 0, frame_crc([END, 0, 0], &[])];
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_damaged_frame_header_is_an_error() {
+        // Two partitions of one gram each; then damage the first header's
+        // key, either to the second partition or to the end marker.
+        let raw = [1, 0];
+        let packed = zstd::bulk::compress(&raw, 1).unwrap();
+        let mut run = frame(0, &raw, &packed);
+        run.extend(frame(1, &raw, &packed));
+        run.extend(end_marker());
+        for key in [1, END] {
+            let mut bad = run.clone();
+            bad[..4].copy_from_slice(&key.to_le_bytes());
+            let file = tempfile::tempfile().unwrap();
+            file.write_all_at(&bad, 0).unwrap();
+            let (mut reader, mut unpack) =
+                (RunReader::new(Arc::new(file), 0), Unpacker::new().unwrap());
+            let read = reader.seek(0, None).and_then(|()| reader.enter(0));
+            let read = read.and_then(|()| reader.next_gram(&mut unpack));
+            let read =
+                read.and_then(|_| reader.enter(1)).and_then(|()| reader.next_gram(&mut unpack));
+            assert!(read.is_err(), "key {key:#x} was accepted");
+        }
     }
 }
