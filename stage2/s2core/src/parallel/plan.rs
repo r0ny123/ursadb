@@ -189,6 +189,7 @@ impl Plan {
                         }
                         theirs.resize(len as usize, 0);
                         there.read(first_file, first_offset, &mut theirs)?;
+                        plan.check(&inputs[first_file as usize].1, hash, &theirs)?;
                         if ours == theirs {
                             break unit;
                         }
@@ -338,5 +339,24 @@ impl Plan {
         }
         plan.first_units.push(units);
         Ok(Some(plan))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first copy of a chunk is checked like the later ones.
+    #[test]
+    fn check_refuses_changed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"same bytes").unwrap();
+        let inputs = [(0, path.clone(), false), (1, path.clone(), false)];
+        let plan = Plan::make(&inputs, Chunking::default(), 1).unwrap();
+        let chunk = plan.chunks[0];
+        plan.check_chunk(&path, &chunk, b"same bytes").unwrap();
+        let error = plan.check_chunk(&path, &chunk, b"other data").unwrap_err();
+        assert!(error.to_string().contains("changed during the build"));
     }
 }
