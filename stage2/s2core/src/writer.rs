@@ -284,6 +284,9 @@ pub(crate) struct Partition {
     block: u32,
     slots: Vec<u16>,
     offsets: Vec<u64>,
+    /// Lists moved out of memory, which come before those in `lists`.
+    spill: Option<(File, PathBuf)>,
+    spilled: u64,
 }
 
 impl Partition {
@@ -299,10 +302,41 @@ impl Partition {
             block: 0,
             slots: Vec::new(),
             offsets: Vec::new(),
+            spill: None,
+            spilled: 0,
         }
     }
 
+    /// Whether no list was pushed yet.
+    fn is_empty(&self) -> bool {
+        self.spilled == 0 && self.lists.is_empty()
+    }
+
+    /// Bytes of lists held in memory.
+    pub(crate) fn buffered_lists(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Moves the lists buffered so far to the file at `path`, to be copied
+    /// into the segment by [`SegmentWriter::push_partition`], which removes it.
+    pub(crate) fn spill_to(&mut self, path: &Path) -> Result<()> {
+        if self.spill.is_none() {
+            let file =
+                OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+            self.spill = Some((file, path.to_owned()));
+        }
+        let (file, _) = self.spill.as_ref().expect("opened above");
+        file.write_all_at(&self.lists, self.spilled)?;
+        self.spilled += self.lists.len() as u64;
+        self.lists.clear();
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self, files: u64) {
+        if let Some((_, path)) = self.spill.take() {
+            drop(fs::remove_file(path));
+        }
+        self.spilled = 0;
         self.files = files;
         self.first_gram = 0;
         self.last_gram = 0;
@@ -329,7 +363,7 @@ impl Partition {
         if ids.last().is_none_or(|&id| u64::from(id) >= self.files) {
             return Err(Error::Invalid("file ids empty or out of range"));
         }
-        if self.lists.is_empty() {
+        if self.is_empty() {
             self.first_gram = gram;
         } else if self.last_gram >= gram {
             return Err(Error::Invalid("grams out of order"));
@@ -340,7 +374,7 @@ impl Partition {
             self.block = gram >> BLOCK_BITS;
         }
         self.slots.push((gram as usize % BLOCK_GRAMS) as u16);
-        self.offsets.push(self.lists.len() as u64);
+        self.offsets.push(self.spilled + self.lists.len() as u64);
         put_list(&mut self.lists, ids, self.files);
         Ok(())
     }
@@ -555,7 +589,7 @@ impl SegmentWriter {
     /// before. It must have been made for this writer's id count, and no
     /// list of the partition may be pushed by [`push`](Self::push).
     pub(crate) fn push_partition(&mut self, kind: Kind, partition: &mut Partition) -> Result<()> {
-        if partition.lists.is_empty() {
+        if partition.is_empty() {
             return Ok(());
         }
         let (first, last) = (partition.first_gram, partition.last_gram);
@@ -578,6 +612,19 @@ impl SegmentWriter {
             encoded[..8].copy_from_slice(&offset.to_le_bytes());
             self.directory.add_block(block, encoded, &mut self.spool)?;
             start = end;
+        }
+        if let Some((file, path)) = partition.spill.take() {
+            let mut buf = vec![0u8; (partition.spilled as usize).min(1 << 20)];
+            let mut at = 0;
+            while at < partition.spilled {
+                let chunk = ((partition.spilled - at) as usize).min(buf.len());
+                file.read_exact_at(&mut buf[..chunk], at)?;
+                self.out.write(&buf[..chunk])?;
+                at += chunk as u64;
+            }
+            drop(file);
+            fs::remove_file(path)?;
+            partition.spilled = 0;
         }
         self.out.write(&partition.lists)
     }

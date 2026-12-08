@@ -11,6 +11,43 @@ fn s2(args: &[&Path]) -> Command {
 }
 
 #[test]
+fn compact_workers_produce_the_same_sliced_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sample = root.join("sample");
+    // Cross block, partition and mid-node boundaries in the directory.
+    let data: Vec<_> =
+        (0u32..32_000).flat_map(|n| n.wrapping_mul(0x9e3779b9).to_le_bytes()).collect();
+    std::fs::write(&sample, data).unwrap();
+    let manifest = root.join("manifest");
+    let line = format!("101\t{}\n", sample.display());
+    let left = root.join("left");
+    let right = root.join("right");
+    let reference = root.join("reference");
+    let build = |segment: &Path, lines: &str| {
+        std::fs::write(&manifest, lines).unwrap();
+        assert!(s2(&[Path::new("build"), segment, &manifest])
+            .args(["--reference", "--partitions", "2..4096/7"])
+            .status()
+            .unwrap()
+            .success());
+    };
+    build(&left, &line);
+    build(&right, &line.replace("101\t", "102\t"));
+    build(&reference, &(line.clone() + &line.replace("101\t", "102\t")));
+    let expected = std::fs::read(reference).unwrap();
+    for workers in ["1", "4"] {
+        let output = root.join(workers);
+        assert!(s2(&[Path::new("compact"), &output, &left, &right])
+            .args(["--workers", workers])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(std::fs::read(output).unwrap(), expected);
+    }
+}
+
+#[test]
 fn killed_compaction_never_publishes_a_partial_segment() {
     let dir = tempfile::tempdir().unwrap();
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() as u64 | 1;

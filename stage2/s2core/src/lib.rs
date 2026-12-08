@@ -85,7 +85,7 @@ mod writer;
 
 pub use build::Builder;
 pub use codec::Postings;
-pub use compact::compact;
+pub use compact::{compact, compact_with_buffer, compact_with_workers};
 pub use parallel::{build, BuildOptions, BuildStats};
 pub use query::{select, Query, SelectResult};
 pub use reader::{Cursor, Section, Segment, Units};
