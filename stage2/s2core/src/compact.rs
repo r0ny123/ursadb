@@ -6,23 +6,47 @@
 //! gram is then its lists in the inputs put end to end, and the result is,
 //! byte for byte, the segment a single build over all the files would write.
 //!
-//! Memory: one cursor per input and the longest posting list, 4 bytes per
-//! file. The inputs are read through their mappings, and the pages read are
-//! handed back as the merge moves on.
+//! Workers merge independent gram partitions. The writer appends them in
+//! order, so the result is independent of how many workers were used.
+//!
+//! A worker keeps at most [`PARTITION_BUFFER`] bytes of a partition's lists
+//! in memory and spills the rest to a file in the compaction's working
+//! directory, which the writer copies into the segment in order. Memory is
+//! thus about `workers x PARTITION_BUFFER` (1 GiB at the default 8 workers),
+//! whatever the size of the inputs.
 
 use crate::parallel::{lock_dir, sync_dir};
-use crate::reader::RELEASE_BYTES;
-use crate::writer::part_paths;
+use crate::reader::{Cursor, PartitionStart, RELEASE_BYTES};
+use crate::writer::{part_paths, Partition};
 use crate::{
-    beside, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL, CAP_SIZE,
+    beside, BuildOptions, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
+    CAP_SIZE, PARTITIONS,
 };
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+
+// Lists of a partition beyond this are spilled to a file by the worker.
+const PARTITION_BUFFER: usize = 128 << 20;
+
+const SPILL_PREFIX: &str = "spill-";
+
+fn spill_path(dir: &Path, part: usize) -> std::path::PathBuf {
+    dir.join(format!("{SPILL_PREFIX}{part}.part"))
+}
+
+fn is_spill(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(SPILL_PREFIX) && name.ends_with(".part"))
+}
 
 /// Locks the working directory. What is in it is deleted, so it must be
 /// ours: empty, or what a compaction of the same name left.
@@ -30,7 +54,8 @@ fn own(dir: &Path) -> Result<File> {
     let lock = lock_dir(dir)?;
     let parts = part_paths(dir);
     for entry in fs::read_dir(dir)? {
-        if !parts.contains(&entry?.path()) {
+        let path = entry?.path();
+        if !parts.contains(&path) && !is_spill(&path) {
             return Err(Error::Invalid("scratch directory holds something else"));
         }
     }
@@ -39,7 +64,14 @@ fn own(dir: &Path) -> Result<File> {
 
 /// Removes the working directory with what a compaction leaves in it.
 fn remove(dir: &Path) -> io::Result<()> {
-    for part in part_paths(dir) {
+    let mut doomed: Vec<_> = part_paths(dir).into();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_spill(&path) {
+            doomed.push(path);
+        }
+    }
+    for part in doomed {
         match fs::remove_file(part) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -80,7 +112,7 @@ pub(crate) fn holds(
 ///
 /// The work is done in a directory of its own that this creates inside
 /// `scratch`, an existing directory on the filesystem of `output`. The
-/// segment is read back and verified there and appears at `output` only
+/// segment's section checksums are read back there and it appears at `output` only
 /// then; the directory is removed afterwards, also when the compaction
 /// fails, and nothing else in `scratch` is touched. Only a killed compaction
 /// leaves the directory behind. Calling this again then starts over, or, if
@@ -88,6 +120,32 @@ pub(crate) fn holds(
 /// at `output` beside such a directory counts as published if it has the
 /// capabilities, the slice and, row for row, the files of the inputs.
 pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> {
+    compact_with_workers(output, scratch, inputs, BuildOptions::default().workers)
+}
+
+/// Like [`compact`], with an explicit number of partition workers.
+pub fn compact_with_workers(
+    output: &Path,
+    scratch: &Path,
+    inputs: &[Segment],
+    workers: usize,
+) -> Result<()> {
+    compact_with_buffer(output, scratch, inputs, workers, PARTITION_BUFFER)
+}
+
+/// Like [`compact_with_workers`], with the bytes of a partition's lists a
+/// worker keeps in memory before it spills them. The output does not depend on it.
+#[doc(hidden)]
+pub fn compact_with_buffer(
+    output: &Path,
+    scratch: &Path,
+    inputs: &[Segment],
+    workers: usize,
+    buffer: usize,
+) -> Result<()> {
+    if workers == 0 {
+        return Err(Error::Invalid("compaction needs at least one worker"));
+    }
     let first = inputs.first().ok_or(Error::Invalid("nothing to compact"))?;
     let shape = |segment: &Segment| (segment.capabilities() & CAP_ALL, segment.slice());
     if inputs.iter().any(|input| shape(input) != shape(first)) {
@@ -137,7 +195,7 @@ pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> 
         Err(e) => return Err(e.into()),
     }
     let _lock = own(&dir)?;
-    let merged = merge(&dir, output, inputs, files);
+    let merged = merge(&dir, output, inputs, files, workers, buffer);
     // Nothing in the directory is of use to another attempt.
     let removed = remove(&dir);
     merged?;
@@ -145,7 +203,14 @@ pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> 
 }
 
 /// Writes the segment in `dir` and publishes it.
-fn merge(dir: &Path, output: &Path, inputs: &[Segment], files: u32) -> Result<()> {
+fn merge(
+    dir: &Path,
+    output: &Path,
+    inputs: &[Segment],
+    files: u32,
+    workers: usize,
+    buffer: usize,
+) -> Result<()> {
     let (caps, slice) = (inputs[0].capabilities() & CAP_ALL, inputs[0].slice());
     // The id of each input's first file in the output.
     let offsets: Vec<u32> = inputs
@@ -153,36 +218,183 @@ fn merge(dir: &Path, output: &Path, inputs: &[Segment], files: u32) -> Result<()
         .scan(0, |next, input| Some(std::mem::replace(next, *next + input.file_count())))
         .collect();
     let mut writer = SegmentWriter::create_in(dir, output, caps, slice, files)?;
-    let (mut ids, mut list) = (Vec::new(), Vec::new());
-    let mut released = 0;
     for kind in Kind::ALL.into_iter().filter(|kind| caps & kind.cap() != 0) {
-        let mut cursors =
-            inputs.iter().map(|input| input.cursor(kind)).collect::<Result<Vec<_>>>()?;
-        // The next gram of each input that has one, and its list.
+        if workers == 1 {
+            let cursors = inputs
+                .iter()
+                .zip(&offsets)
+                .map(|(input, &offset)| Ok((input.cursor(kind)?, offset)))
+                .collect::<Result<_>>()?;
+            MergeLists::default().write(cursors, &mut writer, kind)?;
+        } else {
+            merge_partitions(&mut writer, dir, kind, inputs, &offsets, files, workers, buffer)?;
+        }
+    }
+    writer.finish(inputs.iter().flat_map(table))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_partitions(
+    writer: &mut SegmentWriter,
+    dir: &Path,
+    kind: Kind,
+    inputs: &[Segment],
+    offsets: &[u32],
+    files: u32,
+    workers: usize,
+    buffer: usize,
+) -> Result<()> {
+    let starts: Vec<Vec<Option<PartitionStart>>> =
+        inputs.iter().map(|input| input.partition_starts(kind)).collect::<Result<_>>()?;
+    let mut parts = (0..PARTITIONS).filter(|&part| starts.iter().any(|s| s[part].is_some()));
+    let cursors = |part: usize| {
+        inputs
+            .iter()
+            .zip(offsets)
+            .zip(&starts)
+            .filter_map(|((input, &offset), starts)| {
+                starts[part].map(|start| Ok((input.partition_cursor(kind, part, start)?, offset)))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let initial: Vec<_> = parts.by_ref().take(workers).collect();
+    if initial.is_empty() {
+        return Ok(());
+    }
+    // `None` when the worker stopped: the first error is in `first`.
+    type Encoded = Option<Partition>;
+    let (jobs, queue) = mpsc::channel::<(usize, Partition, mpsc::SyncSender<Encoded>)>();
+    let queue = Mutex::new(queue);
+    let cursors = &cursors;
+    // Set on the first error, so that queued partitions are not started.
+    let abort = AtomicBool::new(false);
+    let first: Mutex<Option<Error>> = Mutex::new(None);
+    let fail = |error: Error| {
+        abort.store(true, Ordering::Relaxed);
+        first.lock().unwrap().get_or_insert(error);
+    };
+    let (abort, fail) = (&abort, &fail);
+    std::thread::scope(|scope| {
+        for _ in &initial {
+            let queue = &queue;
+            scope.spawn(move || {
+                let mut merger = MergeLists::default();
+                loop {
+                    let job = queue.lock().unwrap().recv();
+                    let Ok((part, mut encoded, done)) = job else { break };
+                    let result = if abort.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        let merged = cursors(part).and_then(|cursors| {
+                            merger.run(cursors, |gram, ids| {
+                                encoded.push_ascending(gram, ids)?;
+                                if encoded.buffered_lists() >= buffer {
+                                    encoded.spill_to(&spill_path(dir, part))?;
+                                }
+                                Ok(!abort.load(Ordering::Relaxed))
+                            })
+                        });
+                        match merged {
+                            Ok(true) => Some(encoded),
+                            Ok(false) => None,
+                            Err(error) => {
+                                fail(error);
+                                None
+                            }
+                        }
+                    };
+                    drop(done.send(result));
+                }
+            });
+        }
+        let append = move || -> Result<()> {
+            let submit = |part, encoded| {
+                let (done, result) = mpsc::sync_channel(1);
+                jobs.send((part, encoded, done)).unwrap();
+                (part, result)
+            };
+            let files = u64::from(files);
+            let mut pending: VecDeque<_> =
+                initial.into_iter().map(|part| submit(part, Partition::new(files))).collect();
+            // Keep the same number of partitions in flight and write in gram order.
+            while let Some((_, result)) = pending.pop_front() {
+                let Some(mut encoded) =
+                    result.recv().map_err(|_| Error::Invalid("compaction worker stopped"))?
+                else {
+                    return Err(Error::Invalid("compaction aborted"));
+                };
+                writer.push_partition(kind, &mut encoded)?;
+                if let Some(next) = parts.next() {
+                    encoded.reset(files);
+                    pending.push_back(submit(next, encoded));
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = append() {
+            fail(error);
+        }
+    });
+    first.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+#[derive(Default)]
+struct MergeLists {
+    ids: Vec<u32>,
+    list: Vec<u32>,
+}
+
+impl MergeLists {
+    fn write(
+        &mut self,
+        cursors: Vec<(Cursor<'_>, u32)>,
+        writer: &mut SegmentWriter,
+        kind: Kind,
+    ) -> Result<()> {
+        self.run(cursors, |gram, ids| {
+            writer.push(kind, gram, ids)?;
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    /// Concatenates a gram's lists in input order, after shifting their ids.
+    fn run(
+        &mut self,
+        mut cursors: Vec<(Cursor<'_>, u32)>,
+        mut push: impl FnMut(u32, &[u32]) -> Result<bool>,
+    ) -> Result<bool> {
+        let Self { ids, list } = self;
+        ids.clear();
         let mut heap = BinaryHeap::new();
         let mut lists = Vec::new();
-        for (at, cursor) in cursors.iter_mut().enumerate() {
+        for (at, (cursor, _)) in cursors.iter_mut().enumerate() {
             let next = cursor.next()?;
             heap.extend(next.map(|(gram, _)| Reverse((gram, at))));
             lists.push(next.map(|(_, list)| list));
         }
         let mut current = None;
+        let mut decoded = 0;
         while let Some(mut top) = heap.peek_mut() {
             let Reverse((gram, at)) = *top;
             if current != Some(gram) {
                 if let Some(done) = current.replace(gram) {
-                    writer.push(kind, done, &ids)?;
+                    if !push(done, ids)? {
+                        return Ok(false);
+                    }
                 }
                 ids.clear();
-                if writer.written() - released >= RELEASE_BYTES as u64 {
-                    released = writer.written();
-                    cursors.iter_mut().for_each(|cursor| cursor.release());
+                if decoded >= RELEASE_BYTES {
+                    decoded = 0;
+                    cursors.iter_mut().for_each(|(cursor, _)| cursor.release());
                 }
             }
             // Inputs come up in their order, so the ids stay ascending.
-            lists[at].expect("in the heap").decode(&mut list)?;
-            ids.extend(list.iter().map(|id| id + offsets[at]));
-            match cursors[at].next()? {
+            lists[at].expect("in the heap").decode(list)?;
+            decoded += list.len() * size_of::<u32>();
+            let (cursor, offset) = &mut cursors[at];
+            ids.extend(list.iter().map(|id| id + *offset));
+            match cursor.next()? {
                 Some((gram, list)) => {
                     lists[at] = Some(list);
                     *top = Reverse((gram, at));
@@ -190,9 +402,7 @@ fn merge(dir: &Path, output: &Path, inputs: &[Segment], files: u32) -> Result<()
                 None => drop(PeekMut::pop(top)),
             }
         }
-        if let Some(gram) = current {
-            writer.push(kind, gram, &ids)?;
-        }
+        cursors.iter_mut().for_each(|(cursor, _)| cursor.release());
+        current.map_or(Ok(true), |gram| push(gram, ids))
     }
-    writer.finish(inputs.iter().flat_map(table))
 }

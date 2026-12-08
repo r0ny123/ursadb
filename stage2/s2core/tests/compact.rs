@@ -1,6 +1,9 @@
 //! Compacting segments must write the very bytes one build over all their files does.
 
-use s2core::{compact, Builder, Error, Segment, Slice, CAP_ALL, CAP_G4, CAP_SIZE};
+use s2core::{
+    compact, compact_with_buffer, compact_with_workers, Builder, Error, Segment, Slice, CAP_ALL,
+    CAP_G4, CAP_SIZE,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -240,4 +243,59 @@ fn foreign_or_busy_scratch_directory_is_refused() {
     assert!(own.exists() && !output.exists());
     drop(other);
     compact(&output, dir.path(), &inputs).unwrap();
+}
+
+/// Partitions larger than a worker's buffer are spilled to files and copied
+/// in order: the bytes are those of the serial merge, for any workers and buffer.
+#[test]
+fn spilled_partitions_equal_the_serial_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = corpus();
+    let paths = parts(dir.path(), None, &files, &[25, 0, 1, 35]);
+    let inputs = open(&paths);
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let output = dir.path().join("output");
+    compact_with_workers(&output, &scratch, &inputs, 1).unwrap();
+    let serial = fs::read(&output).unwrap();
+    fs::remove_file(&output).unwrap();
+    for workers in [2, 3, 8] {
+        // Every list spills, a few lists spill, and nothing does.
+        for buffer in [1, 64, 4096, 1 << 30] {
+            compact_with_buffer(&output, &scratch, &inputs, workers, buffer).unwrap();
+            assert!(fs::read(&output).unwrap() == serial, "{workers} workers, buffer {buffer}");
+            Segment::open(&output).unwrap().verify().unwrap();
+            assert_eq!(scratch.read_dir().unwrap().count(), 0, "spill files are removed");
+            fs::remove_file(&output).unwrap();
+        }
+    }
+}
+
+/// An error with spilled partitions in flight, or a kill, leaves nothing behind.
+#[test]
+fn spill_files_are_cleaned_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = parts(dir.path(), None, &corpus(), &[30, 31]);
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let output = dir.path().join("output");
+
+    // Spill files of a killed compaction are the compaction's own.
+    let own = scratch.join("s2-compact-output");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("spill-7.part"), "left behind").unwrap();
+    compact_with_buffer(&output, &scratch, &open(&paths), 4, 1).unwrap();
+    assert_eq!(scratch.read_dir().unwrap().count(), 0);
+    fs::remove_file(&output).unwrap();
+
+    let mut damaged = fs::read(&paths[1]).unwrap();
+    let postings = Segment::open(&paths[1]).unwrap().sections()[0].unwrap();
+    damaged[postings.offset + postings.len / 2..][..16].fill(0xff);
+    fs::write(&paths[1], damaged).unwrap();
+    for workers in [2, 8] {
+        let result = compact_with_buffer(&output, &scratch, &open(&paths), workers, 1);
+        assert!(matches!(result, Err(Error::Corrupt(_))), "{workers} workers");
+        assert!(!output.exists());
+        assert_eq!(scratch.read_dir().unwrap().count(), 0);
+    }
 }

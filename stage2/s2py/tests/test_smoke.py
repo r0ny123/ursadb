@@ -33,3 +33,14 @@ def test_select_with_bytes():
 def test_unknown_ir_is_refused():
     with pytest.raises(ValueError):
         s2py.select([s2py.open(FIXTURE)], '{"lit":"68656c6c","nocase":true}')
+
+
+def test_verify_checksums_rejects_a_damaged_section(tmp_path):
+    s2py.open(FIXTURE).verify_checksums()
+    data = bytearray(FIXTURE.read_bytes())
+    # The first byte of the golden segment's g4 postings.
+    data[232] ^= 1
+    damaged = tmp_path / "damaged.s2seg"
+    damaged.write_bytes(data)
+    with pytest.raises(ValueError, match="checksum"):
+        s2py.open(damaged).verify_checksums()

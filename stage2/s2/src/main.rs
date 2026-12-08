@@ -31,10 +31,12 @@ const USAGE: &str = "usage:
                                 each distinct one once, so that a query can ask
                                 for grams within 256 bytes of one another
       --reference               use the in-memory reference builder
-  s2 compact SEGMENT INPUT... [OPTION]
+  s2 compact SEGMENT INPUT... [OPTION...]
       Merges the INPUT segments into SEGMENT, their files in the order given.
       An interrupted compaction starts over when the command is run again.
       The INPUTs are taken as they are; `s2 verify` checks one in full.
+      --workers N               partition workers (default: one per core,
+                                at most 8)
       --scratch DIR             an existing directory on the filesystem of
                                 SEGMENT to work in (default: beside it)
   s2 info SEGMENT
@@ -147,11 +149,19 @@ fn print_units(units: &s2core::Units) {
     );
 }
 
-fn compact(output: &str, inputs: &[&str], scratch: Option<&str>) -> Result<()> {
+fn compact(output: &str, inputs: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
+    let workers = flags.remove("--workers").map(str::parse).transpose()?;
+    let output = Path::new(output);
+    let scratch = flags.remove("--scratch").map_or(beside(output), Path::new);
+    if !flags.is_empty() {
+        return Err(USAGE.into());
+    }
     let open = |path: &&str| Segment::open(Path::new(path)).map_err(|e| format!("{path}: {e}"));
     let inputs = inputs.iter().map(open).collect::<std::result::Result<Vec<_>, _>>()?;
-    let output = Path::new(output);
-    s2core::compact(output, scratch.map_or(beside(output), Path::new), &inputs)?;
+    match workers {
+        Some(workers) => s2core::compact_with_workers(output, scratch, &inputs, workers)?,
+        None => s2core::compact(output, scratch, &inputs)?,
+    }
     println!("files\t{}", inputs.iter().map(|input| u64::from(input.file_count())).sum::<u64>());
     println!("segment bytes\t{}", std::fs::metadata(output)?.len());
     Ok(())
@@ -391,15 +401,11 @@ fn run(mut args: Vec<&str>) -> Result<()> {
         _ => {}
     }
     if matches!(args.first(), Some(&"build" | &"compact" | &"select" | &"dump-rules" | &"bench")) {
-        let mut flags = take_options(&mut args)?;
+        let flags = take_options(&mut args)?;
         return match args[..] {
             ["build", segment, manifest] => build(segment, manifest, flags),
             ["compact", output, ref inputs @ ..] if !inputs.is_empty() => {
-                let scratch = flags.remove("--scratch");
-                if !flags.is_empty() {
-                    return Err(USAGE.into());
-                }
-                compact(output, inputs, scratch)
+                compact(output, inputs, flags)
             }
             ["select", ref rest @ ..] => cmd_select(rest, flags),
             ["dump-rules", ref rest @ ..] => cmd_dump_rules(rest, flags),

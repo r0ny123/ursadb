@@ -55,6 +55,15 @@ impl PySegment {
         let seg = Arc::clone(&self.inner);
         py.detach(move || seg.verify()).map_err(to_py_err)
     }
+
+    /// Checks the CRC32C of every section (media integrity: bit rot, truncation).
+    ///
+    /// It does not check posting-list encoding, gram order or directories, so
+    /// it is not a substitute for a full ``verify()``.
+    fn verify_checksums(&self, py: Python<'_>) -> PyResult<()> {
+        let seg = Arc::clone(&self.inner);
+        py.detach(move || seg.verify_checksums()).map_err(to_py_err)
+    }
 }
 
 enum SegmentInput {

@@ -476,7 +476,11 @@ impl Segment {
     }
 
     /// Checks every section's CRC32C without decoding posting lists or directories.
-    pub(crate) fn verify_checksums(&self) -> Result<()> {
+    ///
+    /// This is a media-integrity check (bit rot, truncation). It does not
+    /// check posting-list encoding, ascending gram order or directory
+    /// consistency, so it is no substitute for [`Segment::verify`].
+    pub fn verify_checksums(&self) -> Result<()> {
         for section in &self.table {
             let mut crc = 0;
             for chunk in self.map[section.offset..][..section.len].chunks(RELEASE_BYTES) {
@@ -497,7 +501,8 @@ impl Segment {
     /// what a writer produces for its contents: every section checksum holds,
     /// every posting list is in its one valid encoding, and every directory
     /// is the one a writer builds for those lists. After this, lookups and
-    /// [`cursor`](Self::cursor) cannot disagree. Run it before publishing.
+    /// [`cursor`](Self::cursor) cannot disagree. Run it before publishing
+    /// a segment from an untrusted source.
     pub fn verify(&self) -> Result<()> {
         self.verify_checksums()?;
         let (mut ids, mut encoded) = (Vec::new(), Vec::new());
@@ -742,6 +747,7 @@ impl Segment {
             root: offset_at(dir, dir.len().wrapping_sub(8))?,
             mid: 0,
             next_block: 0,
+            end_block: 1024 * 1024,
             base: 0,
             slots: Vec::new(),
             next_slot: 0,
@@ -751,6 +757,66 @@ impl Segment {
             ahead: [0; 2],
         })
     }
+
+    /// The first directory block and posting offset of each nonempty partition.
+    pub(crate) fn partition_starts(&self, kind: Kind) -> Result<Vec<Option<PartitionStart>>> {
+        let cursor = self.cursor(kind)?;
+        let (dir, root) = (cursor.dir, cursor.root);
+        let mut starts = vec![None; crate::PARTITIONS];
+        let mut offsets = Vec::new();
+        for top in set_bits(slice(dir, root, NODE_BITMAP_LEN)?) {
+            let mid = child(dir, root, top, &mut Touched::off())?.expect("set bit");
+            for slot in set_bits(slice(dir, mid, NODE_BITMAP_LEN)?) {
+                let block = top * 1024 + slot;
+                let part = kind.partition((block as u32) << BLOCK_BITS) as usize;
+                let start = starts.get_mut(part).ok_or(Error::Corrupt("gram outside kind"))?;
+                if start.is_none() {
+                    let at = child(dir, mid, slot, &mut Touched::off())?.expect("set bit");
+                    let pos = offset_at(dir, at)?;
+                    offsets.push(pos);
+                    *start = Some(PartitionStart { block, mid, at, pos, end: 0 });
+                }
+            }
+        }
+        if offsets.first().copied().unwrap_or(cursor.postings.len()) != 0 {
+            return Err(Error::Corrupt("postings without directory entries"));
+        }
+        let ends = offsets.into_iter().skip(1).chain([cursor.postings.len()]);
+        for (start, end) in starts.iter_mut().flatten().zip(ends) {
+            if end <= start.pos || end > cursor.postings.len() {
+                return Err(Error::Corrupt("posting offset outside section"));
+            }
+            start.end = end;
+        }
+        Ok(starts)
+    }
+
+    pub(crate) fn partition_cursor(
+        &self,
+        kind: Kind,
+        partition: usize,
+        start: PartitionStart,
+    ) -> Result<Cursor<'_>> {
+        let mut cursor = self.cursor(kind)?;
+        cursor.next_block = start.block;
+        cursor.end_block =
+            (partition + 1) << (kind.key_bits() - crate::PARTITION_BITS - BLOCK_BITS);
+        cursor.mid = start.mid;
+        cursor.postings = &cursor.postings[..start.end];
+        cursor.pos = start.pos;
+        cursor.released = [start.pos, start.at];
+        cursor.ahead = [start.pos, start.at];
+        Ok(cursor)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PartitionStart {
+    block: usize,
+    mid: usize,
+    at: usize,
+    pos: usize,
+    end: usize,
 }
 
 /// Sequential reader over one gram kind; see [`Segment::cursor`].
@@ -763,6 +829,7 @@ pub struct Cursor<'a> {
     mid: usize,
     /// The next block to look at, as the gram's top 20 bits.
     next_block: usize,
+    end_block: usize,
     /// First gram of the loaded block, and the slots it has grams in.
     base: u32,
     slots: Vec<u16>,
@@ -780,17 +847,17 @@ pub struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     /// Loads the next non-empty block; false when the directory is exhausted.
     fn load_block(&mut self) -> Result<bool> {
-        loop {
+        while self.next_block < self.end_block {
             if self.next_block & 1023 == 0 {
                 // At a mid node boundary: find the next mid node that exists.
                 let mut found = false;
-                for top in self.next_block >> 10..1024 {
+                for top in self.next_block >> 10..self.end_block.div_ceil(1024) {
                     if let Some(mid) = child(self.dir, self.root, top, &mut Touched::off())? {
                         (self.mid, self.next_block, found) = (mid, top << 10, true);
                         break;
                     }
                 }
-                if !found {
+                if !found || self.next_block >= self.end_block {
                     return Ok(false);
                 }
             }
@@ -806,6 +873,7 @@ impl<'a> Cursor<'a> {
                 return Ok(true);
             }
         }
+        Ok(false)
     }
 
     /// Hands the pages the cursor has passed since the last call back to
