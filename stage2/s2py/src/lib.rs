@@ -3,6 +3,7 @@
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
+use pyo3::IntoPyObjectExt;
 use s2core::{Error, Query, Segment as CoreSegment};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,17 +71,21 @@ fn open(path: PathBuf) -> PyResult<PySegment> {
 /// Selects sorted candidate catalog ids for `ir`, the translator IR as JSON,
 /// across `segments`. Returns `(ids, complete)`; `complete` is false when
 /// `deadline_ms` ran out first, and then `ids` may be missing matches.
+/// With `with_bytes`, returns `(ids, complete, bytes_touched)`, where
+/// `bytes_touched` is the bytes of the distinct segment file pages the query
+/// read: what it costs from disk with a cold page cache.
 ///
 /// `segments` may contain open `Segment` objects or filesystem paths.
 /// Releases the GIL while opening paths and executing the query.
 #[pyfunction]
-#[pyo3(signature = (segments, ir, deadline_ms=None))]
-fn select(
-    py: Python<'_>,
-    segments: &Bound<'_, PyAny>,
+#[pyo3(signature = (segments, ir, deadline_ms=None, *, with_bytes=false))]
+fn select<'py>(
+    py: Python<'py>,
+    segments: &Bound<'py, PyAny>,
     ir: &str,
     deadline_ms: Option<u64>,
-) -> PyResult<(Vec<u64>, bool)> {
+    with_bytes: bool,
+) -> PyResult<Bound<'py, PyAny>> {
     let query = Query::from_json(ir).map_err(to_py_err)?;
     let mut inputs = Vec::new();
     for item in segments.try_iter()? {
@@ -114,7 +119,10 @@ fn select(
             s2core::select(&refs, &query, deadline)
         })
         .map_err(to_py_err)?;
-    Ok((result.ids, result.complete))
+    match with_bytes {
+        true => (result.ids, result.complete, result.bytes_touched).into_bound_py_any(py),
+        false => (result.ids, result.complete).into_bound_py_any(py),
+    }
 }
 
 #[pymodule]

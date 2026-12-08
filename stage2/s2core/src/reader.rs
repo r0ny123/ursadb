@@ -70,6 +70,57 @@ fn prefetch_ahead(bytes: &[u8], pos: usize, ahead: &mut usize) {
     }
 }
 
+/// The pages of segment mappings a query has read. A page counts once
+/// however often it is read, so the total is what the query reads from the
+/// files with a cold page cache, before any read-ahead.
+pub(crate) struct Touched {
+    /// Zero when nobody counts.
+    page: usize,
+    /// Address ranges read, merged with the previous one when they continue it.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Touched {
+    pub(crate) fn new() -> Self {
+        Self { page: page_size(), ranges: Vec::new() }
+    }
+
+    /// For a lookup nobody counts; allocates nothing.
+    pub(crate) fn off() -> Self {
+        Self { page: 0, ranges: Vec::new() }
+    }
+
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        if self.page == 0 || bytes.is_empty() {
+            return;
+        }
+        let start = bytes.as_ptr() as usize;
+        let end = start + bytes.len();
+        // A walk in address order, like a scan of the sizes, grows one range.
+        if let Some(last) = self.ranges.last_mut() {
+            if (last.0..=last.1.next_multiple_of(self.page)).contains(&start) {
+                last.1 = last.1.max(end);
+                return;
+            }
+        }
+        self.ranges.push((start, end));
+    }
+
+    /// The bytes of the distinct pages read.
+    pub(crate) fn bytes(&self) -> u64 {
+        let page = self.page.max(1);
+        let mut pages: Vec<_> =
+            self.ranges.iter().map(|&(start, end)| (start / page, end.div_ceil(page))).collect();
+        pages.sort_unstable();
+        let (mut total, mut seen) = (0, 0);
+        for (from, to) in pages {
+            total += to.saturating_sub(from.max(seen));
+            seen = seen.max(to);
+        }
+        (total * page) as u64
+    }
+}
+
 /// One section-table entry.
 #[derive(Clone, Copy, Debug)]
 pub struct Section {
@@ -127,9 +178,15 @@ fn offset_at(bytes: &[u8], offset: usize) -> Result<usize> {
 }
 
 /// The child in `slot` of the directory node at `node`, if any.
-fn child(dir: &[u8], node: usize, slot: usize) -> Result<Option<usize>> {
-    match bitmap_rank(slice(dir, node, NODE_BITMAP_LEN)?, slot) {
-        Some(rank) => offset_at(dir, node + NODE_BITMAP_LEN + 8 * rank).map(Some),
+fn child(dir: &[u8], node: usize, slot: usize, touched: &mut Touched) -> Result<Option<usize>> {
+    let bitmap = slice(dir, node, NODE_BITMAP_LEN)?;
+    touched.add(bitmap);
+    match bitmap_rank(bitmap, slot) {
+        Some(rank) => {
+            let at = node + NODE_BITMAP_LEN + 8 * rank;
+            touched.add(slice(dir, at, 8)?);
+            offset_at(dir, at).map(Some)
+        }
         None => Ok(None),
     }
 }
@@ -143,6 +200,8 @@ struct Block<'a> {
     bitmap: bool,
     width: usize,
     offsets: &'a [u8],
+    /// The bytes of the whole block.
+    bytes: &'a [u8],
 }
 
 impl<'a> Block<'a> {
@@ -160,7 +219,8 @@ impl<'a> Block<'a> {
         let slots = slice(dir, at + BLOCK_HEADER_LEN, slots_len)?;
         let offsets_len = (count * width).div_ceil(8) + high_len;
         let offsets = slice(dir, at + BLOCK_HEADER_LEN + slots_len, offsets_len)?;
-        Ok(Self { base, count, slots, bitmap, width, offsets })
+        let bytes = &dir[at..at + BLOCK_HEADER_LEN + slots_len + offsets_len];
+        Ok(Self { base, count, slots, bitmap, width, offsets, bytes })
     }
 
     /// The index of `slot` among the block's grams, if it has that gram.
@@ -400,17 +460,32 @@ impl Segment {
 
     /// The size in bytes of file `id`.
     pub fn size(&self, id: u32) -> Result<u64> {
+        self.size_counted(id, &mut Touched::off())
+    }
+
+    pub(crate) fn size_counted(&self, id: u32, touched: &mut Touched) -> Result<u64> {
         if self.caps & CAP_SIZE == 0 {
             return Err(Error::MissingCapability("size"));
         }
         self.check_id(id)?;
-        u64_at(self.section(SECTION_SIZES), 8 * id as usize)
+        let entry = slice(self.section(SECTION_SIZES), 8 * id as usize, 8)?;
+        touched.add(entry);
+        Ok(u64::from_le_bytes(entry.try_into().unwrap()))
     }
 
     /// The catalog id and sha256 of file `id`.
     pub fn file_id(&self, id: u32) -> Result<(u64, [u8; 32])> {
+        self.file_id_counted(id, &mut Touched::off())
+    }
+
+    pub(crate) fn file_id_counted(
+        &self,
+        id: u32,
+        touched: &mut Touched,
+    ) -> Result<(u64, [u8; 32])> {
         self.check_id(id)?;
         let entry = slice(self.section(SECTION_FILE_IDS), FILE_ID_LEN * id as usize, FILE_ID_LEN)?;
+        touched.add(entry);
         let catalog_id = u64::from_le_bytes(entry[..8].try_into().unwrap());
         Ok((catalog_id, entry[8..].try_into().unwrap()))
     }
@@ -449,25 +524,40 @@ impl Segment {
     /// The posting list of `gram`, or `None` if no file contains it. A gram
     /// outside the segment's slice is an error: its files are not known.
     pub fn postings(&self, kind: Kind, gram: u32) -> Result<Option<Postings<'_>>> {
+        self.postings_counted(kind, gram, &mut Touched::off())
+    }
+
+    /// [`postings`](Self::postings), counting the directory and list tag it reads.
+    pub(crate) fn postings_counted(
+        &self,
+        kind: Kind,
+        gram: u32,
+        touched: &mut Touched,
+    ) -> Result<Option<Postings<'_>>> {
         let (dir, postings) = self.index(kind)?;
         if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
             return Err(Error::OutsideSlice);
         }
-        let root = offset_at(dir, dir.len().wrapping_sub(8))?;
-        let Some(mid) = child(dir, root, (gram >> 22) as usize)? else {
+        let root_at = dir.len().wrapping_sub(8);
+        let root = offset_at(dir, root_at)?;
+        touched.add(&dir[root_at..]);
+        let Some(mid) = child(dir, root, (gram >> 22) as usize, touched)? else {
             return Ok(None);
         };
-        let Some(block) = child(dir, mid, (gram >> BLOCK_BITS) as usize & 1023)? else {
+        let Some(block) = child(dir, mid, (gram >> BLOCK_BITS) as usize & 1023, touched)? else {
             return Ok(None);
         };
         let block = Block::parse(dir, block)?;
+        touched.add(block.bytes);
         let Some(rank) = block.rank(gram as usize % BLOCK_GRAMS) else {
             return Ok(None);
         };
         let offset = block.offset(rank)?;
         let list = usize::try_from(offset).ok().and_then(|offset| postings.get(offset..));
         let list = list.ok_or(Error::Corrupt("posting offset outside section"))?;
-        Ok(Some(Postings::parse(list, u64::from(self.files))?.0))
+        let (parsed, tag_len) = Postings::parse(list, u64::from(self.files))?;
+        touched.add(&list[..tag_len]);
+        Ok(Some(parsed))
     }
 
     /// Walks every gram of `kind` with its posting list, in ascending gram order.
@@ -523,7 +613,7 @@ impl<'a> Cursor<'a> {
                 // At a mid node boundary: find the next mid node that exists.
                 let mut found = false;
                 for top in self.next_block >> 10..1024 {
-                    if let Some(mid) = child(self.dir, self.root, top)? {
+                    if let Some(mid) = child(self.dir, self.root, top, &mut Touched::off())? {
                         (self.mid, self.next_block, found) = (mid, top << 10, true);
                         break;
                     }
@@ -534,7 +624,7 @@ impl<'a> Cursor<'a> {
             }
             let block = self.next_block;
             self.next_block += 1;
-            if let Some(at) = child(self.dir, self.mid, block % 1024)? {
+            if let Some(at) = child(self.dir, self.mid, block % 1024, &mut Touched::off())? {
                 prefetch_ahead(self.dir, at, &mut self.ahead[1]);
                 self.base = (block as u32) << BLOCK_BITS;
                 self.slots.clear();
