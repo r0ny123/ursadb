@@ -96,6 +96,18 @@ fn parallel_build_equals_reference() {
     }
 }
 
+#[test]
+fn trigram_merge_keeps_file_order_across_many_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    // Both ends of the same trigram partition occur in every run.
+    let files: Vec<_> = (0..65).map(|id| vec![0x12, 0x30, 0, id, 0x12, 0x3f, 0xff]).collect();
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let options = BuildOptions { caps: CAP_G3, workers: 1, run_bytes: 1, ..Default::default() };
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    assert_eq!(std::fs::read(&segment).unwrap(), reference(dir.path(), &files, CAP_G3, None));
+}
+
 /// A file larger than one read is cut across runs, and the pieces repeat grams.
 #[test]
 fn large_file_spans_runs() {
@@ -194,6 +206,43 @@ fn failed_build_resumes_from_its_scratch() {
 
     build(&segment, dir.path(), &inputs, &options).unwrap();
     assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, CAP_ALL, None));
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn spills_before_the_relative_file_id_wraps_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    let full = dir.path().join("full");
+    let data = b"\xff\xff\xff\xffa\0b\0c\0d\0";
+    std::fs::write(&empty, []).unwrap();
+    std::fs::write(&full, data).unwrap();
+    let inputs: Vec<_> = (0..4098)
+        .map(|id| (1000 + id, if id < 4095 { empty.clone() } else { full.clone() }, false))
+        .collect();
+    let segment = dir.path().join("segment");
+    let options = BuildOptions { workers: 1, ..Default::default() };
+
+    // Block publication so the completed runs are available for resumption.
+    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
+    let scratch = dir.path().join("s2-build-segment");
+    let manifest = std::fs::read_to_string(scratch.join("manifest")).unwrap();
+    let spans: Vec<_> = manifest
+        .lines()
+        .skip(1)
+        .map(|row| {
+            let mut fields = row.split_whitespace().skip(2);
+            (fields.next().unwrap(), fields.next().unwrap())
+        })
+        .collect();
+    assert_eq!(spans, [("0", "4096"), ("4096", "4098")]);
+
+    std::fs::remove_file(&segment).unwrap();
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    let mut files = vec![Vec::new(); 4095];
+    files.extend([data.to_vec(), data.to_vec(), data.to_vec()]);
+    assert_eq!(std::fs::read(&segment).unwrap(), reference(dir.path(), &files, CAP_ALL, None));
     assert!(!scratch.exists());
 }
 
