@@ -4,7 +4,7 @@ This page lists every `s2` subcommand, its arguments and options, and what it pr
 
 ```text
 s2 build SEGMENT MANIFEST [OPTION...]
-s2 compact SEGMENT INPUT... [--scratch DIR]
+s2 compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 s2 info SEGMENT
 s2 verify SEGMENT
 s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
@@ -56,13 +56,14 @@ Output, unless `--reference`:
 ## s2 compact
 
 ```text
-s2 compact SEGMENT INPUT... [--scratch DIR]
+s2 compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ```
 
 Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions and must not be chunked. They are taken as they are; `s2 verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--workers N` | one per core, at most 8 | Threads that merge gram partitions in parallel, each with a buffer of about 128 MiB. The result is byte-identical for any value. |
 | `--scratch DIR` | the directory of `SEGMENT` | An existing directory on the filesystem of `SEGMENT` to work in. |
 
 Output: `files`, the number of files in the result, and `segment bytes`, its size.
