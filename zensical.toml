@@ -1,0 +1,59 @@
+[project]
+site_name = "ursadb"
+site_description = "s2: an n-gram index that narrows a YARA search to candidate files"
+site_url = "https://r0ny123.github.io/ursadb/"
+repo_url = "https://github.com/r0ny123/ursadb"
+repo_name = "r0ny123/ursadb"
+
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    { "Install" = "getting-started/install.md" },
+    { "Your first index" = "getting-started/first-index.md" },
+  ] },
+  { "How-to guides" = [
+    { "Build and update an index" = "how-to/build-an-index.md" },
+    { "Query segments" = "how-to/query-segments.md" },
+    { "Compact segments" = "how-to/compact-segments.md" },
+    { "Verify a segment" = "how-to/verify-a-segment.md" },
+    { "Index chunks for proximity queries" = "how-to/chunked-segments.md" },
+    { "Use segments from Python" = "how-to/python.md" },
+  ] },
+  { "Reference" = [
+    { "s2 command line" = "reference/cli.md" },
+    { "Query IR" = "reference/query.md" },
+    { "Segment file format" = "reference/segment-format.md" },
+    { "Limits" = "reference/limits.md" },
+  ] },
+  { "Explanation" = [
+    { "How the index narrows a search" = "explanation/narrowing.md" },
+    { "Segments and builds" = "explanation/segments.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.sections",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "deep-purple"
+accent = "deep-purple"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]

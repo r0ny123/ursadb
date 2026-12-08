@@ -2,3 +2,4 @@
 stage2/target
 __pycache__/
 .venv/
+site/
