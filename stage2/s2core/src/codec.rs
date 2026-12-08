@@ -187,9 +187,9 @@ pub fn bitmap_rank(bitmap: &[u8], slot: usize) -> Option<usize> {
     (byte & bit != 0).then(|| (before + (byte & (bit - 1)).count_ones()) as usize)
 }
 
-/// Appends one list, reusing `scratch` to avoid a second pass over `ids`.
+/// Appends one list. `ids` must be non-empty, strictly ascending and below `universe`.
 #[inline]
-pub(crate) fn put_list_into(out: &mut Vec<u8>, ids: &[u32], universe: u64, scratch: &mut Vec<u8>) {
+pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
     if let [id] = *ids {
         // For one u32, Elias-Fano is at least as long as the varint.
         out.push(2);
@@ -198,48 +198,28 @@ pub(crate) fn put_list_into(out: &mut Vec<u8>, ids: &[u32], universe: u64, scrat
     }
     let ef = Ef::new(ids.len(), universe);
     let ef_len = ef.byte_len();
+    let tag = out.len();
+    put_vlq(out, (ids.len() as u64) << 1);
+    let body = out.len();
     if ef_len >= ids.len() {
-        let max_gap_bytes = if universe <= 128 {
-            1
-        } else if universe <= 16_384 {
-            2
-        } else {
-            5
-        };
-        if ids.len() * max_gap_bytes <= ef_len {
-            put_vlq(out, (ids.len() as u64) << 1);
-            let mut prev = 0u32;
-            for &id in ids {
-                put_vlq(out, u64::from(id - prev));
-                prev = id;
-            }
-            return;
-        }
-        scratch.clear();
-        scratch.reserve(ef_len + 5);
+        // Write the varints in place and give up once they are longer.
+        out.reserve(ef_len + 5);
         let mut prev = 0u32;
-        let mut exceeded = false;
         for &id in ids {
-            put_vlq(scratch, u64::from(id - prev));
+            put_vlq(out, u64::from(id - prev));
             prev = id;
-            if scratch.len() > ef_len {
-                exceeded = true;
+            if out.len() - body > ef_len {
                 break;
             }
         }
-        if !exceeded {
-            put_vlq(out, (ids.len() as u64) << 1);
-            out.extend_from_slice(scratch);
+        if out.len() - body <= ef_len {
             return;
         }
+        out.truncate(body);
     }
-    put_vlq(out, (ids.len() as u64) << 1 | 1);
+    // The codec bit is the lowest of the tag's first byte, whatever its length.
+    out[tag] |= 1;
     ef.encode(out, ids.iter().map(|&id| u64::from(id)));
-}
-
-/// Appends one list. `ids` must be non-empty, strictly ascending and below `universe`.
-pub fn put_list(out: &mut Vec<u8>, ids: &[u32], universe: u64) {
-    put_list_into(out, ids, universe, &mut Vec::new());
 }
 
 /// One encoded posting list, borrowed from a segment.

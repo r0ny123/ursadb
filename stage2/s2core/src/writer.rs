@@ -1,6 +1,6 @@
 //! Streaming segment writer.
 
-use crate::codec::{put_list_into, Ef};
+use crate::codec::{put_list, Ef};
 use crate::{
     beside, header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE,
     CAP_SLICE, MAGIC, PARTITION_BITS, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE,
@@ -284,7 +284,6 @@ pub(crate) struct Partition {
     block: u32,
     slots: Vec<u16>,
     offsets: Vec<u64>,
-    scratch: Vec<u8>,
 }
 
 impl Partition {
@@ -300,7 +299,6 @@ impl Partition {
             block: 0,
             slots: Vec::new(),
             offsets: Vec::new(),
-            scratch: Vec::new(),
         }
     }
 
@@ -323,13 +321,13 @@ impl Partition {
         self.push_ascending(gram, ids)
     }
 
-    /// Adds a non-empty, strictly ascending posting list of `gram`.
+    /// Adds a non-empty, strictly ascending posting list of `gram`. The
+    /// merge guarantees the order, so only the range is checked here.
     #[inline]
     pub(crate) fn push_ascending(&mut self, gram: u32, ids: &[u32]) -> Result<()> {
-        if ids.last().is_none_or(|&id| u64::from(id) >= self.files)
-            || !ids.is_sorted_by(|a, b| a < b)
-        {
-            return Err(Error::Invalid("file ids empty, out of range or not ascending"));
+        debug_assert!(ids.is_sorted_by(|a, b| a < b));
+        if ids.last().is_none_or(|&id| u64::from(id) >= self.files) {
+            return Err(Error::Invalid("file ids empty or out of range"));
         }
         if self.lists.is_empty() {
             self.first_gram = gram;
@@ -343,7 +341,7 @@ impl Partition {
         }
         self.slots.push((gram as usize % BLOCK_GRAMS) as u16);
         self.offsets.push(self.lists.len() as u64);
-        put_list_into(&mut self.lists, ids, self.files, &mut self.scratch);
+        put_list(&mut self.lists, ids, self.files);
         Ok(())
     }
 
@@ -432,7 +430,6 @@ pub struct SegmentWriter {
     last_gram: Option<u32>,
     directory: Directory,
     encoded: Vec<u8>,
-    scratch: Vec<u8>,
 }
 
 impl Drop for SegmentWriter {
@@ -504,7 +501,6 @@ impl SegmentWriter {
             last_gram: None,
             directory: Directory::new(),
             encoded: Vec::new(),
-            scratch: Vec::new(),
         };
         // The header is written last; leave room for it.
         writer.out.write(&vec![0; header_len(writer.section_count())])?;
@@ -525,7 +521,7 @@ impl SegmentWriter {
         self.begin(kind, gram)?;
         self.directory.add(gram, self.out.offset(), &mut self.spool)?;
         self.encoded.clear();
-        put_list_into(&mut self.encoded, ids, self.files, &mut self.scratch);
+        put_list(&mut self.encoded, ids, self.files);
         self.out.write(&self.encoded)
     }
 
@@ -693,7 +689,6 @@ impl SegmentWriter {
             last_gram: last_gram.checked_sub(1).map(|gram| gram as u32),
             directory,
             encoded: Vec::new(),
-            scratch: Vec::new(),
         })
     }
 
@@ -781,8 +776,9 @@ impl SegmentWriter {
             crate::Segment::open(&self.tmp)?.verify_checksums()?;
         }
         fs::hard_link(&self.tmp, &self.path)?;
-        self.keep = false;
+        // Until the link is durable, a resumable writer keeps its files.
         File::open(beside(&self.path))?.sync_all()?;
+        self.keep = false;
         Ok(())
     }
 }
