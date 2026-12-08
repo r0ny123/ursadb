@@ -11,14 +11,14 @@ s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
 s2 select [--deadline-ms MS] IR_JSON SEGMENT...
 s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
 s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+s2 --help | --version
 ```
 
 ## Conventions
 
 - On success `s2` exits with status 0. On any error it prints `s2: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
-- There is no `--help` or `--version` option. `s2` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1.
-- `build` and `compact` take their options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
-- `select`, `dump-rules` and `bench` take their options before the first path. An option after a path is read as a path, which fails with `s2: No such file or directory (os error 2)`.
+- `s2 --help` (or `-h`) prints the usage text and `s2 --version` (or `-V`) prints the tool and segment format versions, both with status 0. `s2` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
+- `build`, `compact`, `select`, `dump-rules` and `bench` take their options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
 - An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
 - Output is tab-separated text, except `dump-rules`, which prints JSON Lines.
 
@@ -28,7 +28,7 @@ s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
 s2 build SEGMENT MANIFEST [OPTION...]
 ```
 
-Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. See [Build and update an index](../how-to/build-an-index.md).
+Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `s2 verify`. See [Build and update an index](../how-to/build-an-index.md).
 
 `MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, or `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `s2: manifest line without a tab`.
 
@@ -147,6 +147,7 @@ s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
 
 ```text
 s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+s2 --help | --version
 ```
 
 Runs every rule of `RULES_JSONL` (same format as `dump-rules`) `--warmup` times untimed, then `--iters` times timed, and prints one line:
