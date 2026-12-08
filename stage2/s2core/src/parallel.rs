@@ -33,6 +33,7 @@
 mod radix;
 
 use self::radix::radix_sort;
+use crate::compact::holds;
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
@@ -1089,6 +1090,19 @@ fn final_merge(
     writer.finish(files)
 }
 
+/// The rows of the segment's file table: the inputs' ids beside the sizes
+/// and hashes the build recorded.
+fn entries<'a>(
+    inputs: &'a [(u64, PathBuf, bool)],
+    table: &'a [u8],
+) -> impl ExactSizeIterator<Item = FileEntry> + 'a {
+    inputs.iter().zip(table.chunks_exact(ENTRY_LEN)).map(|(input, row)| FileEntry {
+        catalog_id: input.0,
+        size: u64::from_le_bytes(row[..8].try_into().unwrap()),
+        sha256: row[8..].try_into().unwrap(),
+    })
+}
+
 /// Builds the segment at `segment` from `inputs`: catalog id, path, and
 /// whether the file is a stored sample (see [`crate::open_input`]). A
 /// file's id in the segment is its position in the list.
@@ -1099,7 +1113,10 @@ fn final_merge(
 /// again with the same segment path, unchanged inputs, capabilities, slice
 /// and fan-in carries on from what that directory holds. The segment appears
 /// at its path only when it is complete, and the directory is removed
-/// afterwards; nothing else in `scratch` is touched.
+/// afterwards; nothing else in `scratch` is touched. A segment found at its
+/// path beside that directory counts as published by the interrupted build
+/// if it has the capabilities, the slice and, row for row, the files the
+/// build recorded; any other is refused and the directory is kept.
 pub fn build(
     segment: &Path,
     scratch: &Path,
@@ -1120,7 +1137,8 @@ pub fn build(
     dir.push(name);
     let dir = scratch.join(dir);
     // A segment that is there without our scratch directory is someone
-    // else's; with it, we published and were interrupted before tidying up.
+    // else's; with it, we may have published and been interrupted before
+    // tidying up, which is checked below.
     let published = segment.try_exists()?;
     if published && !dir.join("manifest").try_exists()? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
@@ -1149,7 +1167,17 @@ pub fn build(
     let table = OpenOptions::new().write(true).create(true).truncate(false).open(&table_path)?;
     table.set_len(table_len)?;
 
-    if !published {
+    if published {
+        // Ours only if it holds what this build writes; the table is complete
+        // once a segment was published from it.
+        let table = fs::read(&table_path)?;
+        let ours = |found: Segment| holds(&found, *caps, *slice, entries(inputs, &table));
+        if !Segment::open(segment).is_ok_and(ours) {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        // The link may be newer than the last sync of its directory.
+        sync_dir(beside(segment))?;
+    } else {
         shingle(&mut scratch, &table, inputs, options)?;
         // Once the final merge has started, the runs stay as they are.
         let saved = Checkpoint::read(&scratch)?;
@@ -1157,13 +1185,7 @@ pub fn build(
             merge_pass(&mut scratch, options)?;
         }
         let table = fs::read(&table_path)?;
-        let files =
-            inputs.iter().zip(table.chunks_exact(ENTRY_LEN)).map(|(input, row)| FileEntry {
-                catalog_id: input.0,
-                size: u64::from_le_bytes(row[..8].try_into().unwrap()),
-                sha256: row[8..].try_into().unwrap(),
-            });
-        final_merge(&mut scratch, saved, segment, files, options)?;
+        final_merge(&mut scratch, saved, segment, entries(inputs, &table), options)?;
     }
     let opened = Segment::open(segment)?;
     let segment = opened.byte_len() as u64;

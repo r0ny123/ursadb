@@ -13,7 +13,9 @@
 use crate::parallel::{lock_dir, sync_dir};
 use crate::reader::RELEASE_BYTES;
 use crate::writer::part_paths;
-use crate::{beside, Error, FileEntry, Kind, Result, Segment, SegmentWriter, CAP_ALL, CAP_SIZE};
+use crate::{
+    beside, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL, CAP_SIZE,
+};
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::ffi::OsString;
@@ -55,6 +57,20 @@ fn table(segment: &Segment) -> impl Iterator<Item = FileEntry> + '_ {
         let size = if sized { segment.size(id).expect("id in range") } else { 0 };
         FileEntry { catalog_id, size, sha256 }
     })
+}
+
+/// Whether `segment` has these capabilities and slice and, row for row, these
+/// files; their sizes count only where it has a size column.
+pub(crate) fn holds(
+    segment: &Segment,
+    caps: u32,
+    slice: Option<Slice>,
+    files: impl IntoIterator<Item = FileEntry>,
+) -> bool {
+    let sized = segment.capabilities() & CAP_SIZE != 0;
+    let files =
+        files.into_iter().map(|file| FileEntry { size: if sized { file.size } else { 0 }, ..file });
+    (segment.capabilities() & CAP_ALL, segment.slice()) == (caps, slice) && table(segment).eq(files)
 }
 
 /// Merges `inputs`, in this order, into one segment at `output`.
@@ -100,11 +116,9 @@ pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> 
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(exists()),
             lock => lock?,
         };
-        let same = |published: Segment| {
-            shape(&published) == shape(first)
-                && published.file_count() == files
-                && table(&published).eq(inputs.iter().flat_map(table))
-        };
+        let (caps, slice) = shape(first);
+        let same =
+            |published: Segment| holds(&published, caps, slice, inputs.iter().flat_map(table));
         if !Segment::open(output).is_ok_and(same) {
             return Err(exists());
         }
