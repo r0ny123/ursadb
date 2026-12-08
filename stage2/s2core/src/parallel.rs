@@ -341,7 +341,10 @@ struct Worker<'a> {
     /// Gram suffix and run-relative file id, bucketed by gram kind and prefix.
     pairs: [Vec<Vec<u32>>; 3],
     buffered: usize,
-    found: [Vec<u32>; 3],
+    /// Bucket lengths before the chunk being collected.
+    lens: [Vec<usize>; 3],
+    /// Gram suffixes of one partition seen in that chunk.
+    seen: Vec<u64>,
     gram_scratch: Vec<u32>,
     data: Vec<u8>,
     first: u32,
@@ -419,9 +422,15 @@ impl Worker<'_> {
     fn collect_pairs(&mut self, id: u32, data: &[u8]) {
         let g3_enabled = self.options.caps & Kind::G3.cap() != 0;
         let derived_g3 = g3_enabled && self.options.caps & Kind::G4.cap() != 0;
-        let found = &mut self.found;
-        // A small cache drops nearby exact repeats before sorting. A
-        // collision only makes a repeat make it through to the sort.
+        let relative = id - self.first;
+        debug_assert!(relative < RUN_FILE_LIMIT, "file id would overflow the packed pair");
+        for (lens, buckets) in self.lens.iter_mut().zip(&self.pairs) {
+            lens.clear();
+            lens.extend(buckets.iter().map(Vec::len));
+        }
+        let pairs = &mut self.pairs;
+        // A small cache drops nearby exact repeats early. A collision only
+        // lets a repeat through to the bitmaps below.
         let mut recent_g4 = [0; 4096];
         let emit = |kind: Kind, gram: u32| {
             if !self.wanted[key_of(kind, gram) as usize] {
@@ -435,59 +444,61 @@ impl Worker<'_> {
                 }
                 *last = gram;
             }
-            let found = &mut found[kind as usize];
-            if found.last() != Some(&gram) {
-                found.push(gram);
-            }
+            pairs[kind as usize][kind.partition(gram) as usize].push(pair(kind, gram, relative));
         };
         if derived_g3 || !g3_enabled {
             grams::scan_windows::<false>(data, emit);
         } else {
             grams::scan(data, emit);
         }
-        for grams in found.iter_mut() {
-            if grams.len() < 512 {
-                grams.sort_unstable();
-            } else if radix_sort::<3, 2048>(grams, &mut self.gram_scratch, 0) {
-                self.gram_scratch.truncate(grams.len());
-                std::mem::swap(grams, &mut self.gram_scratch);
-            }
-            grams.dedup();
-        }
         if derived_g3 {
-            // A g4 and its g3 prefix share a partition. Only the last
-            // three bytes of the chunk have no corresponding g4.
-            const _: () = assert!(Kind::G4.key_bits() - Kind::G3.key_bits() == 8);
-            let [g4, _, g3] = found;
-            let mut last = u32::MAX;
-            for &gram in g4.iter() {
-                let prefix = gram >> 8;
-                if prefix != last {
-                    g3.push(prefix);
-                    last = prefix;
-                }
-            }
+            // Only the last three bytes of the chunk have no g4 to derive their g3 from.
             if let Some(&[a, b, c]) = data.last_chunk::<3>() {
                 let gram = u32::from_be_bytes([0, a, b, c]);
                 if self.wanted[key_of(Kind::G3, gram) as usize] {
-                    if let Err(at) = g3.binary_search(&gram) {
-                        g3.insert(at, gram);
-                    }
+                    let bucket = Kind::G3.partition(gram) as usize;
+                    self.pairs[Kind::G3 as usize][bucket].push(pair(Kind::G3, gram, relative));
                 }
             }
         }
-        for ((kind, buckets), grams) in Kind::ALL.into_iter().zip(&mut self.pairs).zip(found) {
-            let suffix_bits = kind.key_bits() - PARTITION_BITS;
-            let id_bits = u32::BITS - suffix_bits;
-            let bucket = |gram| kind.partition(gram) as usize;
-            let relative = id - self.first;
-            debug_assert!(relative < RUN_FILE_LIMIT, "file id would overflow the packed pair");
-            for group in grams.chunk_by(|&a, &b| bucket(a) == bucket(b)) {
-                buckets[bucket(group[0])]
-                    .extend(group.iter().map(|&gram| gram << id_bits | relative));
+        // Drop the repeats this chunk added to each bucket: a bitmap over the
+        // gram suffixes of one partition stays in cache, where sorting a
+        // whole chunk's grams would not.
+        self.seen.resize(1 << (u32::BITS - PARTITION_BITS - 6), 0);
+        let seen = &mut self.seen;
+        for kind in Kind::ALL {
+            let id_bits = u32::BITS - (kind.key_bits() - PARTITION_BITS);
+            for prefix in 0..PARTITIONS {
+                let from = self.lens[kind as usize][prefix];
+                let bucket = &mut self.pairs[kind as usize][prefix];
+                if bucket.len() == from {
+                    continue;
+                }
+                let mut kept = from;
+                for at in from..bucket.len() {
+                    let pair = bucket[at];
+                    let suffix = (pair >> id_bits) as usize;
+                    let bit = 1 << (suffix % 64);
+                    if seen[suffix / 64] & bit == 0 {
+                        seen[suffix / 64] |= bit;
+                        bucket[kept] = pair;
+                        kept += 1;
+                    }
+                }
+                bucket.truncate(kept);
+                for &pair in &bucket[from..] {
+                    seen[(pair >> id_bits) as usize / 64] = 0;
+                }
+                self.buffered += std::mem::size_of::<u32>() * (kept - from);
+                if derived_g3 && kind == Kind::G4 {
+                    // A g4 and its g3 prefix share a partition, and their pairs
+                    // differ only in the g4's last byte. Repeats go below.
+                    const _: () = assert!(Kind::G4.key_bits() - Kind::G3.key_bits() == 8);
+                    let [g4, _, g3] = &mut self.pairs;
+                    g3[prefix]
+                        .extend(g4[prefix][from..].iter().map(|&pair| pair & !(0xff << id_bits)));
+                }
             }
-            self.buffered += std::mem::size_of::<u32>() * grams.len();
-            grams.clear();
         }
     }
 
@@ -541,6 +552,12 @@ impl Worker<'_> {
     }
 }
 
+/// A buffered pair: the gram bits below its partition, then the run-relative file id.
+fn pair(kind: Kind, gram: u32, relative: u32) -> u32 {
+    let suffix_bits = kind.key_bits() - PARTITION_BITS;
+    (gram & ((1 << suffix_bits) - 1)) << (u32::BITS - suffix_bits) | relative
+}
+
 /// Spills every file no run covers yet.
 fn shingle(
     scratch: &mut Scratch,
@@ -564,7 +581,7 @@ fn shingle(
     std::thread::scope(|scope| {
         let work = || {
             let pairs = std::array::from_fn(|_| vec![Vec::new(); PARTITIONS]);
-            let (buffered, found, data, first, end, input) = Default::default();
+            let (buffered, lens, seen, data, first, end, input) = Default::default();
             let mut worker = Worker {
                 inputs,
                 wanted,
@@ -573,7 +590,8 @@ fn shingle(
                 shared,
                 pairs,
                 buffered,
-                found,
+                lens,
+                seen,
                 gram_scratch: Vec::new(),
                 data,
                 first,
