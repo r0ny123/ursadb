@@ -15,6 +15,14 @@ segment bytes	415106168
 
 The first argument is the new segment; the rest are the inputs. The inputs are not changed or removed. When the result is in place, query it instead of the inputs, then delete the inputs yourself.
 
+Each input's files are appended after those of the inputs before it, so a file's id inside the result is its old id plus the file counts of the earlier inputs. Catalog ids do not change. For the example above:
+
+```mermaid
+flowchart LR
+    bin["bin.s2seg<br/>708 files, ids 0..707"] -->|"ids + 0"| all["all.s2seg<br/>844 files"]
+    sbin["sbin.s2seg<br/>136 files, ids 0..135"] -->|"ids + 708"| all
+```
+
 What you get:
 
 - The files keep their order: those of the first input first, then those of the second, and so on.

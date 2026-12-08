@@ -39,12 +39,31 @@ s2 build samples.s2seg files.tsv
 
 The build:
 
-- refuses to start if `samples.s2seg` already exists and is not its own unfinished work (`s2: entity already exists`). Segments are never overwritten;
+- refuses to start if `samples.s2seg` already exists and is neither its own unfinished work nor the finished result of this same build (`s2: entity already exists`). Segments are never overwritten;
 - works in `s2-build-samples.s2seg`, a directory it creates next to the segment, or inside `--scratch DIR`. `DIR` must be on the same filesystem as the segment, because the finished segment is published with a hard link;
 - reads the finished segment back and checks its section checksums, publishes it, then deletes the scratch directory;
 - prints what it wrote, in bytes. See [the output of `s2 build`](../reference/cli.md#s2-build).
 
 A build reads each file while it runs. Do not change the files until it ends.
+
+What one run of the command does, including a rerun after an interruption:
+
+```mermaid
+flowchart TD
+    start["s2 build SEGMENT MANIFEST"] --> exists{"SEGMENT exists?"}
+    exists -->|"yes, no unfinished work"| check
+    exists -->|"no, or unfinished work left"| scratch["open s2-build-NAME"]
+    scratch --> same{"same manifest and options?"}
+    same -->|no| stale["fail: scratch directory is incompatible"]
+    same -->|"yes, not published"| scan["scan files into runs, skipping finished ones"]
+    scan --> merge["merge runs, final merge from its checkpoint"]
+    merge --> publish["check checksums, hard-link SEGMENT"]
+    same -->|"yes, published"| check{"SEGMENT holds these files and verifies?"}
+    check -->|no| taken["fail: entity already exists"]
+    check -->|yes| tidy
+    publish --> tidy["remove s2-build-NAME, print stats"]
+    killed["killed at any step"] -.->|"run the same command"| start
+```
 
 ## Resume an interrupted build
 
@@ -52,7 +71,7 @@ Run the same command again. The build keeps the runs it had finished in the scra
 
 The scratch directory remembers the manifest (catalog ids, paths, sizes and modification times), `--partitions`, `--fan-in` and `--chunk-bytes`. If any of these changed, the build stops with `s2: invalid input: scratch directory is incompatible or belongs to another build; delete it to start over`. Delete `s2-build-NAME` and build again. `--workers`, `--run-mib` and `--scratch` may differ between attempts, but `--scratch` must point at the same place for the build to find its directory.
 
-If a build is stopped after it published the segment but before it removed its scratch directory, running it again reopens the segment, checks that it holds what this build writes, removes the scratch directory and exits with status 0. If it still reports `s2: entity already exists` while `s2-build-NAME` is there, check the segment with `s2 verify NAME` and, if it passes, delete the directory by hand.
+Running the command again after the build finished, or after it was stopped while it tidied up, is also safe. The build reopens the segment, checks that it holds exactly these files and passes `s2 verify`, removes what is left of the scratch directory and exits with status 0 without writing anything. A segment built from other files still fails with `s2: entity already exists`.
 
 ## Tune memory, threads and disk
 
