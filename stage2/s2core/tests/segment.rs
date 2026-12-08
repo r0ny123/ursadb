@@ -1,5 +1,5 @@
 use s2core::{
-    Builder, Error, FileEntry, Kind, Segment, SegmentWriter, CAP_ALL, CAP_G4, CAP_SIZE,
+    Builder, Chunking, Error, FileEntry, Kind, Segment, SegmentWriter, CAP_ALL, CAP_G4, CAP_SIZE,
     PARTITION_BITS, SECTION_NAMES,
 };
 use sha2::{Digest, Sha256};
@@ -261,6 +261,23 @@ fn g4_directory(bytes: &[u8]) -> usize {
 
 // The next two segments have valid checksums and a cursor walk that decodes
 // cleanly, but a directory that sends lookups elsewhere.
+
+/// A segment with every optional part names each of its sections.
+#[test]
+fn every_section_has_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let chunking = Chunking::new(256, 256, 256, 64).unwrap();
+    let mut builder =
+        Builder::chunked(CAP_ALL, Some("0..2048".parse().unwrap()), chunking).unwrap();
+    for (i, data) in small().iter().enumerate() {
+        builder.add(i as u64, data).unwrap();
+    }
+    builder.finish(&path).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    let ids: Vec<u32> = segment.section_table().iter().map(|section| section.id).collect();
+    assert_eq!(ids, (0..SECTION_NAMES.len() as u32).collect::<Vec<_>>());
+}
 
 #[test]
 fn verify_refuses_a_block_whose_grams_are_out_of_order() {

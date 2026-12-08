@@ -610,6 +610,12 @@ impl Segment {
         &self.sections
     }
 
+    /// Every section in the file, in id order, including ones this reader
+    /// does not know.
+    pub fn section_table(&self) -> &[Section] {
+        &self.table
+    }
+
     fn section(&self, index: usize) -> &[u8] {
         self.sections[index].map_or(&[], |s| &self.map[s.offset..s.offset + s.len])
     }

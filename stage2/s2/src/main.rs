@@ -43,8 +43,10 @@ const USAGE: &str = "usage:
   s2 select [--deadline-ms MS] IR_JSON SEGMENT...
   s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
   s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+  s2 --help | --version
 
-RULES_JSONL lines are {\"rule\": ANY, \"ir\": IR}; dump-rules prints {\"rule\": ANY, \"ids\": [...]} lines.";
+RULES_JSONL lines are {\"rule\": ANY, \"ir\": IR}; dump-rules prints {\"rule\": ANY, \"ids\": [...]} lines.
+Options may come before or after the paths.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -175,13 +177,11 @@ fn info(segment: &Segment) -> Result<()> {
         println!("{}\tpostings {}\tdirectory {}", kind.name(), len(id), len(id + 1));
     }
     println!("section\toffset\tbytes\tcrc32c");
-    for (name, section) in SECTION_NAMES.iter().zip(segment.sections()) {
-        if let Some(section) = section {
-            println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
-        }
-    }
-    if let Some(section) = segment.units().map(|units| units.section) {
-        println!("units\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
+    for section in segment.section_table() {
+        let name = SECTION_NAMES
+            .get(section.id as usize)
+            .map_or(format!("#{}", section.id), |name| name.to_string());
+        println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
     }
     Ok(())
 }
@@ -197,6 +197,10 @@ fn dump_postings(segment: &Segment, kind: &str, gram: Option<&str>) -> Result<()
     };
     if let Some(gram) = gram {
         let gram = u32::from_str_radix(gram, 16)?;
+        if u64::from(gram) >> kind.key_bits() != 0 {
+            let digits = kind.key_bits() / 4;
+            return Err(format!("{} grams are at most {digits} hex digits", kind.name()).into());
+        }
         if let Some(postings) = segment.postings(kind, gram)? {
             print(gram, postings)?;
         }
@@ -244,16 +248,29 @@ fn open_segments(paths: &[&str]) -> Result<Vec<Segment>> {
     paths.iter().map(|p| Segment::open(Path::new(p)).map_err(Into::into)).collect()
 }
 
-fn parse_deadline_flag<'a>(args: &'a [&'a str]) -> Result<(Option<u64>, &'a [&'a str])> {
-    match args {
-        ["--deadline-ms", ms, rest @ ..] => Ok((Some(ms.parse()?), rest)),
-        _ => Ok((None, args)),
-    }
+/// Takes the value of a numeric option out of `flags`.
+fn take_number<T: std::str::FromStr>(
+    flags: &mut HashMap<&str, &str>,
+    name: &str,
+) -> Result<Option<T>>
+where
+    T::Err: Error + 'static,
+{
+    Ok(flags.remove(name).map(str::parse).transpose()?)
 }
 
-fn cmd_select(args: &[&str]) -> Result<()> {
-    let (deadline_ms, rest) = parse_deadline_flag(args)?;
-    let [ir_path, seg_paths @ ..] = rest else {
+/// The `--deadline-ms` option, the only one `select` and `dump-rules` take.
+fn take_deadline(mut flags: HashMap<&str, &str>) -> Result<Option<u64>> {
+    let deadline_ms = take_number(&mut flags, "--deadline-ms")?;
+    if !flags.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(deadline_ms)
+}
+
+fn cmd_select(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
+    let deadline_ms = take_deadline(flags)?;
+    let [ir_path, seg_paths @ ..] = args else {
         return Err(USAGE.into());
     };
     if seg_paths.is_empty() {
@@ -272,9 +289,9 @@ fn cmd_select(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn cmd_dump_rules(args: &[&str]) -> Result<()> {
-    let (deadline_ms, rest) = parse_deadline_flag(args)?;
-    let [rules_path, seg_paths @ ..] = rest else {
+fn cmd_dump_rules(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
+    let deadline_ms = take_deadline(flags)?;
+    let [rules_path, seg_paths @ ..] = args else {
         return Err(USAGE.into());
     };
     if seg_paths.is_empty() {
@@ -303,26 +320,12 @@ fn percentile_ms(sorted_ns: &[u128], p: usize) -> f64 {
     sorted_ns[idx] as f64 / 1_000_000.0
 }
 
-fn cmd_bench(mut args: &[&str]) -> Result<()> {
-    let mut warmup = 1usize;
-    let mut iters = 10usize;
-    let mut deadline_ms = None;
-    loop {
-        match args {
-            ["--warmup", n, rest @ ..] => {
-                warmup = n.parse()?;
-                args = rest;
-            }
-            ["--iters", n, rest @ ..] => {
-                iters = n.parse()?;
-                args = rest;
-            }
-            ["--deadline-ms", ms, rest @ ..] => {
-                deadline_ms = Some(ms.parse()?);
-                args = rest;
-            }
-            _ => break,
-        }
+fn cmd_bench(args: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
+    let warmup: usize = take_number(&mut flags, "--warmup")?.unwrap_or(1);
+    let iters: usize = take_number(&mut flags, "--iters")?.unwrap_or(10);
+    let deadline_ms: Option<u64> = take_number(&mut flags, "--deadline-ms")?;
+    if !flags.is_empty() {
+        return Err(USAGE.into());
     }
     let [rules_path, seg_paths @ ..] = args else {
         return Err(USAGE.into());
@@ -376,7 +379,18 @@ fn cmd_bench(mut args: &[&str]) -> Result<()> {
 }
 
 fn run(mut args: Vec<&str>) -> Result<()> {
-    if matches!(args.first(), Some(&"build" | &"compact")) {
+    match args[..] {
+        ["--help" | "-h" | "help"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("s2 {} (segment version {})", env!("CARGO_PKG_VERSION"), s2core::VERSION);
+            return Ok(());
+        }
+        _ => {}
+    }
+    if matches!(args.first(), Some(&"build" | &"compact" | &"select" | &"dump-rules" | &"bench")) {
         let mut flags = take_options(&mut args)?;
         return match args[..] {
             ["build", segment, manifest] => build(segment, manifest, flags),
@@ -387,6 +401,9 @@ fn run(mut args: Vec<&str>) -> Result<()> {
                 }
                 compact(output, inputs, scratch)
             }
+            ["select", ref rest @ ..] => cmd_select(rest, flags),
+            ["dump-rules", ref rest @ ..] => cmd_dump_rules(rest, flags),
+            ["bench", ref rest @ ..] => cmd_bench(rest, flags),
             _ => Err(USAGE.into()),
         };
     }
@@ -396,9 +413,6 @@ fn run(mut args: Vec<&str>) -> Result<()> {
         ["dump-postings", segment, kind, ref gram @ ..] if gram.len() <= 1 => {
             dump_postings(&Segment::open(Path::new(segment))?, kind, gram.first().copied())
         }
-        ["select", ref rest @ ..] => cmd_select(rest),
-        ["dump-rules", ref rest @ ..] => cmd_dump_rules(rest),
-        ["bench", ref rest @ ..] => cmd_bench(rest),
         _ => Err(USAGE.into()),
     }
 }
@@ -407,6 +421,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(args.iter().map(String::as_str).collect()) {
         Ok(()) => ExitCode::SUCCESS,
+        // A reader that stopped early, like `head`, is not an error.
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("s2: {error}");
             ExitCode::FAILURE
