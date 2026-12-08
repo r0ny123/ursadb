@@ -405,3 +405,22 @@ fn bytes_touched_counts_the_pages_a_cold_read_needs() {
     let both = select(&[&seg, &seg], &q(r#""all""#), None).unwrap();
     assert_eq!(both.bytes_touched, pages_of("file ids"));
 }
+
+#[test]
+fn missing_gram_in_batch_skips_posting_tags() {
+    // The two keys share a directory block. Enough posting data puts the
+    // first key's tag on a different page from that block.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let mut writer = SegmentWriter::create(&path, CAP_G4, None, 1).unwrap();
+    for gram in (0..65536).step_by(2) {
+        writer.push(Kind::G4, gram, &[0]).unwrap();
+    }
+    writer.finish([FileEntry { catalog_id: 1, size: 0, sha256: [0; 32] }]).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    let select = |ir| select(&[&segment], &q(ir), None).unwrap();
+    let miss = select(r#"{"lit":"00000001"}"#);
+    let batch = select(r#"{"and":[{"lit":"00000000"},{"lit":"00000001"}]}"#);
+    assert!(batch.complete && batch.ids.is_empty());
+    assert_eq!(batch.bytes_touched, miss.bytes_touched);
+}
