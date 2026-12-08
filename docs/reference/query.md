@@ -26,6 +26,29 @@ Rules:
 - The node inside `near` may contain only `lit`, `and` and `or`.
 - Any other node, key or value is an error (`invalid query: unsupported IR node ...`), never ignored. For example `{"lit": "41", "nocase": true}` is refused.
 
+## How nodes combine
+
+Each node yields a set of candidate files, and its parent combines them. This query asks for files under 1,000,000 bytes that may contain `GNU coreutils` and either `zstd` or `lzma`:
+
+```json
+{"and": [
+  {"lit": "474e5520636f72657574696c73"},
+  {"or": [{"lit": "7a737464"}, {"lit": "6c7a6d61"}]},
+  {"filesize_lt": 1000000}
+]}
+```
+
+```mermaid
+flowchart TD
+    and["and: intersect"] --> lit1["lit GNU coreutils:<br/>intersect the lists of its grams"]
+    and --> or["or: union"]
+    and --> size["filesize_lt 1000000:<br/>size column"]
+    or --> lit2["lit zstd"]
+    or --> lit3["lit lzma"]
+```
+
+`min K of` keeps the files found in at least `K` of its children.
+
 ## Gram kinds
 
 Every segment that `s2 build` writes indexes three kinds of grams and the size of each file. A file is in a gram's posting list if and only if the gram occurs in it at least once; a file shorter than a gram has none of that kind. Empty files are indexed too, with a size and no grams.

@@ -46,6 +46,25 @@ The build:
 
 A build reads each file while it runs. Do not change the files until it ends.
 
+What one run of the command does, including a rerun after an interruption:
+
+```mermaid
+flowchart TD
+    start["s2 build SEGMENT MANIFEST"] --> exists{"SEGMENT exists?"}
+    exists -->|"yes, no s2-build-NAME"| taken["fail: entity already exists"]
+    exists -->|"no, or s2-build-NAME left"| scratch["open s2-build-NAME"]
+    scratch --> same{"same manifest and options?"}
+    same -->|no| stale["fail: scratch directory is incompatible"]
+    same -->|"yes, not published"| scan["scan files into runs, skipping finished ones"]
+    scan --> merge["merge runs, final merge from its checkpoint"]
+    merge --> publish["check checksums, hard-link SEGMENT"]
+    same -->|"yes, published"| check{"SEGMENT holds these files?"}
+    check -->|no| taken
+    check -->|yes| tidy
+    publish --> tidy["remove s2-build-NAME, print stats"]
+    killed["killed at any step"] -.->|"run the same command"| start
+```
+
 ## Resume an interrupted build
 
 Run the same command again. The build keeps the runs it had finished in the scratch directory and continues from there.
