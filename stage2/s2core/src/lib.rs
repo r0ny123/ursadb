@@ -130,7 +130,8 @@ pub(crate) const BLOCK_BITS: u32 = 12;
 pub(crate) const BLOCK_GRAMS: usize = 1 << BLOCK_BITS;
 pub(crate) const BLOCK_HEADER_LEN: usize = 14;
 
-pub const SECTION_NAMES: [&str; 8] = [
+/// Indexed by section id.
+pub const SECTION_NAMES: [&str; 10] = [
     "g4 postings",
     "g4 directory",
     "w4 postings",
@@ -139,7 +140,10 @@ pub const SECTION_NAMES: [&str; 8] = [
     "g3 directory",
     "sizes",
     "file ids",
+    "slice",
+    "units",
 ];
+const _: () = assert!(SECTION_NAMES.len() == SECTION_UNITS + 1, "every section has a name");
 
 /// The gram kinds a segment can index; see [`grams`] for what each one means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
