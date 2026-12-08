@@ -5,6 +5,7 @@ use s2core::{
     CAP_G3, CAP_G4, CAP_SLICE, CAP_W4,
 };
 use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -142,6 +143,31 @@ fn three_byte_tail_survives_partition_filter() {
 }
 
 #[test]
+fn build_refuses_a_dangling_destination_before_creating_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = dir.path().join("segment");
+    let scratch = dir.path().join("scratch");
+    let inputs = inputs(dir.path(), &[b"some file".to_vec()]);
+    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+
+    let result = build(&segment, &scratch, &inputs, &BuildOptions::default());
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read_link(&segment).unwrap(), Path::new("nowhere"));
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn writer_refuses_a_dangling_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = dir.path().join("segment");
+    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+
+    let result = SegmentWriter::create(&segment, CAP_ALL, None, 0);
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read_link(&segment).unwrap(), Path::new("nowhere"));
+}
+
+#[test]
 fn failed_build_resumes_from_its_scratch() {
     let dir = tempfile::tempdir().unwrap();
     let mut rng = Rng(0x1234_5678_9abc_def1);
@@ -153,11 +179,9 @@ fn failed_build_resumes_from_its_scratch() {
     let segment = dir.path().join("segment");
     let scratch = dir.path().join("s2-build-segment");
     let options = BuildOptions { workers: 2, run_bytes: 1 << 20, fan_in: 4, ..Default::default() };
-    // A dangling link is not a segment, but nothing can be published over it:
-    // the build fails at its very last step, with the whole segment written.
-    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
-    std::fs::remove_file(&segment).unwrap();
+    // A trailing slash stops the publish link after the segment is written.
+    let blocked = dir.path().join("segment/");
+    assert!(matches!(build(&blocked, dir.path(), &inputs, &options), Err(Error::Io(_))));
     assert!(scratch.join("checkpoint").exists());
 
     let manifest = std::fs::read_to_string(scratch.join("manifest")).unwrap();
@@ -223,9 +247,9 @@ fn spills_before_the_relative_file_id_wraps_and_resumes() {
     let segment = dir.path().join("segment");
     let options = BuildOptions { workers: 1, ..Default::default() };
 
-    // Block publication so the completed runs are available for resumption.
-    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
+    // A trailing slash stops publication so the completed runs stay.
+    let blocked = dir.path().join("segment/");
+    assert!(matches!(build(&blocked, dir.path(), &inputs, &options), Err(Error::Io(_))));
     let scratch = dir.path().join("s2-build-segment");
     let manifest = std::fs::read_to_string(scratch.join("manifest")).unwrap();
     let spans: Vec<_> = manifest
@@ -238,7 +262,6 @@ fn spills_before_the_relative_file_id_wraps_and_resumes() {
         .collect();
     assert_eq!(spans, [("0", "4096"), ("4096", "4098")]);
 
-    std::fs::remove_file(&segment).unwrap();
     build(&segment, dir.path(), &inputs, &options).unwrap();
     let mut files = vec![Vec::new(); 4095];
     files.extend([data.to_vec(), data.to_vec(), data.to_vec()]);
@@ -258,10 +281,9 @@ fn restart_after_publishing_checks_the_segment() {
     // Without a size column, sizes must not count in the comparison.
     for caps in [CAP_ALL, CAP_G4] {
         let options = BuildOptions { workers: 2, caps, ..Default::default() };
-        // Block the publish link, so the finished segment stays in the scratch.
-        std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-        assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
-        std::fs::remove_file(&segment).unwrap();
+        // A trailing slash leaves the finished segment in the scratch.
+        let blocked = dir.path().join("segment/");
+        assert!(matches!(build(&blocked, dir.path(), &inputs, &options), Err(Error::Io(_))));
 
         // Another segment of the same shape and size, with other catalog ids.
         let mut other = Builder::new(caps, None);
@@ -551,13 +573,12 @@ fn corrupt_run_frame_fails_the_merge() {
         slice: Some("0..4".parse().unwrap()),
         ..Default::default()
     };
-    // Block the publish link and keep the run and the checkpoint before the merge.
-    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-    let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+    // A trailing slash stops the publish link and keeps the run and checkpoint.
+    let blocked = dir.path().join("segment/");
+    let Err(Error::Io(error)) = build(&blocked, dir.path(), &inputs, &options) else {
         panic!("expected a publish error");
     };
-    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    std::fs::remove_file(&segment).unwrap();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
 
     let run = OpenOptions::new().read(true).write(true).open(scratch.join("0.run")).unwrap();
     let data = std::fs::read(scratch.join("0.run")).unwrap();

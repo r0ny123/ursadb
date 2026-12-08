@@ -560,10 +560,9 @@ fn a_chunked_build_resumes() {
     let chunking = Some(Chunking::default());
     let options =
         BuildOptions { workers: 2, run_bytes: 1 << 18, fan_in: 4, chunking, ..Default::default() };
-    // Nothing can be published over a dangling link: the build fails at the end.
-    std::os::unix::fs::symlink("nowhere", &segment).unwrap();
-    assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
-    std::fs::remove_file(&segment).unwrap();
+    // A trailing slash stops the publish link after the segment is written.
+    let blocked = dir.path().join("segment/");
+    assert!(matches!(build(&blocked, dir.path(), &inputs, &options), Err(Error::Io(_))));
     assert!(scratch.join("checkpoint").exists() && scratch.join("units").exists());
 
     // Whole files are another build, and so is another way of cutting them.
