@@ -8,6 +8,7 @@
 //!   of `floor(log2(universe / count))` bits packed LSB first, then a unary
 //!   high-bit vector, both rounded up to whole bytes.
 
+use crate::reader::Touched;
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -299,6 +300,11 @@ impl<'a> Postings<'a> {
 
     /// Replaces `ids` with the list's file ids, ascending.
     pub fn decode(&self, ids: &mut Vec<u32>) -> Result<()> {
+        self.decode_counted(ids, &mut Touched::off())
+    }
+
+    /// [`decode`](Self::decode), counting the encoded bytes it reads.
+    pub(crate) fn decode_counted(&self, ids: &mut Vec<u32>, touched: &mut Touched) -> Result<()> {
         ids.clear();
         ids.reserve(self.count);
         if !self.ef {
@@ -314,6 +320,7 @@ impl<'a> Postings<'a> {
                 ids.push(id as u32);
                 pos += len;
             }
+            touched.add(&self.body[..pos]);
             return Ok(());
         }
         for id in Ef::new(self.count, self.universe).values(self.body, self.count) {
@@ -325,6 +332,7 @@ impl<'a> Postings<'a> {
         if ids.len() != self.count {
             return Err(Error::Corrupt("missing posting ids"));
         }
+        touched.add(self.body);
         Ok(())
     }
 

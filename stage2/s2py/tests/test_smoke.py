@@ -1,4 +1,5 @@
 import json
+import mmap
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,14 @@ def test_select():
     assert s2py.select([str(FIXTURE)], '"all"') == ([1000, 1001, 1002, 1003], True)
     wide = {"lit": "wide".encode("utf-16-le").hex()}
     assert s2py.select([seg], json.dumps(wide)) == ([1001], True)
+
+
+def test_select_with_bytes():
+    seg = s2py.open(FIXTURE)
+    ids, complete, touched = s2py.select([seg], '{"lit":"68656c6c"}', with_bytes=True)
+    assert (ids, complete) == ([1000], True)
+    pages = -(-seg.byte_len // mmap.PAGESIZE)
+    assert 0 < touched <= pages * mmap.PAGESIZE
 
 
 def test_unknown_ir_is_refused():

@@ -364,3 +364,42 @@ fn unknown_version_and_required_capability_are_refused() {
     assert!(res.complete);
     assert_eq!(res.ids, [1]);
 }
+
+#[test]
+fn bytes_touched_counts_the_pages_a_cold_read_needs() {
+    let mut rng = Rng(7);
+    let files: Vec<_> =
+        (0..3000).map(|i| (i, rng.bytes(1024 + i as usize % 512, b"abcdefgh"))).collect();
+    let (_dir, path) = build_segment(&files, CAP_ALL);
+    let seg = Segment::open(&path).unwrap();
+    // SAFETY: _SC_PAGESIZE is a valid selector and takes no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // The bytes of the pages a section spans; sections are not page aligned.
+    let pages_of = |name: &str| {
+        let index = s2core::SECTION_NAMES.iter().position(|n| *n == name).unwrap();
+        let section = seg.sections()[index].unwrap();
+        let (from, to) = (section.offset / page, (section.offset + section.len).div_ceil(page));
+        ((to - from) * page) as u64
+    };
+    let touched = |json: &str| select(&[&seg], &q(json), None).unwrap().bytes_touched;
+
+    // Every file reads every catalog id and nothing else.
+    assert_eq!(touched(r#""all""#), pages_of("file ids"));
+    // A size filter no file passes reads every size and no catalog id.
+    assert_eq!(touched(r#"{"size":[[1,1]]}"#), pages_of("sizes"));
+
+    // A literal reads a root, mid node and block, the list and the catalog
+    // ids of its files: a few pages, far less than the segment.
+    let hit = select(&[&seg], &q(r#"{"lit":"61626364"}"#), None).unwrap();
+    assert!(!hit.ids.is_empty());
+    assert!(hit.bytes_touched > 0 && hit.bytes_touched.is_multiple_of(page as u64));
+    let lists = pages_of("g4 postings");
+    assert!(hit.bytes_touched <= pages_of("file ids") + lists, "{}", hit.bytes_touched);
+    assert!(hit.bytes_touched * 4 < seg.byte_len() as u64, "{}", hit.bytes_touched);
+    // A gram no file has stops in the directory.
+    let miss = touched(r#"{"lit":"7a7a7a7a"}"#);
+    assert!(miss > 0 && miss < hit.bytes_touched, "{miss}");
+    // A segment given twice is read once.
+    let both = select(&[&seg, &seg], &q(r#""all""#), None).unwrap();
+    assert_eq!(both.bytes_touched, pages_of("file ids"));
+}

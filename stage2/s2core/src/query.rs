@@ -18,6 +18,7 @@
 //! widens the result.
 
 use crate::grams::wide4;
+use crate::reader::Touched;
 use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -108,6 +109,10 @@ pub struct SelectResult {
     pub ids: Vec<u64>,
     /// False if the deadline ran out before all segments finished.
     pub complete: bool,
+    /// The bytes of the distinct segment file pages the query read: directory
+    /// nodes and blocks, posting lists, sizes and file ids. That is what it
+    /// reads from disk with a cold page cache, not counting read-ahead.
+    pub bytes_touched: u64,
 }
 
 enum EvalError {
@@ -145,20 +150,21 @@ pub fn select(
 ) -> Result<SelectResult> {
     let deadline = Deadline(deadline);
     let mut ids = Vec::new();
+    let mut touched = Touched::new();
+    let mut complete = true;
     for segment in segments {
-        match select_segment(segment, query, deadline, &mut ids) {
+        match select_segment(segment, query, deadline, &mut ids, &mut touched) {
             Ok(()) => {}
             Err(EvalError::TimedOut) => {
-                ids.sort_unstable();
-                ids.dedup();
-                return Ok(SelectResult { ids, complete: false });
+                complete = false;
+                break;
             }
             Err(EvalError::Segment(err)) => return Err(err),
         }
     }
     ids.sort_unstable();
     ids.dedup();
-    Ok(SelectResult { ids, complete: true })
+    Ok(SelectResult { ids, complete, bytes_touched: touched.bytes() })
 }
 
 fn push_catalog_ids(
@@ -166,13 +172,14 @@ fn push_catalog_ids(
     ids: impl ExactSizeIterator<Item = u32>,
     deadline: Deadline,
     out: &mut Vec<u64>,
+    touched: &mut Touched,
 ) -> EvalResult<()> {
     out.reserve(ids.len());
     for (i, id) in ids.enumerate() {
         if i & 4095 == 0 {
             deadline.check()?;
         }
-        out.push(segment.file_id(id)?.0);
+        out.push(segment.file_id_counted(id, touched)?.0);
     }
     Ok(())
 }
@@ -182,6 +189,7 @@ fn select_segment(
     query: &Query,
     deadline: Deadline,
     out: &mut Vec<u64>,
+    touched: &mut Touched,
 ) -> EvalResult<()> {
     deadline.check()?;
     if segment.file_count() == 0 {
@@ -189,14 +197,14 @@ fn select_segment(
     }
     let plan = compile(query, segment.capabilities());
     let mut scratch = Vec::new();
-    match eval_plan(segment, &plan, deadline, &mut scratch)? {
+    match eval_plan(segment, &plan, deadline, &mut scratch, touched)? {
         MatchSet::Empty => Ok(()),
-        MatchSet::All => push_catalog_ids(segment, 0..segment.file_count(), deadline, out),
+        MatchSet::All => push_catalog_ids(segment, 0..segment.file_count(), deadline, out, touched),
         MatchSet::Ids(local) => {
             for batch in local.chunks(4096) {
                 deadline.check()?;
                 segment.prefetch_file_ids(batch);
-                push_catalog_ids(segment, batch.iter().copied(), deadline, out)?;
+                push_catalog_ids(segment, batch.iter().copied(), deadline, out, touched)?;
             }
             Ok(())
         }
@@ -361,18 +369,21 @@ fn eval_plan(
     plan: &Plan,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
+    touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     deadline.check()?;
     match plan {
         Plan::All => Ok(MatchSet::All),
         Plan::Empty => Ok(MatchSet::Empty),
-        Plan::Grams(grams) => eval_grams(segment, grams, deadline, scratch),
-        Plan::Size(ranges) => eval_filesize(segment, std::slice::from_ref(ranges), deadline),
-        Plan::And { grams, children, sizes } => {
-            eval_and(segment, grams, children, sizes, deadline, scratch)
+        Plan::Grams(grams) => eval_grams(segment, grams, deadline, scratch, touched),
+        Plan::Size(ranges) => {
+            eval_filesize(segment, std::slice::from_ref(ranges), deadline, touched)
         }
-        Plan::Or(children) => eval_or(segment, children, deadline, scratch),
-        Plan::Min(min, args) => eval_min(segment, *min, args, deadline, scratch),
+        Plan::And { grams, children, sizes } => {
+            eval_and(segment, grams, children, sizes, deadline, scratch, touched)
+        }
+        Plan::Or(children) => eval_or(segment, children, deadline, scratch, touched),
+        Plan::Min(min, args) => eval_min(segment, *min, args, deadline, scratch, touched),
     }
 }
 
@@ -380,11 +391,12 @@ fn lookup_grams<'a>(
     segment: &'a Segment,
     grams: &[(Kind, u32)],
     deadline: Deadline,
+    touched: &mut Touched,
 ) -> EvalResult<Option<Vec<Postings<'a>>>> {
     let mut lists = Vec::with_capacity(grams.len());
     for &(kind, gram) in grams {
         deadline.check()?;
-        let Some(list) = segment.postings(kind, gram)? else {
+        let Some(list) = segment.postings_counted(kind, gram, touched)? else {
             return Ok(None);
         };
         lists.push(list);
@@ -398,8 +410,9 @@ fn eval_grams(
     grams: &[(Kind, u32)],
     deadline: Deadline,
     scratch: &mut Vec<u32>,
+    touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
-    let Some(lists) = lookup_grams(segment, grams, deadline)? else {
+    let Some(lists) = lookup_grams(segment, grams, deadline, touched)? else {
         return Ok(MatchSet::Empty);
     };
     let mut iter = lists.into_iter();
@@ -409,14 +422,14 @@ fn eval_grams(
     deadline.check()?;
     let mut acc = Vec::new();
     first.prefetch();
-    first.decode(&mut acc)?;
+    first.decode_counted(&mut acc, touched)?;
     for list in iter {
         if acc.is_empty() {
             return Ok(MatchSet::Empty);
         }
         deadline.check()?;
         list.prefetch();
-        list.decode(scratch)?;
+        list.decode_counted(scratch, touched)?;
         intersect_in_place(&mut acc, scratch);
     }
     Ok(MatchSet::from_vec(acc))
@@ -427,13 +440,18 @@ fn size_ok(sizes: &[Ranges], size: u64) -> bool {
     sizes.iter().all(|ranges| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&size)))
 }
 
-fn eval_filesize(segment: &Segment, sizes: &[Ranges], deadline: Deadline) -> EvalResult<MatchSet> {
+fn eval_filesize(
+    segment: &Segment,
+    sizes: &[Ranges],
+    deadline: Deadline,
+    touched: &mut Touched,
+) -> EvalResult<MatchSet> {
     let mut ids = Vec::new();
     for id in 0..segment.file_count() {
         if id & 4095 == 0 {
             deadline.check()?;
         }
-        let size = segment.size(id)?;
+        let size = segment.size_counted(id, touched)?;
         if size_ok(sizes, size) {
             ids.push(id);
         }
@@ -448,11 +466,12 @@ fn eval_and(
     sizes: &[Ranges],
     deadline: Deadline,
     scratch: &mut Vec<u32>,
+    touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     let mut acc: Option<Vec<u32>> = if grams.is_empty() {
         None
     } else {
-        match eval_grams(segment, grams, deadline, scratch)? {
+        match eval_grams(segment, grams, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => None,
             MatchSet::Ids(ids) => Some(ids),
@@ -463,7 +482,7 @@ fn eval_and(
         if acc.as_ref().is_some_and(Vec::is_empty) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, deadline, scratch)? {
+        match eval_plan(segment, child, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => {}
             MatchSet::Ids(ids) => match &mut acc {
@@ -485,7 +504,7 @@ fn eval_and(
         return Ok(acc.map_or(MatchSet::All, MatchSet::from_vec));
     }
     match acc {
-        None => eval_filesize(segment, sizes, deadline),
+        None => eval_filesize(segment, sizes, deadline, touched),
         Some(mut ids) => {
             let mut write = 0;
             for read in 0..ids.len() {
@@ -493,7 +512,7 @@ fn eval_and(
                     deadline.check()?;
                 }
                 let id = ids[read];
-                let size = segment.size(id)?;
+                let size = segment.size_counted(id, touched)?;
                 if size_ok(sizes, size) {
                     ids[write] = id;
                     write += 1;
@@ -510,10 +529,11 @@ fn eval_or(
     children: &[Plan],
     deadline: Deadline,
     scratch: &mut Vec<u32>,
+    touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     let mut lists = Vec::new();
     for child in children {
-        match eval_plan(segment, child, deadline, scratch)? {
+        match eval_plan(segment, child, deadline, scratch, touched)? {
             MatchSet::All => return Ok(MatchSet::All),
             MatchSet::Empty => {}
             MatchSet::Ids(ids) => lists.push(ids),
@@ -530,6 +550,7 @@ fn eval_min(
     children: &[Plan],
     deadline: Deadline,
     scratch: &mut Vec<u32>,
+    touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     let mut needed = min;
     let mut lists = Vec::new();
@@ -537,7 +558,7 @@ fn eval_min(
         if needed > lists.len() + (children.len() - i) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, deadline, scratch)? {
+        match eval_plan(segment, child, deadline, scratch, touched)? {
             MatchSet::All => {
                 needed -= 1;
                 if needed == 0 {
