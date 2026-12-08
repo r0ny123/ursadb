@@ -17,6 +17,9 @@ def test_select():
     assert s2py.select([str(FIXTURE)], '"all"') == ([1000, 1001, 1002, 1003], True)
     wide = {"lit": "wide".encode("utf-16-le").hex()}
     assert s2py.select([seg], json.dumps(wide)) == ([1001], True)
+    # On a segment that is not chunked, a `near` is the node it wraps.
+    near = {"near": {"lit": "68656c6c"}, "span": 4}
+    assert s2py.select([seg], json.dumps(near)) == ([1000], True)
 
 
 def test_select_with_bytes():

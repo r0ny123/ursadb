@@ -21,6 +21,7 @@
 //! file ids    catalog id u64 + sha256 per file      (id 7)
 //! sizes       u64 per file                          (id 6, CAP_SIZE)
 //! slice       start, end and step, u16 each         (id 8, CAP_SLICE)
+//! units       what the lists hold, if not files     (id 9, CAP_UNITS)
 //! trailer     magic again
 //! ```
 //!
@@ -41,6 +42,16 @@
 //! about the grams it leaves out, so lookups of those grams are refused. The
 //! bit is a required one, so a reader that does not know about slices
 //! refuses the segment rather than take it for a full one.
+//!
+//! A segment with `CAP_UNITS` is chunked: its g4 and w4 posting lists hold
+//! unit ids, `0..unit_count`, where a unit is a chunk of file content or the
+//! seam between two chunks; see [`units`]. Its g3 lists hold file ids. The units section says which files
+//! each unit is in: the window, the shortest, average and longest chunk
+//! length, u32 each; the unit count, the bytes of all files and the bytes of
+//! the distinct chunks, u64 each; then one u64 per unit and one more, where
+//! its files start and end in the u32 file ids that follow, ascending per
+//! unit. The bit is a required one: a reader that took unit ids for file
+//! ids would return the wrong files.
 //!
 //! Posting lists are described in `codec.rs`. A directory finds a list in
 //! three steps, splitting the gram into 10 + 10 + 12 bits:
@@ -69,6 +80,7 @@ mod parallel;
 pub mod query;
 mod reader;
 mod run;
+pub mod units;
 mod writer;
 
 pub use build::Builder;
@@ -76,7 +88,8 @@ pub use codec::Postings;
 pub use compact::compact;
 pub use parallel::{build, BuildOptions, BuildStats};
 pub use query::{select, Query, SelectResult};
-pub use reader::{Cursor, Section, Segment};
+pub use reader::{Cursor, Section, Segment, Units};
+pub use units::{Chunking, UnitTable};
 pub use writer::{FileEntry, SegmentWriter};
 
 pub const MAGIC: [u8; 8] = *b"URS2SEG\0";
@@ -90,6 +103,8 @@ pub const CAP_SIZE: u32 = 8;
 pub const CAP_ALL: u32 = CAP_G4 | CAP_W4 | CAP_G3 | CAP_SIZE;
 /// Set by the writer when the segment holds only a [`Slice`] of gram space.
 pub const CAP_SLICE: u32 = 16;
+/// Set by the writer when the posting lists hold units, not files; see [`units`].
+pub const CAP_UNITS: u32 = 32;
 
 /// Capability bits a reader must know to open a segment; the rest are optional.
 pub const CAP_REQUIRED_MASK: u32 = 0xffff;
@@ -108,6 +123,7 @@ pub(crate) fn header_len(sections: usize) -> usize {
 pub(crate) const SECTION_SIZES: usize = 6;
 pub(crate) const SECTION_FILE_IDS: usize = 7;
 pub(crate) const SECTION_SLICE: usize = 8;
+pub(crate) const SECTION_UNITS: usize = 9;
 pub(crate) const FILE_ID_LEN: usize = 40;
 pub(crate) const NODE_BITMAP_LEN: usize = 128;
 pub(crate) const BLOCK_BITS: u32 = 12;
@@ -162,6 +178,11 @@ impl Kind {
 
     pub(crate) fn directory_section(self) -> usize {
         2 * self as usize + 1
+    }
+
+    /// Whether the lists of this kind hold units in a chunked segment.
+    pub(crate) fn lists_units(self) -> bool {
+        self != Kind::G3
     }
 }
 

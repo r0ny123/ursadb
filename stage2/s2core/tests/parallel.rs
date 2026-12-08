@@ -164,7 +164,7 @@ fn failed_build_resumes_from_its_scratch() {
     assert!(manifest.lines().count() > 3);
     // Runs from the previous scratch format must be refused.
     let fingerprint_and_runs = manifest.splitn(3, ' ').nth(2).unwrap();
-    std::fs::write(scratch.join("manifest"), format!("s2-build 2 {fingerprint_and_runs}")).unwrap();
+    std::fs::write(scratch.join("manifest"), format!("s2-build 3 {fingerprint_and_runs}")).unwrap();
     assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Invalid(_))));
     assert!(!segment.exists());
 
@@ -499,7 +499,14 @@ fn all_capability_mixes_equal_reference() {
         for slice in slices {
             let expected = reference(dir.path(), &files, caps, slice);
             let segment = dir.path().join("seg");
-            let options = BuildOptions { caps, slice, workers: 2, run_bytes: 1 << 16, fan_in: 3 };
+            let options = BuildOptions {
+                caps,
+                slice,
+                workers: 2,
+                run_bytes: 1 << 16,
+                fan_in: 3,
+                ..Default::default()
+            };
             build(&segment, dir.path(), &inputs, &options).unwrap();
             assert!(std::fs::read(&segment).unwrap() == expected, "caps {caps} slice {slice:?}");
             std::fs::remove_file(&segment).unwrap();

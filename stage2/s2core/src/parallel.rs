@@ -29,16 +29,26 @@
 //! a checkpoint of the final merge. Starting the same build again continues
 //! from there. Once the final merge has passed a partition it frees the
 //! space that partition took up in the runs.
+//!
+//! A chunked build (see [`crate::units`]) first plans its units, in
+//! `plan.rs`, and saves the plan in the scratch directory. The ids that
+//! workers take and runs cover are then the units' ids followed by the
+//! files', each plus the unit count. For a unit, a worker reads the file
+//! that brings it in and buffers the g4 and w4 grams of the chunk or seam;
+//! for a file, it does what it does in any build, for g3 grams only. The
+//! final merge takes the unit count off the ids in the g3 lists.
 
+mod plan;
 mod radix;
 
+use self::plan::Plan;
 use self::radix::radix_sort;
 use crate::compact::holds;
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
-    beside, grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
-    PARTITIONS, PARTITION_BITS, SECTION_SIZES,
+    beside, grams, Chunking, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice,
+    CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -66,6 +76,9 @@ pub struct BuildOptions {
     /// The most runs one merge reads at once. An interrupted build cannot
     /// be continued with another value.
     pub fan_in: usize,
+    /// Build a chunked segment, whose posting lists hold the units that
+    /// files are cut into this way; see [`crate::units`].
+    pub chunking: Option<Chunking>,
 }
 
 impl Default for BuildOptions {
@@ -73,7 +86,8 @@ impl Default for BuildOptions {
         // Each worker takes memory for its own buffer, so many cores must
         // not mean many buffers unasked.
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-        Self { caps: CAP_ALL, slice: None, workers, run_bytes: 128 << 20, fan_in: 256 }
+        let (run_bytes, fan_in) = (128 << 20, 256);
+        Self { caps: CAP_ALL, slice: None, workers, run_bytes, fan_in, chunking: None }
     }
 }
 
@@ -106,6 +120,7 @@ struct Run {
     id: u64,
     /// The files it completes. It may also hold the start of the file after
     /// them, and its own first file may have started in the runs before it.
+    /// In a chunked build these are units, then files after the last unit.
     files: Range<u32>,
     bytes: u64,
 }
@@ -182,7 +197,7 @@ impl Scratch {
         sync_dir(dir.parent().unwrap())?;
         let lock = lock_dir(dir)?;
         let path = dir.join("manifest");
-        let header = format!("s2-build 3 {fingerprint}\n");
+        let header = format!("s2-build 4 {fingerprint}\n");
         if !path.try_exists()? {
             // Everything else in the directory is deleted below and at the
             // end, so it must be ours: new, or left before the manifest was.
@@ -233,7 +248,7 @@ impl Scratch {
         }
         let mut known: HashSet<_> =
             scratch.runs.iter().map(|run| scratch.run_path(run.id)).collect();
-        let fixed = ["manifest", "files", "checkpoint", "segment.part", "spool.part"];
+        let fixed = ["manifest", "files", "units", "checkpoint", "segment.part", "spool.part"];
         known.extend(fixed.map(|name| dir.join(name)));
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
@@ -333,13 +348,21 @@ impl Shared<'_> {
 /// One shingle thread: scans files and spills sorted runs.
 struct Worker<'a> {
     inputs: &'a [(u64, PathBuf, bool)],
-    /// By run key, whether the build covers the partition.
+    /// By run key, whether the build covers the partition: for the grams of
+    /// files, which in a chunked build are the g3 grams only, and of units.
     wanted: &'a [bool],
+    unit_wanted: &'a [bool],
+    /// The kinds of gram to buffer per file.
+    caps: u32,
     options: &'a BuildOptions,
     table: &'a File,
+    plan: Option<&'a Plan>,
     shared: &'a Mutex<Shared<'a>>,
     /// Gram suffix and run-relative file id, bucketed by gram kind and prefix.
     pairs: [Vec<Vec<u32>>; 3],
+    /// In a chunked build instead: gram suffix above, unit id below.
+    unit_pairs: [Vec<Vec<u64>>; 3],
+    unit_scratch: Vec<u64>,
     buffered: usize,
     /// Bucket lengths before the chunk being collected.
     lens: [Vec<usize>; 3],
@@ -357,15 +380,25 @@ impl Worker<'_> {
     fn run(&mut self) -> Result<()> {
         let mut span = None;
         loop {
-            let file = span.and_then(|span: usize| {
+            // The next file, or the next units that one file brings in.
+            let units = self.plan.map_or(0, Plan::units);
+            let ids = span.and_then(|span: usize| {
                 let span = &mut self.shared.lock().unwrap().spans[span];
                 (span.next < span.end).then(|| {
-                    span.next += 1;
-                    span.next - 1
+                    let first = span.next;
+                    let end = match self.plan {
+                        Some(plan) if first < units => plan.file_of(first).1.end,
+                        _ => first + 1,
+                    };
+                    span.next = end.min(span.end);
+                    first..span.next
                 })
             });
-            if let Some(id) = file {
-                self.add(id)?;
+            if let Some(ids) = ids {
+                match self.plan {
+                    Some(plan) if ids.start < units => self.add_units(plan, ids)?,
+                    _ => self.add(ids.start, ids.start - units)?,
+                }
                 continue;
             }
             self.spill()?;
@@ -376,9 +409,15 @@ impl Worker<'_> {
         }
     }
 
-    fn add(&mut self, id: u32) -> Result<()> {
-        let (_, path, stored) = &self.inputs[id as usize];
+    /// Indexes the input `file` under `id`.
+    fn add(&mut self, id: u32, file: u32) -> Result<()> {
+        let row = ENTRY_LEN as u64 * u64::from(file);
+        let (_, path, stored) = &self.inputs[file as usize];
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let changed = || named(io::Error::other("the file changed during the build"));
+        // The chunks the plan has for the file, and the bytes read of the next.
+        let mut chunks = self.plan.map_or(&[][..], |plan| plan.chunks(file)).iter().peekable();
+        let mut unchecked = Vec::new();
         let mut file = crate::open_input(path, *stored).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut data = std::mem::take(&mut self.data);
@@ -392,6 +431,16 @@ impl Worker<'_> {
             let read = (&mut file).take(CHUNK as u64).read_to_end(&mut data).map_err(named)?;
             hasher.update(&data[kept..]);
             size += read as u64;
+            // The units of the file are listed for it as the plan has them.
+            if let Some(plan) = self.plan {
+                unchecked.extend_from_slice(&data[kept..]);
+                let mut at = 0;
+                while let Some(chunk) = chunks.next_if(|c| c.len as usize <= unchecked.len() - at) {
+                    plan.check_chunk(path, chunk, &unchecked[at..at + chunk.len as usize])?;
+                    at += chunk.len as usize;
+                }
+                unchecked.drain(..at);
+            }
             self.collect_pairs(id, &data);
             self.input += read as u64;
             let last = read < CHUNK;
@@ -399,7 +448,10 @@ impl Worker<'_> {
                 let mut entry = [0; ENTRY_LEN];
                 entry[..8].copy_from_slice(&size.to_le_bytes());
                 entry[8..].copy_from_slice(&hasher.finalize_reset());
-                self.table.write_all_at(&entry, ENTRY_LEN as u64 * u64::from(id))?;
+                if chunks.peek().is_some() || !unchecked.is_empty() {
+                    return Err(changed().into());
+                }
+                self.table.write_all_at(&entry, row)?;
                 self.end = id + 1;
             }
             // The input bound keeps runs coming, and so limits the work a
@@ -419,9 +471,91 @@ impl Worker<'_> {
         }
     }
 
+    /// Indexes the units `ids`, which one file brings in.
+    fn add_units(&mut self, plan: &Plan, ids: Range<u32>) -> Result<()> {
+        let (id, brought) = plan.file_of(ids.start);
+        let (_, path, stored) = &self.inputs[id as usize];
+        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let changed = || named(io::Error::other("the file changed during the build"));
+        let mut file = crate::open_input(path, *stored).map_err(named)?;
+        let side = plan.chunking.window as usize - 1;
+        let mut data = std::mem::take(&mut self.data);
+        data.clear();
+        // The chunk in hand starts at `at`; `before` is the length of the last one.
+        let (mut next, mut at, mut before) = (brought.start, 0, 0);
+        for (nth, chunk) in plan.chunks(id).iter().enumerate() {
+            if next >= ids.end {
+                break;
+            }
+            let len = chunk.len as usize;
+            if data.len() - at < len {
+                // Keep what a seam takes of the chunk before.
+                data.drain(..at - before.min(side));
+                at = before.min(side);
+                let more = (at + len - data.len()).max(CHUNK) as u64;
+                (&mut file).take(more).read_to_end(&mut data).map_err(named)?;
+                if data.len() - at < len {
+                    return Err(changed().into());
+                }
+            }
+            let end = at + len;
+            // The grams of these bytes stand for every file the chunk is in.
+            plan.check_chunk(path, chunk, &data[at..end])?;
+            let seam = (nth > 0).then(|| plan.chunking.seam(&data[..end], before, at));
+            for (unit, bytes) in [(chunk.unit, Some(&data[at..end])), (chunk.seam, seam)] {
+                // A unit is new here if it takes the next id.
+                if let Some(bytes) = bytes.filter(|_| unit == next) {
+                    if ids.contains(&unit) {
+                        self.collect_unit(unit, bytes);
+                        self.end = unit + 1;
+                    }
+                    next += 1;
+                }
+            }
+            (at, before) = (end, len);
+            self.input += len as u64;
+            let run_bytes = self.options.run_bytes;
+            if self.buffered >= run_bytes || self.input / 8 >= run_bytes as u64 {
+                self.spill()?;
+            }
+        }
+        if next < ids.end {
+            return Err(changed().into());
+        }
+        self.data = data;
+        Ok(())
+    }
+
+    /// Buffers the g4 and w4 grams of one unit. Repeats within it are
+    /// dropped when the buffer is spilled.
+    fn collect_unit(&mut self, unit: u32, data: &[u8]) {
+        let (wanted, pairs) = (self.unit_wanted, &mut self.unit_pairs);
+        let mut count = 0;
+        // Drops nearby repeats early, as for whole files.
+        let mut recent = [[0; 1024]; 2];
+        grams::scan_windows::<false>(data, |kind, gram| {
+            if !wanted[key_of(kind, gram) as usize] {
+                return;
+            }
+            if gram != 0 {
+                let slot = (gram.wrapping_mul(0x9e37_79b9) >> 22) as usize;
+                let last = &mut recent[kind as usize][slot];
+                if *last == gram {
+                    return;
+                }
+                *last = gram;
+            }
+            let suffix = gram & ((1 << (kind.key_bits() - PARTITION_BITS)) - 1);
+            pairs[kind as usize][kind.partition(gram) as usize]
+                .push(u64::from(suffix) << 32 | u64::from(unit));
+            count += 1;
+        });
+        self.buffered += std::mem::size_of::<u64>() * count;
+    }
+
     fn collect_pairs(&mut self, id: u32, data: &[u8]) {
-        let g3_enabled = self.options.caps & Kind::G3.cap() != 0;
-        let derived_g3 = g3_enabled && self.options.caps & Kind::G4.cap() != 0;
+        let g3_enabled = self.caps & Kind::G3.cap() != 0;
+        let derived_g3 = g3_enabled && self.caps & Kind::G4.cap() != 0;
         let relative = id - self.first;
         debug_assert!(relative < RUN_FILE_LIMIT, "file id would overflow the packed pair");
         for (lens, buckets) in self.lens.iter_mut().zip(&self.pairs) {
@@ -514,6 +648,32 @@ impl Worker<'_> {
         };
         let mut run = RunWriter::create(&tmp, self.first)?;
         let mut ids = Vec::new();
+        for (kind, buckets) in Kind::ALL.into_iter().zip(&mut self.unit_pairs) {
+            let suffix_bits = kind.key_bits() - PARTITION_BITS;
+            for (prefix, pairs) in buckets.iter_mut().enumerate() {
+                let mut pairs = std::mem::take(pairs);
+                // Units arrive in id order. Stable sorting by gram preserves it.
+                let in_scratch = if pairs.len() < 512 {
+                    pairs.sort_unstable();
+                    false
+                } else {
+                    // Two passes of ten bits take in all of a gram's suffix.
+                    const { assert!(Kind::G4.key_bits() - PARTITION_BITS <= 20) };
+                    radix_sort::<2, 1024, _>(&mut pairs, &mut self.unit_scratch, u32::BITS)
+                };
+                let sorted = if in_scratch { &self.unit_scratch[..pairs.len()] } else { &pairs };
+                for list in sorted.chunk_by(|a, b| a >> u32::BITS == b >> u32::BITS) {
+                    let gram = (prefix as u32) << suffix_bits | (list[0] >> u32::BITS) as u32;
+                    ids.clear();
+                    ids.extend(list.iter().map(|&pair| pair as u32));
+                    ids.dedup();
+                    match ids[..] {
+                        [id] => run.push_one(kind, gram, id)?,
+                        _ => run.push(kind, gram, &ids)?,
+                    }
+                }
+            }
+        }
         for (kind, buckets) in Kind::ALL.into_iter().zip(&mut self.pairs) {
             let suffix_bits = kind.key_bits() - PARTITION_BITS;
             let id_bits = u32::BITS - suffix_bits;
@@ -525,9 +685,9 @@ impl Worker<'_> {
                     pairs.sort_unstable();
                     false
                 } else if kind == Kind::G3 && pairs.len() >= 4096 {
-                    radix_sort::<1, 4096>(&mut pairs, &mut self.gram_scratch, id_bits)
+                    radix_sort::<1, 4096, _>(&mut pairs, &mut self.gram_scratch, id_bits)
                 } else {
-                    radix_sort::<2, 1024>(&mut pairs, &mut self.gram_scratch, id_bits)
+                    radix_sort::<2, 1024, _>(&mut pairs, &mut self.gram_scratch, id_bits)
                 };
                 let sorted = if in_scratch { &self.gram_scratch[..pairs.len()] } else { &pairs };
                 for list in sorted.chunk_by(|a, b| a >> id_bits == b >> id_bits) {
@@ -558,37 +718,53 @@ fn pair(kind: Kind, gram: u32, relative: u32) -> u32 {
     (gram & ((1 << suffix_bits) - 1)) << (u32::BITS - suffix_bits) | relative
 }
 
-/// Spills every file no run covers yet.
+/// Spills every file, and every unit of the `plan`, that no run covers yet.
 fn shingle(
     scratch: &mut Scratch,
     table: &File,
     inputs: &[(u64, PathBuf, bool)],
+    plan: Option<&Plan>,
     options: &BuildOptions,
 ) -> Result<()> {
     let mut spans = Vec::new();
     let mut next = 0;
     let covered = scratch.runs.iter().map(|run| (run.files.start, run.files.end));
-    for (start, end) in covered.chain([(inputs.len() as u32, 0)]) {
-        if next < start {
-            spans.push(Span { next, end: start, owned: false });
+    let units = plan.map_or(0, Plan::units);
+    for (start, end) in covered.chain([(units + inputs.len() as u32, 0)]) {
+        // No stretch holds both units and files: they are buffered differently.
+        for (next, end) in [(next, start.min(units)), (next.max(units), start)] {
+            if next < end {
+                spans.push(Span { next, end, owned: false });
+            }
         }
         next = next.max(end);
     }
-    let mut wanted = vec![false; 3 * PARTITIONS];
-    keys(options).for_each(|(_, key)| wanted[key as usize] = true);
-    let wanted = &wanted[..];
+    let (mut wanted, mut unit_wanted) = (vec![false; 3 * PARTITIONS], vec![false; 3 * PARTITIONS]);
+    let caps = options.caps & plan.map_or(CAP_ALL, |_| Kind::G3.cap());
+    for (kind, key) in keys(options) {
+        wanted[key as usize] = caps & kind.cap() != 0;
+        unit_wanted[key as usize] = kind.lists_units();
+    }
+    let (wanted, unit_wanted) = (&wanted[..], &unit_wanted[..]);
     let shared = &Mutex::new(Shared { scratch, spans });
     std::thread::scope(|scope| {
         let work = || {
             let pairs = std::array::from_fn(|_| vec![Vec::new(); PARTITIONS]);
+            let buckets = if plan.is_some() { PARTITIONS } else { 0 };
+            let unit_pairs = std::array::from_fn(|_| vec![Vec::new(); buckets]);
             let (buffered, lens, seen, data, first, end, input) = Default::default();
             let mut worker = Worker {
                 inputs,
                 wanted,
+                unit_wanted,
+                caps,
                 options,
                 table,
+                plan,
                 shared,
                 pairs,
+                unit_pairs,
+                unit_scratch: Vec::new(),
                 buffered,
                 lens,
                 seen,
@@ -839,18 +1015,31 @@ impl Merger {
     }
 
     /// Moves every reader to `starts` and encodes the partition `key` there,
-    /// which must end at `ends`.
+    /// which must end at `ends`. The ids in the runs are `first` too high.
     fn encode(
         &mut self,
         key: u32,
         encoded: &mut Partition,
+        first: u32,
         starts: &[u64],
         ends: &[u64],
     ) -> Result<()> {
         for ((reader, &start), &end) in self.readers.iter_mut().zip(starts).zip(ends) {
             reader.seek(start, Some(end))?;
         }
-        self.partition(key, |gram, ids| encoded.push_ascending(gram, ids))?;
+        let mut lowered = Vec::new();
+        self.partition(key, |gram, ids| {
+            if first == 0 {
+                return encoded.push_ascending(gram, ids);
+            }
+            lowered.clear();
+            for &id in ids {
+                lowered.push(
+                    id.checked_sub(first).ok_or(Error::Invalid("a unit in a list of files"))?,
+                );
+            }
+            encoded.push_ascending(gram, &lowered)
+        })?;
         if self.readers.iter().map(|reader| reader.offset).ne(ends.iter().copied()) {
             return Err(Error::Invalid("runs end a partition where their headers do not"));
         }
@@ -964,6 +1153,7 @@ fn final_merge(
     saved: Option<Checkpoint>,
     segment: &Path,
     files: impl ExactSizeIterator<Item = FileEntry>,
+    plan: Option<&Plan>,
     options: &BuildOptions,
 ) -> Result<()> {
     let count = scratch.runs.len();
@@ -976,8 +1166,11 @@ fn final_merge(
         // Not saved yet: the first checkpoint is taken before anything is merged.
         None => {
             let BuildOptions { caps, slice, .. } = *options;
-            let writer =
+            let mut writer =
                 SegmentWriter::create_in(&scratch.dir, segment, caps, slice, files.len() as u32)?;
+            if let Some(plan) = plan {
+                writer = writer.chunked(plan.units())?;
+            }
             (
                 Checkpoint { key: 0, peak: 0, offsets: vec![0; count], writer: Vec::new() },
                 writer,
@@ -1023,7 +1216,14 @@ fn final_merge(
     scratch.peak = scratch.peak.max(state.peak);
     free(scratch, starts(0));
 
+    // What the ids in the lists of a kind are below, and the id in the runs
+    // of the first of them: files come after the units of a chunked build.
     let file_count = files.len() as u64;
+    let universe = |kind: Kind| match plan {
+        Some(plan) if kind.lists_units() => (u64::from(plan.units()), 0),
+        Some(plan) => (file_count, plan.units()),
+        None => (file_count, 0),
+    };
     // What a partition will take in memory once encoded, judged by its size
     // in the runs, and how much may be in flight at once.
     let cost = |at: usize| {
@@ -1050,8 +1250,10 @@ fn final_merge(
                 }
                 let mut encoded =
                     pool.lock().unwrap().pop().unwrap_or_else(|| Partition::new(file_count));
-                encoded.reset(file_count);
-                match merger.encode(keys[at].1, &mut encoded, starts(at), starts(at + 1)) {
+                let (kind, key) = keys[at];
+                let (universe, first) = universe(kind);
+                encoded.reset(universe);
+                match merger.encode(key, &mut encoded, first, starts(at), starts(at + 1)) {
                     Ok(()) => drop(done.send(encoded)),
                     Err(error) => {
                         failure.lock().unwrap().get_or_insert(error);
@@ -1105,7 +1307,10 @@ fn final_merge(
         stop.store(true, Ordering::Release);
         result
     })?;
-    writer.finish(files)
+    match plan {
+        Some(plan) => writer.finish_chunked(files, &plan.table()),
+        None => writer.finish(files),
+    }
 }
 
 /// The rows of the segment's file table: the inputs' ids beside the sizes
@@ -1164,8 +1369,12 @@ pub fn build(
     // Sizes and modification times are in, so that a file changed while the
     // build was down is not mixed with what was read of it before.
     let mut hasher = Sha256::new();
-    let BuildOptions { caps, slice, fan_in, .. } = options;
+    let BuildOptions { caps, slice, fan_in, chunking, .. } = options;
     hasher.update(format!("{caps} {slice:?} {fan_in} {}\n", inputs.len()));
+    if let Some(chunking) = chunking {
+        chunking.checked()?;
+        hasher.update(format!("{chunking:?}\n"));
+    }
     for (catalog_id, path, stored) in inputs {
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         let stat = fs::metadata(path).map_err(named)?;
@@ -1189,21 +1398,42 @@ pub fn build(
         // Ours only if it holds what this build writes; the table is complete
         // once a segment was published from it.
         let table = fs::read(&table_path)?;
-        let ours = |found: Segment| holds(&found, *caps, *slice, entries(inputs, &table));
+        let ours = |found: Segment| {
+            found.units().map(|units| units.chunking) == *chunking
+                && holds(&found, *caps, *slice, entries(inputs, &table))
+        };
         if !Segment::open(segment).is_ok_and(ours) {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
         // The link may be newer than the last sync of its directory.
         sync_dir(beside(segment))?;
     } else {
-        shingle(&mut scratch, &table, inputs, options)?;
+        // No run is spilled before the plan is saved.
+        let plan_path = scratch.dir.join("units");
+        let plan = match chunking {
+            Some(chunking) => match Plan::load(&plan_path, inputs.len(), *chunking)? {
+                Some(plan) => Some(plan),
+                None => {
+                    let plan = Plan::make(inputs, *chunking, options.workers)?;
+                    // Units and files share the ids of the runs.
+                    if plan.units().checked_add(inputs.len() as u32).is_none() {
+                        return Err(Error::Invalid("too many units for one segment"));
+                    }
+                    plan.save(&plan_path)?;
+                    Some(plan)
+                }
+            },
+            None => None,
+        };
+        let plan = plan.as_ref();
+        shingle(&mut scratch, &table, inputs, plan, options)?;
         // Once the final merge has started, the runs stay as they are.
         let saved = Checkpoint::read(&scratch)?;
         while saved.is_none() && scratch.runs.len() > options.fan_in {
             merge_pass(&mut scratch, options)?;
         }
         let table = fs::read(&table_path)?;
-        final_merge(&mut scratch, saved, segment, entries(inputs, &table), options)?;
+        final_merge(&mut scratch, saved, segment, entries(inputs, &table), plan, options)?;
     }
     let opened = Segment::open(segment)?;
     let segment = opened.byte_len() as u64;
@@ -1239,6 +1469,161 @@ mod tests {
         let runs = [Run { id: 0, files: 0..1, bytes }];
         let mut merger = Merger::new(&[file], &runs).unwrap();
         let mut part = Partition::new(1);
-        merger.encode(1, &mut part, &starts[1..2], &starts[2..]).unwrap();
+        merger.encode(1, &mut part, 0, &starts[1..2], &starts[2..]).unwrap();
+    }
+
+    fn write_inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, bool)> {
+        let write = |(i, data)| {
+            let path = dir.join(format!("file{i}"));
+            fs::write(&path, data).unwrap();
+            (i as u64, path, false)
+        };
+        files.iter().enumerate().map(write).collect()
+    }
+
+    fn reference(dir: &Path, files: &[Vec<u8>], chunking: Chunking) -> Vec<u8> {
+        let path = dir.join("reference");
+        let mut builder = crate::Builder::chunked(CAP_ALL, None, chunking).unwrap();
+        for (i, data) in files.iter().enumerate() {
+            builder.add(i as u64, data).unwrap();
+        }
+        builder.finish(&path).unwrap();
+        fs::read(path).unwrap()
+    }
+
+    /// Chunks whose hashes are equal are the same unit only if their bytes are.
+    #[test]
+    fn colliding_chunks_are_told_apart_by_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every chunk has the hash 0.
+        let chunking = Chunking { hash_mask: 0, ..Chunking::new(16, 16, 16, 8).unwrap() };
+        assert_eq!(chunking.hash(1, b"AAAA"), chunking.hash(2, b"BBBB"));
+        let files = [
+            b"AAAA".to_vec(),
+            b"BBBB".to_vec(),
+            b"AAAA".to_vec(),
+            b"0123456789abcdefBBBB".to_vec(),
+            b"fedcba98765432100123456789abcdefBBBB".to_vec(),
+        ];
+        let inputs = write_inputs(dir.path(), &files);
+        let path = dir.path().join("segment");
+        let options = BuildOptions { chunking: Some(chunking), ..Default::default() };
+        build(&path, dir.path(), &inputs, &options).unwrap();
+        assert!(fs::read(&path).unwrap() == reference(dir.path(), &files, chunking));
+        let segment = Segment::open(&path).unwrap();
+        segment.verify().unwrap();
+        // AAAA, BBBB, 0123456789abcdef and its seam with BBBB, fedcba9876543210 and its seam.
+        assert_eq!(segment.units().unwrap().count, 6);
+        let select = |ir: &str| {
+            let query = crate::Query::from_json(ir).unwrap();
+            crate::select(&[&segment], &query, None).unwrap().ids
+        };
+        assert_eq!(select(r#"{"near":{"lit":"41414141"},"span":4}"#), [0, 2]);
+        assert_eq!(select(r#"{"near":{"lit":"42424242"},"span":4}"#), [1, 3, 4]);
+        assert_eq!(select(r#"{"near":{"lit":"6566424242"},"span":5}"#), [3, 4]);
+    }
+
+    /// Units that no run holds are indexed when the build is run again, and no others.
+    #[test]
+    fn a_chunked_build_fills_the_gaps_between_its_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunking = Chunking::new(64, 128, 512, 32).unwrap();
+        let mut state = 1u64;
+        let mut bytes = |len: usize| -> Vec<u8> {
+            let next = |state: &mut u64| {
+                *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (*state >> 56) as u8
+            };
+            (0..len).map(|_| next(&mut state)).collect()
+        };
+        let shared = bytes(5000);
+        let mut files: Vec<Vec<u8>> = (0..20).map(|i| bytes(3000 + 500 * i)).collect();
+        files.extend((0..10).map(|i| [bytes(700), shared[i * 100..].to_vec()].concat()));
+        files.push(Vec::new());
+        let inputs = write_inputs(dir.path(), &files);
+        let path = dir.path().join("segment");
+        let scratch = dir.path().join("s2-build-segment");
+        let options = BuildOptions {
+            workers: 1,
+            run_bytes: 1 << 14,
+            chunking: Some(chunking),
+            ..Default::default()
+        };
+        // Nothing can be published over a dangling link, so the build fails
+        // at its end and leaves its plan.
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        assert!(build(&path, dir.path(), &inputs, &options).is_err());
+        fs::remove_file(&path).unwrap();
+
+        // Back to before the first run, then spill them all.
+        let manifest = fs::read_to_string(scratch.join("manifest")).unwrap();
+        let header = manifest.lines().next().unwrap();
+        fs::write(scratch.join("manifest"), format!("{header}\n")).unwrap();
+        fs::remove_file(scratch.join("checkpoint")).unwrap();
+        let fingerprint = header.rsplit(' ').next().unwrap();
+        let plan = Plan::load(&scratch.join("units"), inputs.len(), chunking).unwrap().unwrap();
+        let table = OpenOptions::new().write(true).open(scratch.join("files")).unwrap();
+        let mut opened = Scratch::open(&scratch, fingerprint, 0).unwrap();
+        shingle(&mut opened, &table, &inputs, Some(&plan), &options).unwrap();
+        let runs: Vec<_> = opened.runs.iter().map(|run| run.files.clone()).collect();
+        drop(opened);
+        assert!(runs.len() > 8 && runs.windows(2).all(|pair| pair[0].end == pair[1].start));
+        let ids = plan.units() + inputs.len() as u32;
+        assert_eq!((runs[0].start, runs.last().unwrap().end), (0, ids));
+
+        // Lose every other run. The files of the lost ones are deleted on opening.
+        let manifest = fs::read_to_string(scratch.join("manifest")).unwrap();
+        let kept: Vec<&str> = manifest.lines().step_by(2).collect();
+        fs::write(scratch.join("manifest"), kept.join("\n") + "\n").unwrap();
+        build(&path, dir.path(), &inputs, &options).unwrap();
+        assert!(fs::read(&path).unwrap() == reference(dir.path(), &files, chunking));
+    }
+    /// A file that is not what it was when the plan was made stops the
+    /// build: other files with its chunks would be listed by its grams.
+    #[test]
+    fn a_file_changed_after_planning_stops_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunking = Chunking::new(64, 128, 512, 32).unwrap();
+        let twice: Vec<u8> =
+            (0..6000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let files = [twice.clone(), twice.clone(), b"something else".repeat(40)];
+        let inputs = write_inputs(dir.path(), &files);
+        let path = dir.path().join("segment");
+        let scratch = dir.path().join("s2-build-segment");
+        let options = BuildOptions { workers: 1, chunking: Some(chunking), ..Default::default() };
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        assert!(build(&path, dir.path(), &inputs, &options).is_err());
+        let manifest = fs::read_to_string(scratch.join("manifest")).unwrap();
+        let header = manifest.lines().next().unwrap();
+        let plan = Plan::load(&scratch.join("units"), inputs.len(), chunking).unwrap().unwrap();
+        // Indexes all of it again, with the plan made before.
+        let index = || {
+            fs::write(scratch.join("manifest"), format!("{header}\n")).unwrap();
+            let _ = fs::remove_file(scratch.join("checkpoint"));
+            let table = OpenOptions::new().write(true).open(scratch.join("files")).unwrap();
+            let fingerprint = header.rsplit(' ').next().unwrap();
+            let mut opened = Scratch::open(&scratch, fingerprint, 0).unwrap();
+            shingle(&mut opened, &table, &inputs, Some(&plan), &options).map_err(|e| e.to_string())
+        };
+        let changed = |result: std::result::Result<(), String>| {
+            result.is_err_and(|error| error.contains("changed during the build"))
+        };
+        assert_eq!(index(), Ok(()));
+        // The first file brings in the chunks of both. Other bytes of the
+        // same length, then fewer, then more.
+        let mut other = twice.clone();
+        other[3000] ^= 1;
+        for bytes in [&other[..], &twice[..5999], &[&twice[..], b"more"].concat()] {
+            fs::write(&inputs[0].1, bytes).unwrap();
+            assert!(changed(index()));
+        }
+        fs::write(&inputs[0].1, &twice).unwrap();
+        // The second brings in no unit, and is read only for its 3-byte grams.
+        for bytes in [&other[..], &twice[..5999], &[&twice[..], b"more"].concat()] {
+            fs::write(&inputs[1].1, bytes).unwrap();
+            assert!(changed(index()));
+        }
+        fs::write(&inputs[1].1, &twice).unwrap();
+        assert_eq!(index(), Ok(()));
     }
 }

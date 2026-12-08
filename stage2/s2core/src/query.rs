@@ -7,7 +7,10 @@
 //! * `{"filesize_lt": N}`, `{"filesize_le": N}`, and `{"size": [[LO, HI], ...]}`,
 //!   files whose size is in any of the inclusive ranges;
 //! * `{"and": [...]}`, `{"or": [...]}` and `{"min": K, "of": [...]}`, with at
-//!   least one child and `1 <= K <= children`.
+//!   least one child and `1 <= K <= children`;
+//! * `{"near": NODE, "span": N}`, where `NODE` is built of `lit`, `and` and
+//!   `or` only: the files that may hold what `NODE` asks for within some
+//!   `N` consecutive bytes.
 //!
 //! Any other node, key or value is an error, never ignored.
 //!
@@ -16,6 +19,17 @@
 //! offset). A 3-byte literal needs its g3 gram; a shorter one matches every
 //! file. A gram kind or size column the segment lacks is skipped, which only
 //! widens the result.
+//!
+//! A chunked segment lists the units a g4 or w4 gram is in, not the files
+//! (see [`crate::units`]). Outside `near`, every gram is taken to the files
+//! of its units before anything is combined, so a node means what it does
+//! on any other segment. Inside a `near` whose span is at most the
+//! segment's window, the node is evaluated on units, and the result is the
+//! files of the units that satisfy it: N bytes that lie in a file lie whole
+//! in one of its units. Its 3-byte literals, whose grams are listed by
+//! file, are left out there and asked of the files instead. A longer span,
+//! or a literal longer than the span, makes the `near` its node, as does a
+//! segment that is not chunked.
 
 use crate::grams::wide4;
 use crate::reader::Touched;
@@ -36,6 +50,8 @@ pub enum Query {
     And(Vec<Query>),
     Or(Vec<Query>),
     Min(usize, Vec<Query>),
+    /// The node, of `Lit`, `And` and `Or` only, within a span of bytes.
+    Near(Box<Query>, u64),
 }
 
 impl Query {
@@ -90,7 +106,35 @@ impl Query {
                     _ => Err(bad()),
                 }
             }
+            ["near", "span"] => {
+                let inner = Self::from_value(&node["near"])?;
+                match inner.is_local() {
+                    true => Ok(Self::Near(Box::new(inner), num("span")?)),
+                    false => Err(bad()),
+                }
+            }
             _ => Err(bad()),
+        }
+    }
+
+    /// Whether the node is made of `Lit`, `And` and `Or` only.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Lit(_) => true,
+            Self::And(args) | Self::Or(args) => args.iter().all(Self::is_local),
+            _ => false,
+        }
+    }
+
+    /// The longest literal in the node.
+    fn longest_literal(&self) -> usize {
+        match self {
+            Self::Lit(lit) => lit.len(),
+            Self::And(args) | Self::Or(args) | Self::Min(_, args) => {
+                args.iter().map(Self::longest_literal).max().unwrap_or(0)
+            }
+            Self::Near(inner, _) => inner.longest_literal(),
+            Self::All | Self::Size(_) => 0,
         }
     }
 }
@@ -195,9 +239,10 @@ fn select_segment(
     if segment.file_count() == 0 {
         return Ok(());
     }
-    let plan = compile(query, segment.capabilities());
+    let window = segment.units().map(|units| u64::from(units.chunking.window));
+    let plan = compile(query, segment.capabilities(), window);
     let mut scratch = Vec::new();
-    match eval_plan(segment, &plan, deadline, &mut scratch, touched)? {
+    match eval_plan(segment, &plan, false, deadline, &mut scratch, touched)? {
         MatchSet::Empty => Ok(()),
         MatchSet::All => push_catalog_ids(segment, 0..segment.file_count(), deadline, out, touched),
         MatchSet::Ids(local) => {
@@ -217,9 +262,15 @@ enum Plan {
     Empty,
     Grams(Vec<(Kind, u32)>),
     Size(Ranges),
-    And { grams: Vec<(Kind, u32)>, children: Vec<Plan>, sizes: Vec<Ranges> },
+    And {
+        grams: Vec<(Kind, u32)>,
+        children: Vec<Plan>,
+        sizes: Vec<Ranges>,
+    },
     Or(Vec<Plan>),
     Min(usize, Vec<Plan>),
+    /// The files of the units that match the plan, of grams, `And` and `Or`.
+    Near(Box<Plan>),
 }
 
 fn literal_grams(lit: &[u8], caps: u32) -> Vec<(Kind, u32)> {
@@ -242,7 +293,8 @@ fn literal_grams(lit: &[u8], caps: u32) -> Vec<(Kind, u32)> {
     grams
 }
 
-fn compile(query: &Query, caps: u32) -> Plan {
+/// `window` is that of a chunked segment.
+fn compile(query: &Query, caps: u32, window: Option<u64>) -> Plan {
     match query {
         Query::All => Plan::All,
         Query::Lit(lit) => {
@@ -262,10 +314,49 @@ fn compile(query: &Query, caps: u32) -> Plan {
                 Plan::Size(ranges.clone())
             }
         }
-        Query::And(args) => compile_and(args.iter().map(|q| compile(q, caps))),
-        Query::Or(args) => compile_or(args.iter().map(|q| compile(q, caps))),
-        Query::Min(min, args) => compile_min(*min, args.iter().map(|q| compile(q, caps))),
+        Query::And(args) => compile_and(args.iter().map(|q| compile(q, caps, window))),
+        Query::Or(args) => compile_or(args.iter().map(|q| compile(q, caps, window))),
+        Query::Min(min, args) => compile_min(*min, args.iter().map(|q| compile(q, caps, window))),
+        Query::Near(inner, span) => {
+            // Only a span the window covers is sure to lie in one unit, and
+            // a literal is never shorter than the bytes it stands for.
+            let span = (*span).max(inner.longest_literal() as u64);
+            match window {
+                Some(window) if span <= window => compile_near(inner, caps),
+                _ => compile(inner, caps, window),
+            }
+        }
     }
+}
+
+/// The plan of a node inside a `near` that a chunked segment's window
+/// covers. What can be asked of units is put under one `Plan::Near`; the
+/// rest, 3-byte literals and whatever is joined with them, is asked of the
+/// files, which is never less than the node asks for.
+fn compile_near(query: &Query, caps: u32) -> Plan {
+    let of_units = |plan| match plan {
+        Plan::All | Plan::Empty => plan,
+        plan => Plan::Near(Box::new(plan)),
+    };
+    let (args, all) = match query {
+        // Its grams are g4 and w4, which are listed by unit.
+        Query::Lit(lit) if lit.len() > 3 => return of_units(compile(query, caps, None)),
+        Query::And(args) => (args, true),
+        Query::Or(args) => (args, false),
+        _ => return compile(query, caps, None),
+    };
+    let join = |plans: Vec<Plan>| if all { compile_and(plans) } else { compile_or(plans) };
+    let (mut units, mut files) = (Vec::new(), Vec::new());
+    for plan in args.iter().map(|arg| compile_near(arg, caps)) {
+        match plan {
+            Plan::Near(inner) => units.push(*inner),
+            other => files.push(other),
+        }
+    }
+    if !units.is_empty() {
+        files.push(of_units(join(units)));
+    }
+    join(files)
 }
 
 /// At least `min` of `plans`: children that match every file count as met,
@@ -311,7 +402,7 @@ fn compile_and(plans: impl IntoIterator<Item = Plan>) -> Plan {
                 sizes.extend(s);
                 stack.extend(c.into_iter().rev());
             }
-            other @ (Plan::Or(_) | Plan::Min(..)) => children.push(other),
+            other @ (Plan::Or(_) | Plan::Min(..) | Plan::Near(_)) => children.push(other),
         }
     }
     grams.sort_unstable();
@@ -364,9 +455,12 @@ impl MatchSet {
     }
 }
 
+/// The ids that match `plan`: of units if `units`, which takes a chunked
+/// segment and a plan from inside a `Near`, and of files otherwise.
 fn eval_plan(
     segment: &Segment,
     plan: &Plan,
+    units: bool,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
     touched: &mut Touched,
@@ -375,39 +469,86 @@ fn eval_plan(
     match plan {
         Plan::All => Ok(MatchSet::All),
         Plan::Empty => Ok(MatchSet::Empty),
-        Plan::Grams(grams) => eval_grams(segment, grams, deadline, scratch, touched),
+        Plan::Grams(grams) => eval_grams(segment, grams, units, deadline, scratch, touched),
         Plan::Size(ranges) => {
             eval_filesize(segment, std::slice::from_ref(ranges), deadline, touched)
         }
         Plan::And { grams, children, sizes } => {
-            eval_and(segment, grams, children, sizes, deadline, scratch, touched)
+            eval_and(segment, grams, children, sizes, units, deadline, scratch, touched)
         }
-        Plan::Or(children) => eval_or(segment, children, deadline, scratch, touched),
+        Plan::Or(children) => eval_or(segment, children, units, deadline, scratch, touched),
         Plan::Min(min, args) => eval_min(segment, *min, args, deadline, scratch, touched),
+        Plan::Near(inner) => match eval_plan(segment, inner, true, deadline, scratch, touched)? {
+            MatchSet::Ids(ids) => files_of_units(segment, &ids, deadline, touched),
+            // Every unit is in some file, but not every file has a unit.
+            other => Ok(other),
+        },
     }
 }
+
+/// The files that any of `units` is in.
+fn files_of_units(
+    segment: &Segment,
+    units: &[u32],
+    deadline: Deadline,
+    touched: &mut Touched,
+) -> EvalResult<MatchSet> {
+    let mut found = vec![0u64; (segment.file_count() as usize).div_ceil(64)];
+    for (i, &unit) in units.iter().enumerate() {
+        if i & 4095 == 0 {
+            deadline.check()?;
+        }
+        for file in segment.unit_files(unit, touched)?.0 {
+            // A damaged table can name a file the segment does not have.
+            if file >= segment.file_count() {
+                return Err(Error::Corrupt("unit file out of range").into());
+            }
+            found[file as usize / 64] |= 1 << (file % 64);
+        }
+    }
+    let mut files = Vec::new();
+    for (at, mut word) in found.into_iter().enumerate() {
+        while word != 0 {
+            files.push(at as u32 * 64 + word.trailing_zeros());
+            word &= word - 1;
+        }
+    }
+    Ok(MatchSet::from_vec(files))
+}
+
+/// How many units a list may hold for each file still in hand and be worth
+/// taking to its files.
+const UNITS_PER_FILE: usize = 64;
 
 fn lookup_grams<'a>(
     segment: &'a Segment,
     grams: &[(Kind, u32)],
     deadline: Deadline,
     touched: &mut Touched,
-) -> EvalResult<Option<Vec<Postings<'a>>>> {
+) -> EvalResult<Option<Vec<(Kind, Postings<'a>)>>> {
     let mut lists = Vec::with_capacity(grams.len());
     for &(kind, gram) in grams {
         deadline.check()?;
         let Some(list) = segment.postings_counted(kind, gram, touched)? else {
             return Ok(None);
         };
-        lists.push(list);
+        lists.push((kind, list));
     }
-    lists.sort_unstable_by_key(Postings::count);
+    lists.sort_unstable_by_key(|(_, list)| list.count());
     Ok(Some(lists))
 }
 
+/// The ids in the lists of all of `grams`. Asked for files on a chunked
+/// segment, each list of units is taken to their files first: the grams of
+/// a file need not share a unit. Asked for units, `grams` has no g3 gram.
+///
+/// Taking units to files costs a lookup per unit. A list of units much
+/// longer than the files still in hand is left out: it would take few of
+/// them away, and leaving a list out only keeps more files.
 fn eval_grams(
     segment: &Segment,
     grams: &[(Kind, u32)],
+    units: bool,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
     touched: &mut Touched,
@@ -415,24 +556,31 @@ fn eval_grams(
     let Some(lists) = lookup_grams(segment, grams, deadline, touched)? else {
         return Ok(MatchSet::Empty);
     };
-    let mut iter = lists.into_iter();
-    let Some(first) = iter.next() else {
-        return Ok(MatchSet::All);
-    };
-    deadline.check()?;
-    let mut acc = Vec::new();
-    first.prefetch();
-    first.decode_counted(&mut acc, touched)?;
-    for list in iter {
-        if acc.is_empty() {
+    let chunked = segment.units().is_some();
+    let mut acc: Option<Vec<u32>> = None;
+    for (kind, list) in lists {
+        if acc.as_ref().is_some_and(Vec::is_empty) {
             return Ok(MatchSet::Empty);
         }
         deadline.check()?;
+        let of_units = chunked && !units && kind.lists_units();
+        if of_units && acc.as_ref().is_some_and(|acc| list.count() / UNITS_PER_FILE > acc.len()) {
+            continue;
+        }
         list.prefetch();
         list.decode_counted(scratch, touched)?;
-        intersect_in_place(&mut acc, scratch);
+        if of_units {
+            match files_of_units(segment, scratch, deadline, touched)? {
+                MatchSet::Ids(files) => *scratch = files,
+                _ => scratch.clear(),
+            }
+        }
+        match &mut acc {
+            None => acc = Some(std::mem::take(scratch)),
+            Some(acc) => intersect_in_place(acc, scratch),
+        }
     }
-    Ok(MatchSet::from_vec(acc))
+    Ok(acc.map_or(MatchSet::All, MatchSet::from_vec))
 }
 
 /// True when `size` is in some range of every entry of `sizes`.
@@ -459,11 +607,13 @@ fn eval_filesize(
     Ok(MatchSet::from_vec(ids))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_and(
     segment: &Segment,
     grams: &[(Kind, u32)],
     children: &[Plan],
     sizes: &[Ranges],
+    units: bool,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
     touched: &mut Touched,
@@ -471,7 +621,7 @@ fn eval_and(
     let mut acc: Option<Vec<u32>> = if grams.is_empty() {
         None
     } else {
-        match eval_grams(segment, grams, deadline, scratch, touched)? {
+        match eval_grams(segment, grams, units, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => None,
             MatchSet::Ids(ids) => Some(ids),
@@ -482,7 +632,7 @@ fn eval_and(
         if acc.as_ref().is_some_and(Vec::is_empty) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, deadline, scratch, touched)? {
+        match eval_plan(segment, child, units, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => {}
             MatchSet::Ids(ids) => match &mut acc {
@@ -527,13 +677,14 @@ fn eval_and(
 fn eval_or(
     segment: &Segment,
     children: &[Plan],
+    units: bool,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
     touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     let mut lists = Vec::new();
     for child in children {
-        match eval_plan(segment, child, deadline, scratch, touched)? {
+        match eval_plan(segment, child, units, deadline, scratch, touched)? {
             MatchSet::All => return Ok(MatchSet::All),
             MatchSet::Empty => {}
             MatchSet::Ids(ids) => lists.push(ids),
@@ -558,7 +709,7 @@ fn eval_min(
         if needed > lists.len() + (children.len() - i) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, deadline, scratch, touched)? {
+        match eval_plan(segment, child, false, deadline, scratch, touched)? {
             MatchSet::All => {
                 needed -= 1;
                 if needed == 0 {

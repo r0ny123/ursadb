@@ -2,16 +2,21 @@
 
 /// Sorts by the low `PASSES * log2(BUCKETS)` bits above `key_shift`.
 /// Returns whether the sorted values are in the start of `scratch`.
-pub(super) fn radix_sort<const PASSES: usize, const BUCKETS: usize>(
-    values: &mut [u32],
-    scratch: &mut Vec<u32>,
+pub(super) fn radix_sort<const PASSES: usize, const BUCKETS: usize, T>(
+    values: &mut [T],
+    scratch: &mut Vec<T>,
     key_shift: u32,
-) -> bool {
+) -> bool
+where
+    T: Copy + Default + std::ops::Shr<u32, Output = T> + TryInto<usize>,
+{
     if values.len() < 2 {
         return false;
     }
-    let bucket = |value: u32, pass| {
-        ((value >> key_shift) >> (pass * BUCKETS.ilog2() as usize)) as usize & (BUCKETS - 1)
+    // A key too wide for the cast has bits above the ones masked here.
+    let bucket = |value: T, pass: usize| {
+        let key = (value >> key_shift) >> (pass as u32 * BUCKETS.ilog2());
+        key.try_into().unwrap_or(usize::MAX) & (BUCKETS - 1)
     };
     let len = values.len();
     let mut counts = [[0usize; BUCKETS]; PASSES];
@@ -22,7 +27,7 @@ pub(super) fn radix_sort<const PASSES: usize, const BUCKETS: usize>(
     }
 
     if scratch.len() < len {
-        scratch.resize(len, 0);
+        scratch.resize(len, T::default());
     }
     let scratch = &mut scratch[..len];
     let last = values[len - 1];
@@ -64,7 +69,7 @@ mod tests {
         ] {
             let mut expected = values.clone();
             expected.sort_unstable();
-            let in_scratch = radix_sort::<3, 2048>(&mut values, &mut scratch, 0);
+            let in_scratch = radix_sort::<3, 2048, _>(&mut values, &mut scratch, 0);
             let sorted = if in_scratch { &scratch[..values.len()] } else { &values };
             assert_eq!(sorted, expected);
         }
@@ -85,7 +90,7 @@ mod tests {
         let mut expected = values;
         expected.sort_by_key(|pair| pair >> 12);
         let mut scratch = Vec::new();
-        let in_scratch = radix_sort::<2, 1024>(&mut values, &mut scratch, 12);
+        let in_scratch = radix_sort::<2, 1024, _>(&mut values, &mut scratch, 12);
         let sorted = if in_scratch { &scratch[..values.len()] } else { &values };
         assert_eq!(sorted, expected);
     }

@@ -93,6 +93,10 @@ pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> 
     if inputs.iter().any(|input| shape(input) != shape(first)) {
         return Err(Error::Invalid("segments differ in capabilities or slice"));
     }
+    // Their lists hold unit ids, which the merge below would take for files.
+    if inputs.iter().any(|input| input.units().is_some()) {
+        return Err(Error::Invalid("chunked segments cannot be compacted"));
+    }
     let mut files = 0u32;
     for input in inputs {
         files = files
