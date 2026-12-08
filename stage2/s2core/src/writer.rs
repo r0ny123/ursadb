@@ -2,9 +2,9 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    beside, header_len, Error, Kind, Result, Slice, UnitTable, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL,
-    CAP_SIZE, CAP_SLICE, CAP_UNITS, MAGIC, PARTITION_BITS, SECTION_ENTRY_LEN, SECTION_FILE_IDS,
-    SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
+    beside, entry_exists, header_len, Error, Kind, Result, Slice, UnitTable, BLOCK_BITS,
+    BLOCK_GRAMS, CAP_ALL, CAP_SIZE, CAP_SLICE, CAP_UNITS, MAGIC, PARTITION_BITS, SECTION_ENTRY_LEN,
+    SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -483,7 +483,7 @@ impl SegmentWriter {
         if caps & !CAP_ALL != 0 {
             return Err(Error::UnknownCapabilities(caps & !CAP_ALL));
         }
-        if path.try_exists()? {
+        if entry_exists(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
         let spool = Sink::create(&spool_path)?;

@@ -332,3 +332,12 @@ pub(crate) fn beside(path: &std::path::Path) -> &std::path::Path {
     use std::path::Path;
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
+
+/// Whether the path has an entry, even if it is a dangling symlink.
+pub(crate) fn entry_exists(path: &std::path::Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}

@@ -47,8 +47,8 @@ use crate::compact::holds;
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
-    beside, grams, Chunking, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice,
-    CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
+    beside, entry_exists, grams, Chunking, Error, FileEntry, Kind, Result, Segment, SegmentWriter,
+    Slice, CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -1362,7 +1362,7 @@ pub fn build(
     // A segment that is there without our scratch directory is someone
     // else's; with it, we may have published and been interrupted before
     // tidying up, which is checked below.
-    let published = segment.try_exists()?;
+    let published = entry_exists(segment)?;
     if published && !dir.join("manifest").try_exists()? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
@@ -1549,11 +1549,9 @@ mod tests {
             chunking: Some(chunking),
             ..Default::default()
         };
-        // Nothing can be published over a dangling link, so the build fails
-        // at its end and leaves its plan.
-        std::os::unix::fs::symlink("nowhere", &path).unwrap();
-        assert!(build(&path, dir.path(), &inputs, &options).is_err());
-        fs::remove_file(&path).unwrap();
+        // A trailing slash stops the publish link and leaves the plan.
+        let blocked = dir.path().join("segment/");
+        assert!(build(&blocked, dir.path(), &inputs, &options).is_err());
 
         // Back to before the first run, then spill them all.
         let manifest = fs::read_to_string(scratch.join("manifest")).unwrap();
@@ -1588,10 +1586,10 @@ mod tests {
             (0..6000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
         let files = [twice.clone(), twice.clone(), b"something else".repeat(40)];
         let inputs = write_inputs(dir.path(), &files);
-        let path = dir.path().join("segment");
+        // A trailing slash stops the publish link and leaves the plan.
+        let path = dir.path().join("segment/");
         let scratch = dir.path().join("s2-build-segment");
         let options = BuildOptions { workers: 1, chunking: Some(chunking), ..Default::default() };
-        std::os::unix::fs::symlink("nowhere", &path).unwrap();
         assert!(build(&path, dir.path(), &inputs, &options).is_err());
         let manifest = fs::read_to_string(scratch.join("manifest")).unwrap();
         let header = manifest.lines().next().unwrap();
