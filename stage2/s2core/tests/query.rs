@@ -100,6 +100,8 @@ impl FileModel {
             Query::And(args) => args.iter().all(|q| self.matches(q)),
             Query::Or(args) => args.iter().any(|q| self.matches(q)),
             Query::Min(min, args) => args.iter().filter(|q| self.matches(q)).count() >= *min,
+            // These segments are not chunked.
+            Query::Near(inner, _) => self.matches(inner),
         }
     }
 }

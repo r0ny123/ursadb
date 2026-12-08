@@ -1,6 +1,8 @@
 //! `s2`: build, inspect and query stage-2 index segments.
 
-use s2core::{select, BuildOptions, Builder, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES};
+use s2core::{
+    select, BuildOptions, Builder, Chunking, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::error::Error;
@@ -25,6 +27,9 @@ const USAGE: &str = "usage:
                                 build must use the value it started with
       --scratch DIR             where the build makes its working directory;
                                 same filesystem as SEGMENT (default: beside it)
+      --chunk-bytes N           index chunks of file content of about N bytes,
+                                each distinct one once, so that a query can ask
+                                for grams within 256 bytes of one another
       --reference               use the in-memory reference builder
   s2 compact SEGMENT INPUT... [OPTION]
       Merges the INPUT segments into SEGMENT, their files in the order given.
@@ -83,13 +88,19 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     if let Some(mib) = flags.remove("--run-mib") {
         options.run_bytes = mib.parse::<usize>()? << 20;
     }
+    if let Some(bytes) = flags.remove("--chunk-bytes") {
+        options.chunking = Some(Chunking::with_average(bytes.parse()?)?);
+    }
     let reference = flags.remove("--reference").is_some();
     let scratch = flags.remove("--scratch").map_or(beside(Path::new(segment)), Path::new);
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
     if reference {
-        let mut builder = Builder::new(options.caps, options.slice);
+        let mut builder = match options.chunking {
+            Some(chunking) => Builder::chunked(options.caps, options.slice, chunking)?,
+            None => Builder::new(options.caps, options.slice),
+        };
         for (id, path, stored) in inputs {
             let mut data = Vec::new();
             s2core::open_input(&path, stored)
@@ -116,7 +127,22 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
         stats.peak_scratch,
         times(stats.peak_scratch)
     );
+    if let Some(units) = Segment::open(Path::new(segment))?.units() {
+        print_units(&units);
+    }
     Ok(())
+}
+
+/// How much of the input repeats is what chunk-level storage would save.
+fn print_units(units: &s2core::Units) {
+    let Chunking { min, avg, max, window, .. } = units.chunking;
+    println!("units\t{}\tchunks of {min}..{max} bytes, about {avg}\twindow {window}", units.count);
+    println!(
+        "input bytes\t{}\tin distinct chunks {}\t{:.2}x",
+        units.input_bytes,
+        units.unique_bytes,
+        units.input_bytes as f64 / units.unique_bytes.max(1) as f64
+    );
 }
 
 fn compact(output: &str, inputs: &[&str], scratch: Option<&str>) -> Result<()> {
@@ -139,6 +165,9 @@ fn info(segment: &Segment) -> Result<()> {
         println!("partitions\t{slice}");
     }
     println!("files\t{}", segment.file_count());
+    if let Some(units) = segment.units() {
+        print_units(&units);
+    }
     println!("bytes\t{}", segment.byte_len());
     let len = |id: usize| segment.sections()[id].map_or(0, |section| section.len);
     for kind in Kind::ALL {
@@ -150,6 +179,9 @@ fn info(segment: &Segment) -> Result<()> {
         if let Some(section) = section {
             println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
         }
+    }
+    if let Some(section) = segment.units().map(|units| units.section) {
+        println!("units\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
     }
     Ok(())
 }

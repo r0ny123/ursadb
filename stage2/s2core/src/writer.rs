@@ -2,9 +2,9 @@
 
 use crate::codec::{put_list, Ef};
 use crate::{
-    beside, header_len, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL, CAP_SIZE,
-    CAP_SLICE, MAGIC, PARTITION_BITS, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE,
-    SECTION_TABLE_AT, VERSION,
+    beside, header_len, Error, Kind, Result, Slice, UnitTable, BLOCK_BITS, BLOCK_GRAMS, CAP_ALL,
+    CAP_SIZE, CAP_SLICE, CAP_UNITS, MAGIC, PARTITION_BITS, SECTION_ENTRY_LEN, SECTION_FILE_IDS,
+    SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -231,11 +231,11 @@ impl Directory {
     }
 }
 
-/// Posting lists hold strictly ascending ids of files of the segment, at least one.
-fn check_ids(ids: &[u32], files: u64) -> Result<()> {
+/// Posting lists hold strictly ascending ids of the segment's files or units, at least one.
+fn check_ids(ids: &[u32], universe: u64) -> Result<()> {
     let ascending = ids.windows(2).all(|pair| pair[0] < pair[1]);
-    if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= files) {
-        return Err(Error::Invalid("file ids empty, out of range or not ascending"));
+    if !ascending || ids.last().is_none_or(|&id| u64::from(id) >= universe) {
+        return Err(Error::Invalid("ids empty, out of range or not ascending"));
     }
     Ok(())
 }
@@ -287,7 +287,7 @@ pub(crate) struct Partition {
 }
 
 impl Partition {
-    /// Starts a partition of a segment of `files` files.
+    /// Starts a partition of a segment whose lists hold ids below `files`.
     pub(crate) fn new(files: u64) -> Self {
         Self {
             files,
@@ -424,6 +424,8 @@ pub struct SegmentWriter {
     caps: u32,
     slice: Option<Slice>,
     files: u64,
+    /// The unit count of a chunked segment.
+    units: Option<u32>,
     /// The finished sections, by section id.
     spans: Vec<(usize, Span)>,
     kind: Kind,
@@ -496,6 +498,7 @@ impl SegmentWriter {
             caps,
             slice,
             files: u64::from(file_count),
+            units: None,
             spans: Vec::new(),
             kind: Kind::G4,
             last_gram: None,
@@ -509,31 +512,54 @@ impl SegmentWriter {
     }
 
     fn section_count(&self) -> usize {
-        // File ids, the size column, the slice, and postings plus directory per gram kind.
+        // File ids, the size column, the slice, the units, and postings plus
+        // directory per gram kind.
         1 + (self.caps & CAP_SIZE).count_ones() as usize
             + usize::from(self.slice.is_some())
+            + usize::from(self.units.is_some())
             + 2 * (self.caps & !CAP_SIZE).count_ones() as usize
     }
 
-    /// Adds the posting list of `gram`: non-empty, strictly ascending file ids.
+    /// Makes this a chunked segment of `units` units: the g4 and w4 lists
+    /// pushed then hold unit ids, and [`finish_chunked`](Self::finish_chunked) takes the
+    /// files of each unit. Only before the first push.
+    pub fn chunked(mut self, units: u32) -> Result<Self> {
+        if self.units.is_some() || self.out.pos != header_len(self.section_count()) as u64 {
+            return Err(Error::Invalid("a writer turns chunked once, before the first list"));
+        }
+        self.units = Some(units);
+        // Room for one more section in the header.
+        self.out.write(&[0; SECTION_ENTRY_LEN])?;
+        self.out.end_section();
+        Ok(self)
+    }
+
+    /// What the ids in the lists of `kind` are below.
+    fn universe(&self, kind: Kind) -> u64 {
+        self.units.filter(|_| kind.lists_units()).map_or(self.files, u64::from)
+    }
+
+    /// Adds the posting list of `gram`: non-empty, strictly ascending ids of
+    /// files, or of units where a chunked segment lists those.
     pub fn push(&mut self, kind: Kind, gram: u32, ids: &[u32]) -> Result<()> {
-        check_ids(ids, self.files)?;
+        check_ids(ids, self.universe(kind))?;
         self.begin(kind, gram)?;
         self.directory.add(gram, self.out.offset(), &mut self.spool)?;
         self.encoded.clear();
-        put_list(&mut self.encoded, ids, self.files);
+        let universe = self.universe(kind);
+        put_list(&mut self.encoded, ids, universe);
         self.out.write(&self.encoded)
     }
 
     /// Adds a partition's lists of grams of `kind`, after those pushed
-    /// before. It must have been made for this writer's file count, and no
+    /// before. It must have been made for this writer's id count, and no
     /// list of the partition may be pushed by [`push`](Self::push).
     pub(crate) fn push_partition(&mut self, kind: Kind, partition: &mut Partition) -> Result<()> {
         if partition.lists.is_empty() {
             return Ok(());
         }
         let (first, last) = (partition.first_gram, partition.last_gram);
-        if partition.files != self.files || kind.partition(first) != kind.partition(last) {
+        if partition.files != self.universe(kind) || kind.partition(first) != kind.partition(last) {
             return Err(Error::Invalid("partition of another segment"));
         }
         // Its blocks are whole only if nothing else of the partition came before.
@@ -603,6 +629,7 @@ impl SegmentWriter {
         words.extend(self.out.sync()?);
         words.extend(self.spool.sync()?);
         words.extend([u64::from(self.caps), self.files, self.kind as u64]);
+        words.push(self.units.map_or(0, |units| u64::from(units) + 1));
         words.extend(self.slice.map_or([0; 3], |slice| slice.words().map(u64::from)));
         words.push(self.last_gram.map_or(0, |gram| u64::from(gram) + 1));
         words.push(self.spans.len() as u64);
@@ -641,8 +668,9 @@ impl SegmentWriter {
         let [tmp, spool_path] = part_paths(dir);
         let out = Sink::reopen(&tmp, words.take()?)?;
         let spool = Sink::reopen(&spool_path, words.take()?)?;
-        let [caps, files, kind, start, end, step, last_gram] = words.take()?;
-        if caps & !u64::from(CAP_ALL) != 0 || files > u64::from(u32::MAX) {
+        let [caps, files, kind, units, start, end, step, last_gram] = words.take()?;
+        let limit = u64::from(u32::MAX);
+        if caps & !u64::from(CAP_ALL) != 0 || files > limit || units > limit + 1 {
             return Err(Error::Invalid("checkpoint of another kind of segment"));
         }
         let slice = match end {
@@ -684,6 +712,7 @@ impl SegmentWriter {
             caps: caps as u32,
             slice,
             files,
+            units: units.checked_sub(1).map(|units| units as u32),
             spans,
             kind: *Kind::ALL.get(kind as usize).ok_or(Error::Invalid("checkpoint kind"))?,
             last_gram: last_gram.checked_sub(1).map(|gram| gram as u32),
@@ -695,7 +724,30 @@ impl SegmentWriter {
     /// Writes the file table and publishes the segment. `files` must yield
     /// exactly the `file_count` given to [`create`](Self::create), in file-id
     /// order.
-    pub fn finish(mut self, files: impl IntoIterator<Item = FileEntry>) -> Result<()> {
+    pub fn finish(self, files: impl IntoIterator<Item = FileEntry>) -> Result<()> {
+        self.finish_with(files, None)
+    }
+
+    /// [`finish`](Self::finish) for a [`chunked`](Self::chunked) segment,
+    /// with the files of each of its units.
+    pub fn finish_chunked(
+        self,
+        files: impl IntoIterator<Item = FileEntry>,
+        units: &UnitTable,
+    ) -> Result<()> {
+        self.finish_with(files, Some(units))
+    }
+
+    fn finish_with(
+        mut self,
+        files: impl IntoIterator<Item = FileEntry>,
+        units: Option<&UnitTable>,
+    ) -> Result<()> {
+        if units.map(UnitTable::unit_count) != self.units
+            || units.is_some_and(|units| !units.files_below(self.files))
+        {
+            return Err(Error::Invalid("unit table differs from the unit and file counts"));
+        }
         for kind in Kind::ALL {
             if kind >= self.kind {
                 self.kind = kind;
@@ -738,6 +790,11 @@ impl SegmentWriter {
                 self.out.write(&word.to_le_bytes())?;
             }
             self.spans.push((SECTION_SLICE, self.out.end_section()));
+        }
+        if let Some(units) = units {
+            caps |= CAP_UNITS;
+            units.write(|bytes| self.out.write(bytes))?;
+            self.spans.push((SECTION_UNITS, self.out.end_section()));
         }
         self.out.file.write_all(&MAGIC)?;
         self.out.file.flush()?;
