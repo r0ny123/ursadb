@@ -1,0 +1,164 @@
+# s2 command line
+
+This page lists every `s2` subcommand, its arguments and options, and what it prints.
+
+```text
+s2 build SEGMENT MANIFEST [OPTION...]
+s2 compact SEGMENT INPUT... [--scratch DIR]
+s2 info SEGMENT
+s2 verify SEGMENT
+s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
+s2 select [--deadline-ms MS] IR_JSON SEGMENT...
+s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
+s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+```
+
+## Conventions
+
+- On success `s2` exits with status 0. On any error it prints `s2: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
+- There is no `--help` or `--version` option. `s2` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1.
+- `build` and `compact` take their options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
+- `select`, `dump-rules` and `bench` take their options before the first path. An option after a path is read as a path, which fails with `s2: No such file or directory (os error 2)`.
+- An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
+- Output is tab-separated text, except `dump-rules`, which prints JSON Lines.
+
+## s2 build
+
+```text
+s2 build SEGMENT MANIFEST [OPTION...]
+```
+
+Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. See [Build and update an index](../how-to/build-an-index.md).
+
+`MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, or `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `s2: manifest line without a tab`.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--partitions A..B[/STEP]` | all | Index only partitions `A`, `A+STEP`, ... below `B` of the 4096 gram partitions. Makes a partial segment, for measurement only. |
+| `--workers N` | one per core, at most 8 | Scanning and merging threads. |
+| `--run-mib N` | 128 | MiB of pairs a worker sorts at once. Peak memory can reach about twice this on skewed input. |
+| `--fan-in N` | 256 | Runs merged at once, at least 2. A resumed build must use the value it started with. |
+| `--scratch DIR` | the directory of `SEGMENT` | Where the build makes its working directory, `s2-build-NAME`. Created if missing. Must be on the filesystem of `SEGMENT`. |
+| `--chunk-bytes N` | off | Index content-defined chunks of about `N` bytes, each distinct one once, so that a query can ask for grams within 256 bytes of one another. `N` is at least 1020. See [chunked segments](../how-to/chunked-segments.md). |
+| `--reference` | off | Use the single-threaded in-memory reference builder. It does not resume and prints nothing. |
+
+Output, unless `--reference`:
+
+| Line | Meaning |
+| --- | --- |
+| `files` | Files in the manifest. |
+| `segment bytes` | Size of the finished segment. |
+| `written bytes` | All bytes the build wrote, as a multiple of the segment, then split into runs spilled by workers (and the file table), runs written by merge passes, and the output. The output counts directories and the size column twice: they are spooled first and copied into place. |
+| `peak scratch bytes` | Most disk in use at once, the unpublished segment included, and as a multiple of the segment. |
+| `units` | Chunked builds only: unit count, chunk lengths and window. |
+| `input bytes` | Chunked builds only: bytes of all files, bytes of the distinct chunks, and their ratio. |
+
+## s2 compact
+
+```text
+s2 compact SEGMENT INPUT... [--scratch DIR]
+```
+
+Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions and must not be chunked. They are taken as they are; `s2 verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--scratch DIR` | the directory of `SEGMENT` | An existing directory on the filesystem of `SEGMENT` to work in. |
+
+Output: `files`, the number of files in the result, and `segment bytes`, its size.
+
+## s2 info
+
+```text
+s2 info SEGMENT
+```
+
+Opens the segment, checks its header, and prints, one per line:
+
+| Line | Meaning |
+| --- | --- |
+| `version` | Format major version: 1. |
+| `capabilities` | Gram kinds indexed (`g4`, `w4`, `g3`) and `size` if the segment has a size column. |
+| `partitions` | Partial segments only: the slice, as `START..END/STEP`. |
+| `files` | Number of files. |
+| `units`, `input bytes` | Chunked segments only, as printed by `s2 build`. |
+| `bytes` | Size of the segment file. |
+| `g4`, `w4`, `g3` | Bytes of that kind's postings and directory sections. |
+| `section` table | For each section: name, offset, length in bytes and CRC32C, in hex. The units section of a chunked segment is listed last as `units`. |
+
+## s2 verify
+
+```text
+s2 verify SEGMENT
+```
+
+Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../how-to/verify-a-segment.md).
+
+## s2 dump-postings
+
+```text
+s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
+```
+
+Prints the posting list of the gram `GRAM_HEX`, or of every gram of that kind in ascending order. Each line is the gram key as 8 hex digits, a tab, and the ids separated by spaces. The ids are the segment's own file ids, from 0 in manifest order, not catalog ids. In a chunked segment, g4 and w4 lists hold unit ids. A gram with no list prints nothing. `KIND` is `g4`, `w4` or `g3`; a g3 key is 3 bytes, so ask for `7f454c`, not `7f454c46`.
+
+```sh
+s2 dump-postings bin.s2seg g4 7f454c46 | cut -c1-60
+```
+
+```text
+7f454c46	1 2 3 7 8 9 10 11 12 13 14 15 17 18 27 28 29 30 31
+```
+
+## s2 select
+
+```text
+s2 select [--deadline-ms MS] IR_JSON SEGMENT...
+```
+
+Evaluates the query in the file `IR_JSON` (see [Query IR](query.md)) over the segments and prints:
+
+```text
+complete	true
+ID
+ID
+...
+```
+
+The first line is `complete`, a tab, and `true`, or `false` if the deadline ran out first, in which case the ids may be missing matches. Then the candidate catalog ids, sorted, each once, one per line.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--deadline-ms MS` | none | Stop after `MS` milliseconds. |
+
+## s2 dump-rules
+
+```text
+s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
+```
+
+`RULES_JSONL` has one JSON object per line, `{"rule": ANY, "ir": IR}`; blank lines are skipped. For each line, prints `{"ids": [...], "rule": ANY}`, with the candidate catalog ids of `IR` and `rule` copied unchanged.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--deadline-ms MS` | none | Deadline for each rule. A rule that runs out of time stops the command with `s2: rule ... exceeded deadline`. |
+
+## s2 bench
+
+```text
+s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+```
+
+Runs every rule of `RULES_JSONL` (same format as `dump-rules`) `--warmup` times untimed, then `--iters` times timed, and prints one line:
+
+```text
+rules=2	iters=10	samples=20	p50_ms=0.003	p95_ms=0.016	p99_ms=0.016	max_ms=0.018	incomplete=0
+```
+
+`samples` is rules times iterations. The percentiles are over all samples, in milliseconds. `incomplete` counts samples that hit the deadline.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--warmup N` | 1 | Untimed rounds over all rules. |
+| `--iters N` | 10 | Timed rounds over all rules, at least 1. |
+| `--deadline-ms MS` | none | Deadline for each query. |
