@@ -91,8 +91,10 @@ fn parallel_build_equals_reference() {
         assert_eq!(stats.merged > 0, fan_in < 100, "{name}: merge passes");
         assert!(stats.spilled > 0 && stats.output > stats.segment, "{name}");
         assert!(stats.peak_scratch >= stats.segment, "{name}");
-        let again = build(&segment, &scratch, &inputs, &options);
-        assert!(again.is_err(), "{name}: segments are never replaced");
+        // Run again, the build finds its segment done and writes nothing.
+        let again = build(&segment, &scratch, &inputs, &options).unwrap();
+        assert_eq!((again.segment, again.spilled + again.output), (stats.segment, 0), "{name}");
+        assert!(std::fs::read(&segment).unwrap() == built, "{name}");
         std::fs::remove_file(segment).unwrap();
     }
 }
@@ -305,6 +307,90 @@ fn restart_after_publishing_checks_the_segment() {
         assert!(!scratch.exists());
         std::fs::remove_file(&segment).unwrap();
     }
+}
+
+/// A published segment with a damaged postings byte is not taken for the
+/// build's own, though its file table is right and no scratch directory is left.
+#[test]
+fn damaged_published_segment_is_refused_without_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = corpus(&mut Rng(0x0dd5_eed5_0dd5_eed5));
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let options = BuildOptions { workers: 2, caps: CAP_ALL, ..Default::default() };
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    assert!(!dir.path().join("s2-build-segment").exists());
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+
+    let reader = Segment::open(&segment).unwrap();
+    let section = reader.sections()[0].unwrap();
+    drop(reader);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[section.offset] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+    let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+        panic!("a damaged segment was taken for the build's own");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+/// A build stopped while deleting its scratch directory, after publishing,
+/// takes the segment up again at every step of the way.
+#[test]
+fn half_deleted_scratch_is_finished_by_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = corpus(&mut Rng(0x5eed_9a7e));
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let scratch = dir.path().join("s2-build-segment");
+    let options = BuildOptions { workers: 2, caps: CAP_G4, ..Default::default() };
+    let expected = reference(dir.path(), &files, CAP_G4, None);
+    // All but the manifest and the file table, all but the manifest, an
+    // empty directory, none.
+    for kept in [&["manifest", "files"][..], &["manifest"], &[], &["gone"]] {
+        // A trailing slash leaves the finished segment in the scratch.
+        let blocked = dir.path().join("segment/");
+        assert!(matches!(build(&blocked, dir.path(), &inputs, &options), Err(Error::Io(_))));
+        std::fs::hard_link(scratch.join("segment.part"), &segment).unwrap();
+        for entry in std::fs::read_dir(&scratch).unwrap() {
+            let entry = entry.unwrap();
+            if !kept.iter().any(|name| entry.file_name() == *name) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        if kept == ["gone"] {
+            std::fs::remove_dir(&scratch).unwrap();
+        }
+        build(&segment, dir.path(), &inputs, &options).unwrap();
+        assert!(std::fs::read(&segment).unwrap() == expected, "{kept:?}");
+        assert!(!scratch.exists(), "{kept:?}");
+
+        // Another segment with the same catalog ids is refused once the
+        // inputs are read again.
+        let mut other = Builder::new(CAP_G4, None);
+        for (i, data) in files.iter().rev().enumerate() {
+            other.add(1000 + i as u64, data).unwrap();
+        }
+        std::fs::remove_file(&segment).unwrap();
+        other.finish(&segment).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+            panic!("a foreign segment was taken for the build's own");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(&scratch).unwrap();
+        std::fs::remove_file(&segment).unwrap();
+    }
+
+    // A directory by that name that holds something else is kept.
+    build(&segment, dir.path(), &inputs, &options).unwrap();
+    std::fs::create_dir(&scratch).unwrap();
+    std::fs::write(scratch.join("notes"), "keep me").unwrap();
+    let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+        panic!("a directory holding something else was taken");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(scratch.join("notes")).unwrap(), b"keep me");
 }
 
 /// A directory that is not the build's own is never emptied or removed.

@@ -145,6 +145,80 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File> {
     }
 }
 
+/// Deletes the scratch directory of a build that published its segment.
+/// The manifest goes last and the file table just before it, so that a
+/// build stopped on the way can still tell the segment for its own: by the
+/// table, or by reading the inputs again once it is gone. What has
+/// vanished already counts as removed.
+fn remove_scratch(dir: &Path) -> io::Result<()> {
+    let done = |result: io::Result<()>| match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != "manifest" && entry.file_name() != "files" {
+            done(fs::remove_file(entry.path()))?;
+        }
+    }
+    done(fs::remove_file(dir.join("files")))?;
+    // The manifest must not go before the rest has.
+    sync_dir(dir)?;
+    done(fs::remove_file(dir.join("manifest")))?;
+    done(fs::remove_dir(dir))?;
+    sync_dir(beside(dir))
+}
+
+/// Whether `found` is the segment a build of `inputs` writes, as `table` or,
+/// without it, the inputs read again say: the same files and an intact
+/// segment, not necessarily the same bytes. Only a segment with their
+/// capabilities, slice, chunking and catalog ids is worth reading them for.
+/// An input that cannot be read is an error. (Segment::open has refused any
+/// other format version already.)
+fn ours(
+    found: &Segment,
+    inputs: &[(u64, PathBuf, bool)],
+    options: &BuildOptions,
+    table: Option<&[u8]>,
+) -> io::Result<bool> {
+    let BuildOptions { caps, slice, chunking, .. } = *options;
+    let catalog_ids = (0..found.file_count()).map(|id| found.file_id(id).map(|(id, _)| id).ok());
+    if found.units().map(|units| units.chunking) != chunking
+        || found.capabilities() & CAP_ALL != caps
+        || found.slice() != slice
+        || !catalog_ids.eq(inputs.iter().map(|input| Some(input.0)))
+    {
+        return Ok(false);
+    }
+    let table = match table {
+        Some(table) => table.to_vec(),
+        None => read_table(inputs)?,
+    };
+    Ok(holds(found, caps, slice, entries(inputs, &table)) && found.verify().is_ok())
+}
+
+/// The file table of `inputs`, read again from them.
+fn read_table(inputs: &[(u64, PathBuf, bool)]) -> io::Result<Vec<u8>> {
+    let mut table = Vec::with_capacity(ENTRY_LEN * inputs.len());
+    let mut buffer = vec![0; CHUNK];
+    for (_, path, stored) in inputs {
+        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let mut file = crate::open_input(path, *stored).map_err(named)?;
+        let (mut hasher, mut size) = (Sha256::new(), 0u64);
+        loop {
+            let read = file.read(&mut buffer).map_err(named)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            size += read as u64;
+        }
+        table.extend_from_slice(&size.to_le_bytes());
+        table.extend_from_slice(&hasher.finalize());
+    }
+    Ok(table)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = File::create(&tmp)?;
@@ -1336,10 +1410,12 @@ fn entries<'a>(
 /// again with the same segment path, unchanged inputs, capabilities, slice
 /// and fan-in carries on from what that directory holds. The segment appears
 /// at its path only when it is complete, and the directory is removed
-/// afterwards; nothing else in `scratch` is touched. A segment found at its
-/// path beside that directory counts as published by the interrupted build
+/// afterwards, its manifest last; nothing else in `scratch` is touched. A
+/// segment found at its path counts as published by an interrupted build
 /// if it has the capabilities, the slice and, row for row, the files the
-/// build recorded; any other is refused and the directory is kept.
+/// build recorded in that directory, or, where the directory is empty or
+/// gone, the files read again; then the call only tidies up. Any other
+/// segment is refused and the directory is kept.
 pub fn build(
     segment: &Path,
     scratch: &Path,
@@ -1359,12 +1435,38 @@ pub fn build(
     let mut dir = OsString::from("s2-build-");
     dir.push(name);
     let dir = scratch.join(dir);
-    // A segment that is there without our scratch directory is someone
-    // else's; with it, we may have published and been interrupted before
-    // tidying up, which is checked below.
+    // A segment that is there may be ours, published by a build that was
+    // stopped before, while or after tidying up; tidying up leaves the
+    // manifest to the end, and then an empty directory. With the manifest,
+    // that is checked below.
     let published = entry_exists(segment)?;
     if published && !dir.join("manifest").try_exists()? {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        let emptied = match fs::read_dir(&dir) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        };
+        let found = Segment::open(segment).ok();
+        let same = match &found {
+            Some(found) if emptied => ours(found, inputs, options, None)?,
+            _ => false,
+        };
+        if !same {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        // Another rerun may be tidying up too: gone is as good as removed.
+        if entry_exists(&dir)? {
+            let tidy = || -> Result<()> {
+                let _lock = lock_dir(&dir)?;
+                fs::remove_dir(&dir)?;
+                Ok(sync_dir(beside(&dir))?)
+            };
+            match tidy() {
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        let segment = found.map_or(0, |found| found.byte_len() as u64);
+        return Ok(BuildStats { segment, spilled: 0, merged: 0, output: 0, peak_scratch: 0 });
     }
     // Sizes and modification times are in, so that a file changed while the
     // build was down is not mixed with what was read of it before.
@@ -1391,18 +1493,20 @@ pub fn build(
     }
     let mut scratch = Scratch::open(&dir, &fingerprint, table_len)?;
     let table_path = scratch.dir.join("files");
+    let had_table = table_path.try_exists()?;
     let table = OpenOptions::new().write(true).create(true).truncate(false).open(&table_path)?;
     table.set_len(table_len)?;
 
     if published {
         // Ours only if it holds what this build writes; the table is complete
-        // once a segment was published from it.
-        let table = fs::read(&table_path)?;
-        let ours = |found: Segment| {
-            found.units().map(|units| units.chunking) == *chunking
-                && holds(&found, *caps, *slice, entries(inputs, &table))
+        // once a segment was published from it, and read again if tidying up
+        // got as far as removing it.
+        let table = if had_table { Some(fs::read(&table_path)?) } else { None };
+        let same = match Segment::open(segment) {
+            Ok(found) => ours(&found, inputs, options, table.as_deref())?,
+            Err(_) => false,
         };
-        if !Segment::open(segment).is_ok_and(ours) {
+        if !same {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
         // The link may be newer than the last sync of its directory.
@@ -1444,7 +1548,8 @@ pub fn build(
     if !published {
         scratch.peak = scratch.peak.max(scratch.disk + output);
     }
-    fs::remove_dir_all(&scratch.dir)?;
+    // Still locked, so that no other build gets in while it goes.
+    remove_scratch(&scratch.dir)?;
     let Scratch { spilled, merged, peak, .. } = scratch;
     Ok(BuildStats { segment, spilled, merged, output, peak_scratch: peak })
 }
