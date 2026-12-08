@@ -246,6 +246,45 @@ fn spills_before_the_relative_file_id_wraps_and_resumes() {
     assert!(!scratch.exists());
 }
 
+/// A restart after the segment was linked into place but before the scratch
+/// directory was removed takes the segment only if it is the build's own.
+#[test]
+fn restart_after_publishing_checks_the_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = corpus(&mut Rng(0x0dd5_eed5_0dd5_eed5));
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    let scratch = dir.path().join("s2-build-segment");
+    // Without a size column, sizes must not count in the comparison.
+    for caps in [CAP_ALL, CAP_G4] {
+        let options = BuildOptions { workers: 2, caps, ..Default::default() };
+        // Block the publish link, so the finished segment stays in the scratch.
+        std::os::unix::fs::symlink("nowhere", &segment).unwrap();
+        assert!(matches!(build(&segment, dir.path(), &inputs, &options), Err(Error::Io(_))));
+        std::fs::remove_file(&segment).unwrap();
+
+        // Another segment of the same shape and size, with other catalog ids.
+        let mut other = Builder::new(caps, None);
+        for (i, data) in files.iter().enumerate() {
+            other.add(2000 + i as u64, data).unwrap();
+        }
+        other.finish(&segment).unwrap();
+        let Err(Error::Io(error)) = build(&segment, dir.path(), &inputs, &options) else {
+            panic!("a foreign segment was taken for the build's own");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(scratch.join("manifest").exists() && scratch.join("segment.part").exists());
+
+        // The build's own segment, linked as a publish interrupted right after.
+        std::fs::remove_file(&segment).unwrap();
+        std::fs::hard_link(scratch.join("segment.part"), &segment).unwrap();
+        build(&segment, dir.path(), &inputs, &options).unwrap();
+        assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, caps, None));
+        assert!(!scratch.exists());
+        std::fs::remove_file(&segment).unwrap();
+    }
+}
+
 /// A directory that is not the build's own is never emptied or removed.
 #[test]
 fn foreign_scratch_directory_is_refused() {
