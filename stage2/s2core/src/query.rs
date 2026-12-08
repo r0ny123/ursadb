@@ -32,10 +32,11 @@
 //! segment that is not chunked.
 
 use crate::grams::wide4;
-use crate::reader::Touched;
+use crate::reader::{self, Touched};
 use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::sync::atomic::{self, AtomicBool};
 use std::time::Instant;
 
 /// Inclusive file size ranges; a file matches if its size is in any of them.
@@ -192,23 +193,75 @@ pub fn select(
     query: &Query,
     deadline: Option<Instant>,
 ) -> Result<SelectResult> {
-    let deadline = Deadline(deadline);
-    let mut ids = Vec::new();
-    let mut touched = Touched::new();
-    let mut complete = true;
-    for segment in segments {
-        match select_segment(segment, query, deadline, &mut ids, &mut touched) {
-            Ok(()) => {}
-            Err(EvalError::TimedOut) => {
-                complete = false;
-                break;
+    let overlap = cfg!(target_os = "linux") && reader::recent_disk_reads();
+    select_with(segments, query, deadline, overlap)
+}
+
+/// [`select`], walking up to four groups of segments at once if `overlap`.
+/// Each group stops at the deadline by itself, so a timed out result holds a
+/// prefix of every group rather than of all segments.
+fn select_with(
+    segments: &[&Segment],
+    query: &Query,
+    deadline: Option<Instant>,
+    overlap: bool,
+) -> Result<SelectResult> {
+    let faulted = AtomicBool::new(false);
+    let evaluate = |group: &[&Segment]| {
+        let (result, group_faulted) =
+            reader::observe_reads(|| select_group(group, query, Deadline(deadline)));
+        faulted.fetch_or(group_faulted, atomic::Ordering::Relaxed);
+        result
+    };
+    let result = if overlap && segments.len() > 1 {
+        let width = segments.len().div_ceil(4);
+        let (first, rest) = segments.split_at(width);
+        std::thread::scope(|scope| -> Result<_> {
+            let mut workers = Vec::new();
+            for group in rest.chunks(width) {
+                let worker =
+                    std::thread::Builder::new().spawn_scoped(scope, move || evaluate(group));
+                workers.push((group, worker));
             }
-            Err(EvalError::Segment(err)) => return Err(err),
-        }
-    }
+            let (mut ids, mut touched, mut complete) = evaluate(first)?;
+            for (group, worker) in workers {
+                let (more_ids, more_pages, more_complete) = match worker {
+                    Ok(worker) => {
+                        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    }
+                    Err(_) => evaluate(group),
+                }?;
+                ids.extend(more_ids);
+                touched.extend(more_pages);
+                complete &= more_complete;
+            }
+            Ok((ids, touched, complete))
+        })
+    } else {
+        evaluate(segments)
+    };
+    reader::note_query(faulted.into_inner());
+    let (mut ids, touched, complete) = result?;
     ids.sort_unstable();
     ids.dedup();
     Ok(SelectResult { ids, complete, bytes_touched: touched.bytes() })
+}
+
+fn select_group(
+    segments: &[&Segment],
+    query: &Query,
+    deadline: Deadline,
+) -> Result<(Vec<u64>, Touched, bool)> {
+    let mut ids = Vec::new();
+    let mut touched = Touched::new();
+    for segment in segments {
+        match select_segment(segment, query, deadline, &mut ids, &mut touched) {
+            Ok(()) => {}
+            Err(EvalError::TimedOut) => return Ok((ids, touched, false)),
+            Err(EvalError::Segment(err)) => return Err(err),
+        }
+    }
+    Ok((ids, touched, true))
 }
 
 fn push_catalog_ids(
@@ -526,13 +579,28 @@ fn lookup_grams<'a>(
     deadline: Deadline,
     touched: &mut Touched,
 ) -> EvalResult<Option<Vec<(Kind, Postings<'a>)>>> {
-    let mut lists = Vec::with_capacity(grams.len());
+    // A missing gram rules out the conjunction without reading any posting tags.
+    let mut pending = Vec::new();
     for &(kind, gram) in grams {
         deadline.check()?;
-        let Some(list) = segment.postings_counted(kind, gram, touched)? else {
+        let Some(bytes) = segment.posting_bytes(kind, gram, touched)? else {
             return Ok(None);
         };
-        lists.push((kind, list));
+        pending.push((kind, bytes));
+    }
+    // Tags are parsed only once every entry resolved, so on a damaged segment a
+    // corrupt tag before a missing gram gives an empty match, not `Corrupt`.
+    // `verify` still finds it; valid segments give the same result either way.
+    if pending.len() > 1 && reader::recent_disk_reads() {
+        for &(_, bytes) in &pending {
+            deadline.check()?;
+            reader::prefetch(&bytes[..bytes.len().min(1)]);
+        }
+    }
+    let mut lists = Vec::with_capacity(pending.len());
+    for (kind, bytes) in pending {
+        deadline.check()?;
+        lists.push((kind, segment.parse_list(kind, bytes, touched)?));
     }
     lists.sort_unstable_by_key(|(_, list)| list.count());
     Ok(Some(lists))
@@ -826,6 +894,57 @@ fn union_lists(mut lists: Vec<Vec<u32>>, deadline: Deadline) -> EvalResult<Vec<u
             all.dedup();
             deadline.check()?;
             Ok(all)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Builder, CAP_ALL};
+    use std::time::Duration;
+
+    #[test]
+    fn overlapped_select_matches_serial_and_honours_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut paths = Vec::new();
+        for segment in 0..5u64 {
+            let mut builder = Builder::new(CAP_ALL, None);
+            for file in 0..40u64 {
+                let data: Vec<u8> = (0..60 + file * 3)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        b"abcdefg"[state as usize % 7]
+                    })
+                    .collect();
+                builder.add(segment * 1000 + file % 30, &data).unwrap();
+            }
+            let path = dir.path().join(segment.to_string());
+            builder.finish(&path).unwrap();
+            paths.push(path);
+        }
+        let opened: Vec<_> = paths.iter().map(|path| Segment::open(path).unwrap()).collect();
+        let segments: Vec<_> = opened.iter().collect();
+        let far = Some(Instant::now() + Duration::from_secs(3600));
+        for json in [
+            r#"{"lit":"61626364"}"#,
+            r#"{"and":[{"lit":"6162"},{"lit":"676665"}]}"#,
+            r#"{"or":[{"lit":"6767676767"},{"size":[[100,150]]}]}"#,
+            r#"{"min":2,"of":[{"lit":"616161"},{"lit":"626262"},{"lit":"636363"}]}"#,
+            r#"{"lit":"7a7a7a7a"}"#,
+        ] {
+            let query = Query::from_json(json).unwrap();
+            for deadline in [None, far] {
+                let serial = select_with(&segments, &query, deadline, false).unwrap();
+                let overlapped = select_with(&segments, &query, deadline, true).unwrap();
+                assert!(serial.complete && overlapped.complete, "{json}");
+                assert_eq!(serial, overlapped, "{json}");
+            }
+            let expired = select_with(&segments, &query, Some(Instant::now()), true).unwrap();
+            assert!(!expired.complete, "{json}");
         }
     }
 }
