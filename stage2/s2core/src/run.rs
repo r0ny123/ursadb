@@ -67,7 +67,8 @@ impl RunWriter {
     pub fn create(path: &Path, first_id: u32) -> io::Result<Self> {
         Ok(Self {
             file: BufWriter::with_capacity(1 << 20, File::create(path)?),
-            zstd: Compressor::new(1)?,
+            // Fast compression for runs that will only be read during the build.
+            zstd: Compressor::new(-8)?,
             first_id,
             key: END,
             last_gram: 0,
@@ -119,8 +120,14 @@ impl RunWriter {
     #[inline]
     pub fn push_one(&mut self, kind: Kind, gram: u32, id: u32) -> io::Result<()> {
         let delta = self.enter_gram(kind, gram)?;
-        put_vlq(&mut self.raw, delta << 1);
-        put_vlq(&mut self.raw, u64::from(id - self.first_id));
+        let delta = delta << 1;
+        let id = u64::from(id - self.first_id);
+        if delta | id < 128 {
+            self.raw.extend_from_slice(&[delta as u8, id as u8]);
+        } else {
+            put_vlq(&mut self.raw, delta);
+            put_vlq(&mut self.raw, id);
+        }
         self.maybe_flush()
     }
 

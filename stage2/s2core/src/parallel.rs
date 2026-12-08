@@ -30,11 +30,14 @@
 //! from there. Once the final merge has passed a partition it frees the
 //! space that partition took up in the runs.
 
+mod radix;
+
+use self::radix::radix_sort;
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
     beside, grams, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
-    PARTITIONS, SECTION_SIZES,
+    PARTITIONS, PARTITION_BITS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -95,7 +98,8 @@ const CHECKPOINT_BYTES: u64 = 16 << 20;
 const ENTRY_LEN: usize = 40;
 /// Files are scanned this many bytes at a time.
 const CHUNK: usize = 4 << 20;
-const PAIR_BUCKET_BITS: u32 = 8;
+// A g4 or w4 pair stores the 20 gram bits below the partition and a 12-bit relative id.
+const RUN_FILE_LIMIT: u32 = 1 << PARTITION_BITS;
 
 struct Run {
     id: u64,
@@ -333,10 +337,11 @@ struct Worker<'a> {
     options: &'a BuildOptions,
     table: &'a File,
     shared: &'a Mutex<Shared<'a>>,
-    /// Pairs (`gram << 32 | file id`) bucketed by gram kind and prefix.
-    pairs: [Vec<Vec<u64>>; 3],
+    /// Gram suffix and run-relative file id, bucketed by gram kind and prefix.
+    pairs: [Vec<Vec<u32>>; 3],
     buffered: usize,
     found: [Vec<u32>; 3],
+    gram_scratch: Vec<u32>,
     data: Vec<u8>,
     first: u32,
     end: u32,
@@ -394,9 +399,13 @@ impl Worker<'_> {
                 self.end = id + 1;
             }
             // The input bound keeps runs coming, and so limits the work a
-            // crash can lose, when a slice keeps few grams.
+            // crash can lose, when a slice keeps few grams. Spill before the
+            // next file id would overflow the packed pairs.
             let run_bytes = self.options.run_bytes;
-            if self.buffered >= run_bytes || self.input / 8 >= run_bytes as u64 {
+            if self.buffered >= run_bytes
+                || self.input / 8 >= run_bytes as u64
+                || self.end - self.first >= RUN_FILE_LIMIT
+            {
                 self.spill()?;
             }
             if last {
@@ -438,8 +447,9 @@ impl Worker<'_> {
         for grams in found.iter_mut() {
             if grams.len() < 512 {
                 grams.sort_unstable();
-            } else {
-                radsort::sort(grams);
+            } else if radix_sort::<3, 2048>(grams, &mut self.gram_scratch, 0) {
+                self.gram_scratch.truncate(grams.len());
+                std::mem::swap(grams, &mut self.gram_scratch);
             }
             grams.dedup();
         }
@@ -448,8 +458,14 @@ impl Worker<'_> {
             // three bytes of the chunk have no corresponding g4.
             const _: () = assert!(Kind::G4.key_bits() - Kind::G3.key_bits() == 8);
             let [g4, _, g3] = found;
-            g3.extend(g4.iter().map(|gram| gram >> 8));
-            g3.dedup();
+            let mut last = u32::MAX;
+            for &gram in g4.iter() {
+                let prefix = gram >> 8;
+                if prefix != last {
+                    g3.push(prefix);
+                    last = prefix;
+                }
+            }
             if let Some(&[a, b, c]) = data.last_chunk::<3>() {
                 let gram = u32::from_be_bytes([0, a, b, c]);
                 if self.wanted[key_of(Kind::G3, gram) as usize] {
@@ -460,12 +476,16 @@ impl Worker<'_> {
             }
         }
         for ((kind, buckets), grams) in Kind::ALL.into_iter().zip(&mut self.pairs).zip(found) {
-            let bucket = |gram| (gram >> (kind.key_bits() - PAIR_BUCKET_BITS)) as usize;
+            let suffix_bits = kind.key_bits() - PARTITION_BITS;
+            let id_bits = u32::BITS - suffix_bits;
+            let bucket = |gram| kind.partition(gram) as usize;
+            let relative = id - self.first;
+            debug_assert!(relative < RUN_FILE_LIMIT, "file id would overflow the packed pair");
             for group in grams.chunk_by(|&a, &b| bucket(a) == bucket(b)) {
                 buckets[bucket(group[0])]
-                    .extend(group.iter().map(|&gram| u64::from(gram) << 32 | u64::from(id)));
+                    .extend(group.iter().map(|&gram| gram << id_bits | relative));
             }
-            self.buffered += 8 * grams.len();
+            self.buffered += std::mem::size_of::<u32>() * grams.len();
             grams.clear();
         }
     }
@@ -483,21 +503,28 @@ impl Worker<'_> {
         let mut run = RunWriter::create(&tmp, self.first)?;
         let mut ids = Vec::new();
         for (kind, buckets) in Kind::ALL.into_iter().zip(&mut self.pairs) {
-            for pairs in buckets {
+            let suffix_bits = kind.key_bits() - PARTITION_BITS;
+            let id_bits = u32::BITS - suffix_bits;
+            let mask = (1 << id_bits) - 1;
+            for (prefix, pairs) in buckets.iter_mut().enumerate() {
                 let mut pairs = std::mem::take(pairs);
                 // Pairs arrive in file order. Stable sorting by gram preserves it.
-                if pairs.len() < 512 {
+                let in_scratch = if pairs.len() < 512 {
                     pairs.sort_unstable();
+                    false
+                } else if kind == Kind::G3 && pairs.len() >= 4096 {
+                    radix_sort::<1, 4096>(&mut pairs, &mut self.gram_scratch, id_bits)
                 } else {
-                    radsort::sort_by_key(&mut pairs, |pair| (pair >> 32) as u32);
-                }
-                for list in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
-                    let gram = (list[0] >> 32) as u32;
+                    radix_sort::<2, 1024>(&mut pairs, &mut self.gram_scratch, id_bits)
+                };
+                let sorted = if in_scratch { &self.gram_scratch[..pairs.len()] } else { &pairs };
+                for list in sorted.chunk_by(|a, b| a >> id_bits == b >> id_bits) {
+                    let gram = (prefix as u32) << suffix_bits | (list[0] >> id_bits);
                     if list.len() == 1 {
-                        run.push_one(kind, gram, list[0] as u32)?;
+                        run.push_one(kind, gram, self.first + (list[0] & mask))?;
                     } else {
                         ids.clear();
-                        ids.extend(list.iter().map(|&pair| pair as u32));
+                        ids.extend(list.iter().map(|&pair| self.first + (pair & mask)));
                         ids.dedup();
                         run.push(kind, gram, &ids)?;
                     }
@@ -535,7 +562,7 @@ fn shingle(
     let shared = &Mutex::new(Shared { scratch, spans });
     std::thread::scope(|scope| {
         let work = || {
-            let pairs = std::array::from_fn(|_| vec![Vec::new(); 1 << PAIR_BUCKET_BITS]);
+            let pairs = std::array::from_fn(|_| vec![Vec::new(); PARTITIONS]);
             let (buffered, found, data, first, end, input) = Default::default();
             let mut worker = Worker {
                 inputs,
@@ -546,6 +573,7 @@ fn shingle(
                 pairs,
                 buffered,
                 found,
+                gram_scratch: Vec::new(),
                 data,
                 first,
                 end,
@@ -573,6 +601,8 @@ fn keys(options: &BuildOptions) -> impl Iterator<Item = (Kind, u32)> + '_ {
     })
 }
 
+const TRIGRAM_MERGE_WORDS: usize = 4;
+
 /// Reads several runs, in file order, as one.
 struct Merger {
     readers: Vec<RunReader>,
@@ -582,6 +612,7 @@ struct Merger {
     tree: Vec<u64>,
     winners: Vec<u64>,
     ids: Vec<u32>,
+    pending: Vec<[u64; TRIGRAM_MERGE_WORDS]>,
 }
 
 impl Merger {
@@ -595,7 +626,63 @@ impl Merger {
             tree: Vec::new(),
             winners: Vec::new(),
             ids: Vec::new(),
+            pending: Vec::new(),
         })
+    }
+
+    /// A g3 partition has only 4096 possible grams. Track the next gram of
+    /// each run in a bitmap and visit equal grams in run order.
+    fn trigram_partition(
+        &mut self,
+        key: u32,
+        mut sink: impl FnMut(u32, &[u32]) -> Result<()>,
+    ) -> Result<()> {
+        const SUFFIX_BITS: u32 = Kind::G3.key_bits() - PARTITION_BITS;
+        const GRAMS_PER_PARTITION: usize = 1 << SUFFIX_BITS;
+        let first = (key & (PARTITIONS as u32 - 1)) << SUFFIX_BITS;
+        self.pending.resize(GRAMS_PER_PARTITION, [0; TRIGRAM_MERGE_WORDS]);
+        let enqueue = |pending: &mut [[u64; TRIGRAM_MERGE_WORDS]], gram: u32, slot: usize| {
+            let row = gram
+                .checked_sub(first)
+                .and_then(|at| pending.get_mut(at as usize))
+                .ok_or(Error::Invalid("gram outside its run partition"))?;
+            row[slot / 64] |= 1 << (slot % 64);
+            Ok::<(), Error>(())
+        };
+        for (slot, &entry) in self.winners.iter().take(self.active.len()).enumerate() {
+            enqueue(&mut self.pending, (entry >> 32) as u32, slot)?;
+        }
+        let words = self.active.len().div_ceil(64);
+        for at in 0..GRAMS_PER_PARTITION {
+            let gram = first + at as u32;
+            self.ids.clear();
+            for word in 0..words {
+                let mut pending = std::mem::take(&mut self.pending[at][word]);
+                while pending != 0 {
+                    let slot = word * 64 + pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let reader = &mut self.readers[self.active[slot]];
+                    let had = self.ids.len();
+                    reader.ids(&mut self.unpack, &mut self.ids)?;
+                    if had > 0 && self.ids[had] <= self.ids[had - 1] {
+                        if self.ids[had] < self.ids[had - 1] {
+                            return Err(Error::Invalid("runs overlap"));
+                        }
+                        self.ids.remove(had);
+                    }
+                    if let Some(next) = reader.next_gram(&mut self.unpack)? {
+                        if next <= gram {
+                            return Err(Error::Invalid("grams out of order in run"));
+                        }
+                        enqueue(&mut self.pending, next, slot)?;
+                    }
+                }
+            }
+            if !self.ids.is_empty() {
+                sink(gram, &self.ids)?;
+            }
+        }
+        Ok(())
     }
 
     /// Passes every gram of one partition to `sink` with its whole posting list.
@@ -644,6 +731,10 @@ impl Merger {
                 };
                 gram = next;
             }
+        }
+        // Small merges cost less than walking every trigram in the partition.
+        if key >> PARTITION_BITS == Kind::G3 as u32 && (8..=64 * TRIGRAM_MERGE_WORDS).contains(&k) {
+            return self.trigram_partition(key, sink);
         }
         let k_pow2 = k.next_power_of_two();
         self.tree.resize(k_pow2, u64::MAX);
