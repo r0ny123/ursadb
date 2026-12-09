@@ -242,6 +242,9 @@ pub(crate) struct PostingCursor {
     prev: u64,
 }
 
+/// Most ids that are looked up in a list one at a time rather than decoding it.
+const PROBE_MAX_IDS: usize = 32;
+
 pub(crate) struct PostingRange<'a> {
     pub(crate) posting: Postings<'a>,
     start: PostingCursor,
@@ -251,6 +254,21 @@ pub(crate) struct PostingRange<'a> {
 impl PostingRange<'_> {
     pub(crate) fn count(&self) -> usize {
         self.count
+    }
+
+    /// Keeps of the ascending `ids` those in this list, without decoding it,
+    /// and returns true; returns false and leaves `ids` alone when decoding
+    /// is the cheaper way (a varint list, a slice, or `ids` not short).
+    /// Each id costs a scan of the list's high bits, a fraction of decoding it.
+    pub(crate) fn retain_in(&self, ids: &mut Vec<u32>, touched: &mut Touched) -> bool {
+        let posting = &self.posting;
+        if !posting.ef || self.count != posting.count || ids.len() > PROBE_MAX_IDS {
+            return false;
+        }
+        let ef = Ef::new(posting.count, posting.universe);
+        touched.add(&posting.body[ef.low_bytes..]);
+        ids.retain(|&id| ef.position(posting.body, posting.count, u64::from(id)).is_some());
+        true
     }
 
     pub(crate) fn decode(&self, ids: &mut Vec<u32>, touched: &mut Touched) -> Result<()> {
@@ -526,6 +544,26 @@ mod tests {
             }
         }
         assert!(codecs[0] > 0 && codecs[1] > 0);
+    }
+
+    #[test]
+    fn short_id_sets_are_probed_in_elias_fano_lists_only() {
+        let universe = 100_000u64;
+        let dense: Vec<u32> = (0..universe as u32).filter(|i| i % 3 != 1).collect();
+        let sparse = vec![5, 9, 70_000];
+        let wanted: Vec<u32> = (0..PROBE_MAX_IDS as u32).map(|i| i * 3001).collect();
+        for (list, probes) in [(&dense, true), (&sparse, false)] {
+            let mut bytes = Vec::new();
+            put_list(&mut bytes, list, universe);
+            let (postings, _) = Postings::parse(&bytes, universe).unwrap();
+            assert_eq!(postings.ef, probes);
+            let mut ids = wanted.clone();
+            let kept: Vec<u32> = wanted.iter().copied().filter(|id| list.contains(id)).collect();
+            assert_eq!(postings.whole().retain_in(&mut ids, &mut Touched::off()), probes);
+            assert_eq!(ids, if probes { kept } else { wanted.clone() });
+            let mut long = (0..=PROBE_MAX_IDS as u32).collect();
+            assert!(!postings.whole().retain_in(&mut long, &mut Touched::off()));
+        }
     }
 
     #[test]
