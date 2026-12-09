@@ -59,6 +59,6 @@ The node inside `near` may use only `lit`, `and` and `or`. 3-byte literals insid
 
 ## Limits
 
-- Chunked segments cannot be [compacted](compact-segments.md).
+- Chunked segments [compact](compact-segments.md) only with chunked segments of the same chunk lengths. A compacted chunked segment sets a new required format bit, so older `s2` and mquery builds refuse to open it.
 - The window is fixed at 256 bytes; only the chunk length can be chosen.
 - A resumed chunked build must use the same `--chunk-bytes`.
