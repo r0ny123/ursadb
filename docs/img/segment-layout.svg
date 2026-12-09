@@ -21,7 +21,7 @@
     .edge { stroke: #6d28d9; stroke-width: 2; fill: none; marker-end: url(#arrow); }
   </style>
 
-  <text x="40" y="26" class="label">one .s2seg file, in the order the writer puts it</text>
+  <text x="40" y="26" class="label">one .seg file, in the order the writer puts it</text>
 
   <!-- the file, top to bottom -->
   <rect class="box data" x="40" y="40" width="320" height="60"/>

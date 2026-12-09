@@ -7,10 +7,10 @@ name: Docker
 on:
   push:
     branches: [master, dev]
-    paths: [Dockerfile, .dockerignore, "stage2/**", .github/workflows/docker.yml]
+    paths: [Dockerfile, .dockerignore, "crates/**", "fuzz/**", "Cargo.*", "rust-toolchain.toml", .github/workflows/docker.yml]
   pull_request:
     branches: [master, dev]
-    paths: [Dockerfile, .dockerignore, "stage2/**", .github/workflows/docker.yml]
+    paths: [Dockerfile, .dockerignore, "crates/**", "fuzz/**", "Cargo.*", "rust-toolchain.toml", .github/workflows/docker.yml]
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:

@@ -1,36 +1,36 @@
-# s2 command line
+# ursadb command line
 
-This page lists every `s2` subcommand, its arguments and options, and what it prints.
+This page lists every `ursadb` subcommand, its arguments and options, and what it prints.
 
 ```text
-s2 build SEGMENT MANIFEST [OPTION...]
-s2 compact SEGMENT INPUT... [--workers N] [--scratch DIR]
-s2 info SEGMENT
-s2 verify SEGMENT
-s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
-s2 select [--deadline-ms MS] IR_JSON SEGMENT...
-s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
-s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
-s2 --help | --version
+ursadb build SEGMENT MANIFEST [OPTION...]
+ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
+ursadb info SEGMENT
+ursadb verify SEGMENT
+ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
+ursadb select [--deadline-ms MS] IR_JSON SEGMENT...
+ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb --help | --version
 ```
 
 ## Conventions
 
-- On success `s2` exits with status 0. On any error it prints `s2: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
-- `s2 --help` (or `-h`) prints the usage text and `s2 --version` (or `-V`) prints the tool and segment format versions, both with status 0. `s2` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
+- On success `ursadb` exits with status 0. On any error it prints `ursadb: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
+- `ursadb --help` (or `-h`) prints the usage text and `ursadb --version` (or `-V`) prints the tool and segment format versions, both with status 0. `ursadb` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
 - `build`, `compact`, `select`, `dump-rules` and `bench` take their options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
 - An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
 - Output is tab-separated text, except `dump-rules`, which prints JSON Lines.
 
-## s2 build
+## ursadb build
 
 ```text
-s2 build SEGMENT MANIFEST [OPTION...]
+ursadb build SEGMENT MANIFEST [OPTION...]
 ```
 
-Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `s2 verify`. See [Build and update an index](../how-to/build-an-index.md).
+Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `ursadb verify`. See [Build and update an index](../how-to/build-an-index.md).
 
-`MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, or `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `s2: manifest line without a tab`.
+`MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, or `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `ursadb: manifest line without a tab`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -53,13 +53,13 @@ Output, unless `--reference`:
 | `units` | Chunked builds only: unit count, chunk lengths and window. |
 | `input bytes` | Chunked builds only: bytes of all files, bytes of the distinct chunks, and their ratio. |
 
-## s2 compact
+## ursadb compact
 
 ```text
-s2 compact SEGMENT INPUT... [--workers N] [--scratch DIR]
+ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ```
 
-Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `s2 verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
+Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `ursadb verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -68,10 +68,10 @@ Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the 
 
 Output: `files`, the number of files in the result, and `segment bytes`, its size.
 
-## s2 info
+## ursadb info
 
 ```text
-s2 info SEGMENT
+ursadb info SEGMENT
 ```
 
 Opens the segment, checks its header, and prints, one per line:
@@ -82,39 +82,39 @@ Opens the segment, checks its header, and prints, one per line:
 | `capabilities` | Gram kinds indexed (`g4`, `w4`, `g3`) and `size` if the segment has a size column. |
 | `partitions` | Partial segments only: the slice, as `START..END/STEP`. |
 | `files` | Number of files. |
-| `units`, `input bytes` | Chunked segments only, as printed by `s2 build`. |
+| `units`, `input bytes` | Chunked segments only, as printed by `ursadb build`. |
 | `bytes` | Size of the segment file. |
 | `g4`, `w4`, `g3` | Bytes of that kind's postings and directory sections. |
 | `section` table | For each section: name, offset, length in bytes and CRC32C, in hex. The units section of a chunked segment is listed last as `units`. |
 
-## s2 verify
+## ursadb verify
 
 ```text
-s2 verify SEGMENT
+ursadb verify SEGMENT
 ```
 
 Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../how-to/verify-a-segment.md).
 
-## s2 dump-postings
+## ursadb dump-postings
 
 ```text
-s2 dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
+ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
 ```
 
 Prints the posting list of the gram `GRAM_HEX`, or of every gram of that kind in ascending order. Each line is the gram key as 8 hex digits, a tab, and the ids separated by spaces. The ids are the segment's own file ids, from 0 in manifest order, not catalog ids. In a chunked segment, g4 and w4 lists hold unit ids. A gram with no list prints nothing. `KIND` is `g4`, `w4` or `g3`; a g3 key is 3 bytes, so ask for `7f454c`, not `7f454c46`.
 
 ```sh
-s2 dump-postings bin.s2seg g4 7f454c46 | cut -c1-60
+ursadb dump-postings bin.seg g4 7f454c46 | cut -c1-60
 ```
 
 ```text
 7f454c46	1 2 3 7 8 9 10 11 12 13 14 15 17 18 27 28 29 30 31
 ```
 
-## s2 select
+## ursadb select
 
 ```text
-s2 select [--deadline-ms MS] IR_JSON SEGMENT...
+ursadb select [--deadline-ms MS] IR_JSON SEGMENT...
 ```
 
 Evaluates the query in the file `IR_JSON` (see [Query IR](query.md)) over the segments and prints:
@@ -132,23 +132,23 @@ The first line is `complete`, a tab, and `true`, or `false` if the deadline ran 
 | --- | --- | --- |
 | `--deadline-ms MS` | none | Stop after `MS` milliseconds. |
 
-## s2 dump-rules
+## ursadb dump-rules
 
 ```text
-s2 dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
 ```
 
 `RULES_JSONL` has one JSON object per line, `{"rule": ANY, "ir": IR}`; blank lines are skipped. For each line, prints `{"ids": [...], "rule": ANY}`, with the candidate catalog ids of `IR` and `rule` copied unchanged.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--deadline-ms MS` | none | Deadline for each rule. A rule that runs out of time stops the command with `s2: rule ... exceeded deadline`. |
+| `--deadline-ms MS` | none | Deadline for each rule. A rule that runs out of time stops the command with `ursadb: rule ... exceeded deadline`. |
 
-## s2 bench
+## ursadb bench
 
 ```text
-s2 bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
-s2 --help | --version
+ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb --help | --version
 ```
 
 Runs every rule of `RULES_JSONL` (same format as `dump-rules`) `--warmup` times untimed, then `--iters` times timed, and prints one line:

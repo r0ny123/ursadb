@@ -8,7 +8,7 @@ A segment is a single file that never changes after it is published. That gives 
 
 - Readers need no locks. Any number of processes can map the same segment and query it.
 - A segment is either complete or absent. Builds and compactions write elsewhere and publish with a hard link once the file is finished and its checksums are checked.
-- Adding files means writing another segment. A query takes a list of segments and unions their results; `s2 compact` merges segments when there are too many.
+- Adding files means writing another segment. A query takes a list of segments and unions their results; `ursadb compact` merges segments when there are too many.
 
 Inside a segment, files have dense local ids, `0` to `files - 1`. The posting lists hold these small ids, which keeps them compact. A table at the end maps each local id to the caller's catalog id and the SHA-256 of the content.
 
@@ -29,7 +29,7 @@ Nodes are bitmaps with one offset per child, and blocks code grams and offsets w
 
 ## Checksums and verification
 
-Every section has a CRC32C, and the header has its own. Opening a segment checks the header and that the sections tile the file exactly, which is cheap. `s2 verify` goes further: it decodes every list and rebuilds every directory, and accepts the segment only if it is byte for byte what a writer would produce. After that, a lookup and a full walk of the lists cannot disagree.
+Every section has a CRC32C, and the header has its own. Opening a segment checks the header and that the sections tile the file exactly, which is cheap. `ursadb verify` goes further: it decodes every list and rebuilds every directory, and accepts the segment only if it is byte for byte what a writer would produce. After that, a lookup and a full walk of the lists cannot disagree.
 
 ## How a build works
 
@@ -54,4 +54,4 @@ The parallel builder writes the same bytes as the in-memory reference builder, w
 
 ## How compaction works
 
-`s2 compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../how-to/compact-segments.md) says what the result guarantees.
+`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../how-to/compact-segments.md) says what the result guarantees.

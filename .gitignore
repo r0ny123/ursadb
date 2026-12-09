@@ -1,5 +1,5 @@
 .vscode
-stage2/target
+target
 __pycache__/
 .venv/
 site/

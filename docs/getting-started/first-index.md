@@ -1,15 +1,15 @@
 # Your first index
 
-This tutorial builds a segment over the programs in `/usr/bin`, checks it, and runs a few queries against it. It takes a few minutes. You need the `s2` binary on your `PATH`; see [Install](install.md).
+This tutorial builds a segment over the programs in `/usr/bin`, checks it, and runs a few queries against it. It takes a few minutes. You need the `ursadb` binary on your `PATH`; see [Install](install.md).
 
 The output below comes from a Linux machine with 708 files in `/usr/bin`. Your counts and sizes will differ.
 
 ## 1. List the files
 
-`s2 build` reads a manifest: one line per file, a catalog id, a tab, and the path. The catalog id is your number for the file. Queries return catalog ids, so pick ids you can map back to files.
+`ursadb build` reads a manifest: one line per file, a catalog id, a tab, and the path. The catalog id is your number for the file. Queries return catalog ids, so pick ids you can map back to files.
 
 ```sh
-mkdir s2-demo && cd s2-demo
+mkdir ursadb-demo && cd ursadb-demo
 find /usr/bin -maxdepth 1 -type f -readable | sort | awk '{ printf "%d\t%s\n", NR, $0 }' > files.tsv
 head -3 files.tsv
 ```
@@ -23,7 +23,7 @@ head -3 files.tsv
 ## 2. Build a segment
 
 ```sh
-s2 build bin.s2seg files.tsv
+ursadb build bin.seg files.tsv
 ```
 
 ```text
@@ -33,12 +33,12 @@ written bytes	828514212	2.02x segment	spills 303339960 + merge passes 0 + output
 peak scratch bytes	531894387	1.30x segment
 ```
 
-The build works in a scratch directory next to the segment, `s2-build-bin.s2seg`, and removes it when it is done. The segment appears at `bin.s2seg` only once it is complete. If the build is interrupted, run the same command again and it carries on.
+The build works in a scratch directory next to the segment, `s2-build-bin.seg`, and removes it when it is done. The segment appears at `bin.seg` only once it is complete. If the build is interrupted, run the same command again and it carries on.
 
 ## 3. Look at it
 
 ```sh
-s2 info bin.s2seg
+ursadb info bin.seg
 ```
 
 ```text
@@ -65,14 +65,14 @@ The segment indexes three kinds of grams (g4, w4 and g3) and the size of every f
 ## 4. Verify it
 
 ```sh
-s2 verify bin.s2seg && echo verified
+ursadb verify bin.seg && echo verified
 ```
 
 ```text
 verified
 ```
 
-`s2 verify` reads the whole segment and prints nothing when it is sound. On a damaged segment it prints the problem, such as `s2: checksum mismatch in g4 postings`, and exits with status 1.
+`ursadb verify` reads the whole segment and prints nothing when it is sound. On a damaged segment it prints the problem, such as `ursadb: checksum mismatch in g4 postings`, and exits with status 1.
 
 ## 5. Run a query
 
@@ -90,7 +90,7 @@ Write the query to a file and run it:
 
 ```sh
 echo '{"lit": "474e5520636f72657574696c73"}' > query.json
-s2 select query.json bin.s2seg | head -4
+ursadb select query.json bin.seg | head -4
 ```
 
 ```text
@@ -103,7 +103,7 @@ complete	true
 The first line says whether the query finished. The rest are the catalog ids of the candidate files, sorted. Map them back to paths with the manifest:
 
 ```sh
-s2 select query.json bin.s2seg | tail -n +2 | awk -F'\t' 'NR == FNR { hit[$1]; next } $1 in hit { print $2 }' - files.tsv | head -3
+ursadb select query.json bin.seg | tail -n +2 | awk -F'\t' 'NR == FNR { hit[$1]; next } $1 in hit { print $2 }' - files.tsv | head -3
 ```
 
 ```text
@@ -117,7 +117,7 @@ s2 select query.json bin.s2seg | tail -n +2 | awk -F'\t' 'NR == FNR { hit[$1]; n
 The index answers "may contain", not "contains". Count the candidates and the files that really hold the string:
 
 ```sh
-s2 select query.json bin.s2seg | tail -n +2 | wc -l
+ursadb select query.json bin.seg | tail -n +2 | wc -l
 cut -f2 files.tsv | xargs -d '\n' grep -lF 'GNU coreutils' | wc -l
 ```
 
@@ -129,7 +129,7 @@ cut -f2 files.tsv | xargs -d '\n' grep -lF 'GNU coreutils' | wc -l
 Here they agree. For a shorter, more common string, the index can return a few extra files. `-` reads the query from standard input:
 
 ```sh
-echo '{"lit": "436f70797269676874"}' | s2 select - bin.s2seg | tail -n +2 | wc -l
+echo '{"lit": "436f70797269676874"}' | ursadb select - bin.seg | tail -n +2 | wc -l
 cut -f2 files.tsv | xargs -d '\n' grep -lF 'Copyright' | wc -l
 ```
 
@@ -145,7 +145,7 @@ Three of the 333 files hold every 4-byte piece of `Copyright`, but not the whole
 Nodes combine with `and`, `or` and `min ... of`, and can test the file size. This asks for files under 100,000 bytes that may contain `GNU coreutils`:
 
 ```sh
-echo '{"and": [{"lit": "474e5520636f72657574696c73"}, {"filesize_lt": 100000}]}' | s2 select - bin.s2seg | tail -n +2 | wc -l
+echo '{"and": [{"lit": "474e5520636f72657574696c73"}, {"filesize_lt": 100000}]}' | ursadb select - bin.seg | tail -n +2 | wc -l
 ```
 
 ```text

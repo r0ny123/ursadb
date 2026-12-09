@@ -1,6 +1,6 @@
 # Query IR
 
-This page defines the JSON query language that `s2 select`, `s2 dump-rules`, `s2 bench` and `s2py.select` accept. It is the intermediate representation that mquery's YARA translator emits. s2 does not parse YARA itself.
+This page defines the JSON query language that `ursadb select`, `ursadb dump-rules`, `ursadb bench` and `ursadb.select` accept. It is the intermediate representation that mquery's YARA translator emits. ursadb does not parse YARA itself.
 
 A query is one JSON value, a node. A node matches a set of files. The result of a query is always a superset of the files that really satisfy it; see [How the index narrows a search](../explanation/narrowing.md).
 
@@ -51,7 +51,7 @@ flowchart TD
 
 ## Gram kinds
 
-Every segment that `s2 build` writes indexes three kinds of grams and the size of each file. A file is in a gram's posting list if and only if the gram occurs in it at least once; a file shorter than a gram has none of that kind. Empty files are indexed too, with a size and no grams.
+Every segment that `ursadb build` writes indexes three kinds of grams and the size of each file. A file is in a gram's posting list if and only if the gram occurs in it at least once; a file shorter than a gram has none of that kind. Empty files are indexed too, with a size and no grams.
 
 | Kind | What is indexed | Key |
 | --- | --- | --- |

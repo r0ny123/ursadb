@@ -15,13 +15,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  stage2:
-    name: stage2
+  rust:
+    name: rust
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: stage2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,8 +41,8 @@ jobs:
       # cargo test only compiles the binding; this imports it from Python.
       - name: Python binding
         run: |
-          uv run --locked maturin develop --locked -m s2py/Cargo.toml
-          uv run --locked python -m pytest -q s2py/tests
+          uv run --locked maturin develop --locked -m crates/ursadb-py/Cargo.toml
+          uv run --locked python -m pytest -q crates/ursadb-py/tests
 
   python:
     name: python
@@ -60,7 +57,7 @@ jobs:
           enable-cache: false
       - name: Ruff
         run: |
-          uv run --locked ruff check --output-format=github bench stage2/s2py
-          uv run --locked ruff format --check --diff bench stage2/s2py
+          uv run --locked ruff check --output-format=github bench crates/ursadb-py
+          uv run --locked ruff format --check --diff bench crates/ursadb-py
       - name: Benchmark tests
         run: uv run --locked python -m pytest -q bench

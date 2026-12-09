@@ -1,11 +1,11 @@
 # Compact segments
 
-This page shows how to merge several segments into one with `s2 compact`. Fewer, larger segments mean fewer directory lookups per query.
+This page shows how to merge several segments into one with `ursadb compact`. Fewer, larger segments mean fewer directory lookups per query.
 
 ## Merge segments
 
 ```sh
-s2 compact all.s2seg bin.s2seg sbin.s2seg
+ursadb compact all.seg bin.seg sbin.seg
 ```
 
 ```text
@@ -19,8 +19,8 @@ Each input's files are appended after those of the inputs before it, so a file's
 
 ```mermaid
 flowchart LR
-    bin["bin.s2seg<br/>708 files, ids 0..707"] -->|"ids + 0"| all["all.s2seg<br/>844 files"]
-    sbin["sbin.s2seg<br/>136 files, ids 0..135"] -->|"ids + 708"| all
+    bin["bin.seg<br/>708 files, ids 0..707"] -->|"ids + 0"| all["all.seg<br/>844 files"]
+    sbin["sbin.seg<br/>136 files, ids 0..135"] -->|"ids + 708"| all
 ```
 
 What you get:
@@ -32,13 +32,13 @@ What you get:
 
 ## Requirements
 
-- All inputs must have the same capabilities and the same partitions. A [partial segment](build-an-index.md#build-part-of-gram-space) only merges with partial segments of the same slice. Otherwise: `s2: invalid input: segments differ in capabilities or slice`.
-- Chunked segments (built with `--chunk-bytes`) must all have the same shortest, average and longest chunk lengths and the same proximity window: `s2: invalid input: segments differ in chunk parameters`. Chunked and whole-file segments do not mix: `s2: invalid input: cannot mix chunked and unchunked segments`.
-- Compacting chunked segments sets a new required format bit in the result, so `s2` and mquery builds from before chunked compaction refuse to open it. Upgrade every reader before you compact chunked segments.
-- The output must not exist yet: `s2: entity already exists`.
-- The inputs together must hold fewer than 2^32 files, and fewer than 2^32 files and units combined: `s2: invalid input: too many files for one segment`, or `too many files and units for one segment`.
+- All inputs must have the same capabilities and the same partitions. A [partial segment](build-an-index.md#build-part-of-gram-space) only merges with partial segments of the same slice. Otherwise: `ursadb: invalid input: segments differ in capabilities or slice`.
+- Chunked segments (built with `--chunk-bytes`) must all have the same shortest, average and longest chunk lengths and the same proximity window: `ursadb: invalid input: segments differ in chunk parameters`. Chunked and whole-file segments do not mix: `ursadb: invalid input: cannot mix chunked and unchunked segments`.
+- Compacting chunked segments sets a new required format bit in the result, so `ursadb` and mquery builds from before chunked compaction refuse to open it. Upgrade every reader before you compact chunked segments.
+- The output must not exist yet: `ursadb: entity already exists`.
+- The inputs together must hold fewer than 2^32 files, and fewer than 2^32 files and units combined: `ursadb: invalid input: too many files for one segment`, or `too many files and units for one segment`.
 
-`s2 compact` trusts its inputs and does not verify them in full. If you are not sure an input is sound, run [`s2 verify`](verify-a-segment.md) on it first.
+`ursadb compact` trusts its inputs and does not verify them in full. If you are not sure an input is sound, run [`ursadb verify`](verify-a-segment.md) on it first.
 
 ## Scratch directory and interruptions
 

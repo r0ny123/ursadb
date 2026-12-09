@@ -1,4 +1,4 @@
-# Python tooling for the benchmarks and the stage-2 binding. Nothing here is
+# Python tooling for the benchmarks and the Python binding. Nothing here is
 # packaged: `uv sync` sets up the dev environment.
 [project]
 name = "ursadb-dev"

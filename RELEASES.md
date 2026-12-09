@@ -1,9 +1,9 @@
-# Unreleased: s2 replaces the daemon (this fork)
+# Unreleased: ursadb replaces the daemon (this fork)
 
 The C++ ursadb daemon, `ursacli`, the ZMQ protocol and the `db.ursa` database
-format are removed. Their replacement is `s2`, a Rust command-line tool that
-builds immutable index segments and queries them, with the `s2py` Python
-binding for mquery. `s2` cannot read 1.x databases; build new segments from
+format are removed. Their replacement is `ursadb`, a Rust command-line tool that
+builds immutable index segments and queries them, with the `ursadb` Python
+binding for mquery. `ursadb` cannot read 1.x databases; build new segments from
 the original files. See the [documentation](docs/index.md).
 
 The entries below describe the 1.x C++ daemon.
