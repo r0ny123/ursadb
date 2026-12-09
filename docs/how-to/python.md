@@ -60,13 +60,13 @@ print(touched)
 
 ## API
 
-### `ursadb.open(path)`
+### `ursadb.open(path, fast_dir=None)`
 
-Opens one segment file and returns a `Segment`. Opening maps the file and checks its header, section table and trailer; it does not read the sections.
+Opens one segment file and returns a `Segment`. Opening maps the file and checks its header, section table and trailer; it does not read the sections. With `fast_dir`, everything but the posting lists is read from the segment's [fast copy](../reference/cli.md#ursadb-fast-copy) there, if it has a current one.
 
-### `class ursadb.Segment(path)`
+### `class ursadb.Segment(path, fast_dir=None)`
 
-An open, immutable segment. `Segment(path)` and `Segment.open(path)` do the same as `ursadb.open(path)`.
+An open, immutable segment. `Segment(path, fast_dir)` and `Segment.open(path, fast_dir)` do the same as `ursadb.open(path, fast_dir)`.
 
 | Member | Type | Meaning |
 | --- | --- | --- |
