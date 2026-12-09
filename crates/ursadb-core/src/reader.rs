@@ -1,8 +1,9 @@
 //! Memory-mapped segment reader.
 
 use crate::codec::{bitmap_rank, put_list, read_low, select, set_bits, Ef, Postings};
+use crate::parallel::sync_dir;
 use crate::units::{group_ends, UNITS_HEADER_LEN};
-use crate::writer::{Directory, Out};
+use crate::writer::{temp_path, Directory, Out};
 use crate::{
     header_len, Chunking, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN,
     CAP_ALL, CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, CAP_UNITS, CAP_UNIT_GROUPS, FILE_ID_LEN,
@@ -11,7 +12,8 @@ use crate::{
 };
 use memmap2::{Advice, Mmap};
 use std::fs::File;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -208,8 +210,7 @@ pub struct Units {
 }
 
 impl Units {
-    fn parse(map: &[u8], section: Section, files: u32, grouped: bool) -> Option<(Self, usize)> {
-        let data = &map[section.offset..][..section.len];
+    fn parse(data: &[u8], section: Section, files: u32, grouped: bool) -> Option<(Self, usize)> {
         let bytes = data.first_chunk::<UNITS_HEADER_LEN>()?;
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
@@ -241,6 +242,9 @@ impl Units {
 /// An open segment. Lookups read the mapping directly and allocate nothing.
 pub struct Segment {
     map: Mmap,
+    /// The fast copy, if one was asked for and matches, and where each
+    /// section it holds starts in it.
+    fast: Option<(Mmap, [usize; SECTION_NAMES.len()])>,
     caps: u32,
     slice: Option<Slice>,
     units: Option<Units>,
@@ -251,6 +255,42 @@ pub struct Segment {
     table: Vec<Section>,
     /// The known sections, by id.
     sections: [Option<Section>; 8],
+}
+
+/// Whether a fast copy holds the section with this id: every known section
+/// but the posting lists.
+fn fast_copied(id: u32) -> bool {
+    let id = id as usize;
+    id < SECTION_NAMES.len() && Kind::ALL.iter().all(|kind| kind.postings_section() != id)
+}
+
+/// Where the fast copy of the segment at `path` lives in `fast_dir`.
+fn fast_copy_path(path: &Path, fast_dir: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or(Error::Invalid("segment path has no file name"))?;
+    let mut name = name.to_os_string();
+    name.push(".fast");
+    Ok(fast_dir.join(name))
+}
+
+/// Maps the fast copy at `path` with where each section starts in it, if
+/// it can be read and was made from the segment with this `header`.
+fn open_fast_copy(
+    path: &Path,
+    header: &[u8],
+    table: &[Section],
+) -> Option<(Mmap, [usize; SECTION_NAMES.len()])> {
+    // Whatever is wrong with the copy or its disk, the segment holds everything.
+    let map = File::open(path).and_then(|file| unsafe { Mmap::map(&file) }).ok()?;
+    let (mut at, mut end) = ([0; SECTION_NAMES.len()], header.len());
+    for section in table.iter().filter(|section| fast_copied(section.id)) {
+        at[section.id as usize] = end;
+        end += section.len;
+    }
+    if map.len() != end || map[..header.len()] != *header {
+        return None;
+    }
+    let _ = map.advise(Advice::Random);
+    Some((map, at))
 }
 
 /// Checks that the bytes written to it are exactly `data`.
@@ -373,6 +413,20 @@ impl Segment {
     /// does. The file must not change while it is open: published segments
     /// are immutable.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    /// Opens a segment and reads every section but the posting lists from
+    /// its fast copy in `fast_dir`, written by [`Segment::write_fast_copy`].
+    /// Those sections are what a lookup reads most often, so the copy can
+    /// sit on a faster disk than the segment. A copy that is missing or
+    /// cannot be read, or that was made from another segment, is ignored:
+    /// the segment holds everything itself.
+    pub fn open_with_fast_copy(path: &Path, fast_dir: &Path) -> Result<Self> {
+        Self::open_with(path, Some(fast_dir))
+    }
+
+    fn open_with(path: &Path, fast_dir: Option<&Path>) -> Result<Self> {
         let file = File::open(path)?;
         let map = unsafe { Mmap::map(&file)? };
         if map.len() < MAGIC.len() {
@@ -461,13 +515,27 @@ impl Segment {
             // Only a hint: a mapping that can't be split stays as it is.
             let _ = map.advise_range(Advice::Random, section.offset, section.len);
         }
-        let stored = table.iter().find(|section| section.id as usize == SECTION_SLICE);
-        let slice = match (caps & CAP_SLICE != 0, stored) {
+        let fast = match fast_dir {
+            Some(dir) => open_fast_copy(&fast_copy_path(path, dir)?, &map[..header_len], &table),
+            None => None,
+        };
+        let mut segment = Self {
+            map,
+            fast,
+            caps,
+            slice: None,
+            units: None,
+            unit_files_end: 0,
+            files,
+            table,
+            sections,
+        };
+        let stored = segment.table.iter().find(|section| section.id as usize == SECTION_SLICE);
+        segment.slice = match (caps & CAP_SLICE != 0, stored) {
             (false, None) => None,
             (true, Some(section)) if section.len == 6 => {
-                let word = |at| {
-                    u16::from_le_bytes([map[section.offset + at], map[section.offset + at + 1]])
-                };
+                let bytes = segment.bytes(section);
+                let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
                 let words = [word(0), word(2), word(4)];
                 // Only the one spelling a writer produces is accepted.
                 let slice = Slice::new(words[0], words[1], words[2]).ok();
@@ -475,18 +543,67 @@ impl Segment {
             }
             _ => return Err(Error::Corrupt("sections do not match the capabilities")),
         };
-        let stored = table.iter().find(|section| section.id as usize == SECTION_UNITS);
+        let stored = segment.table.iter().find(|section| section.id as usize == SECTION_UNITS);
         let grouped = caps & CAP_UNIT_GROUPS != 0;
-        let (units, unit_files_end) = match (caps & CAP_UNITS != 0, stored) {
+        (segment.units, segment.unit_files_end) = match (caps & CAP_UNITS != 0, stored) {
             (false, None) if !grouped => (None, 0),
-            (true, Some(&section)) => {
-                let (units, end) = Units::parse(&map, section, files, grouped)
+            (true, Some(section)) => {
+                let (units, end) = Units::parse(segment.bytes(section), *section, files, grouped)
                     .ok_or(Error::Corrupt("units section header"))?;
                 (Some(units), end)
             }
             _ => return Err(Error::Corrupt("sections do not match the capabilities")),
         };
-        Ok(Self { map, caps, slice, units, unit_files_end, files, table, sections })
+        Ok(segment)
+    }
+
+    /// Writes the fast copy of the segment at `path` into `fast_dir`, for
+    /// [`Segment::open_with_fast_copy`]: its header, then every section but
+    /// the posting lists, in id order. The copy is checked against the
+    /// section checksums and replaces any older one only once it is on disk.
+    pub fn write_fast_copy(path: &Path, fast_dir: &Path) -> Result<PathBuf> {
+        let segment = Self::open(path)?;
+        let target = fast_copy_path(path, fast_dir)?;
+        // Unique, so that copies made at the same time never share a file.
+        let tmp = temp_path(&target);
+        let written = (|| {
+            let file = File::options().write(true).create_new(true).open(&tmp)?;
+            let mut out = std::io::BufWriter::new(file);
+            out.write_all(&segment.map[..header_len(segment.table.len())])?;
+            for section in segment.table.iter().filter(|section| fast_copied(section.id)) {
+                let bytes = segment.bytes(section);
+                if crc32c::crc32c(bytes) != section.crc {
+                    return Err(Error::Checksum(SECTION_NAMES[section.id as usize]));
+                }
+                out.write_all(bytes)?;
+            }
+            out.into_inner().map_err(|error| error.into_error())?.sync_all()?;
+            Ok(std::fs::rename(&tmp, &target)?)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
+        sync_dir(fast_dir)?;
+        Ok(target)
+    }
+
+    /// Whether sections are read from a fast copy.
+    pub fn has_fast_copy(&self) -> bool {
+        self.fast.is_some()
+    }
+
+    /// The mapping that `section` is read from, and where it starts in it.
+    fn place(&self, section: &Section) -> (&Mmap, usize) {
+        match &self.fast {
+            Some((fast, at)) if fast_copied(section.id) => (fast, at[section.id as usize]),
+            _ => (&self.map, section.offset),
+        }
+    }
+
+    fn bytes(&self, section: &Section) -> &[u8] {
+        let (map, offset) = self.place(section);
+        &map[offset..][..section.len]
     }
 
     /// Checks every section's CRC32C without decoding posting lists or directories.
@@ -496,16 +613,20 @@ impl Segment {
     /// consistency, so it is no substitute for [`Segment::verify`].
     pub fn verify_checksums(&self) -> Result<()> {
         for section in &self.table {
-            let mut crc = 0;
-            for chunk in self.map[section.offset..][..section.len].chunks(RELEASE_BYTES) {
-                prefetch(chunk);
-                crc = crc32c::crc32c_append(crc, chunk);
-                // SAFETY: a part of the mapping.
-                unsafe { release(chunk) };
-            }
-            if crc != section.crc {
-                let name = SECTION_NAMES.get(section.id as usize);
-                return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
+            let main = &self.map[section.offset..][..section.len];
+            let fast = self.fast.is_some() && fast_copied(section.id);
+            for bytes in [Some(main), fast.then(|| self.bytes(section))].into_iter().flatten() {
+                let mut crc = 0;
+                for chunk in bytes.chunks(RELEASE_BYTES) {
+                    prefetch(chunk);
+                    crc = crc32c::crc32c_append(crc, chunk);
+                    // SAFETY: a part of a mapping.
+                    unsafe { release(chunk) };
+                }
+                if crc != section.crc {
+                    let name = SECTION_NAMES.get(section.id as usize);
+                    return Err(Error::Checksum(name.unwrap_or(&"unknown section")));
+                }
             }
         }
         Ok(())
@@ -601,7 +722,7 @@ impl Segment {
     }
 
     pub(crate) fn unit_bytes(&self) -> Option<&[u8]> {
-        self.units.map(|units| &self.map[units.section.offset..][..units.section.len])
+        self.units.map(|units| self.bytes(&units.section))
     }
 
     pub(crate) fn unit_group_bytes(&self) -> &[u8] {
@@ -611,7 +732,7 @@ impl Segment {
     /// The unit starts (including the last end) and their file memberships.
     pub(crate) fn unit_columns(&self) -> (&[u8], &[u8]) {
         let units = self.units.expect("chunked segment");
-        let columns = &self.map[units.section.offset..][UNITS_HEADER_LEN..self.unit_files_end];
+        let columns = &self.bytes(&units.section)[UNITS_HEADER_LEN..self.unit_files_end];
         columns.split_at(8 * (units.count as usize + 1))
     }
 
@@ -631,7 +752,7 @@ impl Segment {
     ) -> Result<(impl ExactSizeIterator<Item = u32> + Clone + '_, usize)> {
         let units = self.units.filter(|units| unit < units.count);
         let units = units.ok_or(Error::Invalid("unit id out of range"))?;
-        let section = &self.map[units.section.offset..][..units.section.len];
+        let section = self.bytes(&units.section);
         let bounds = slice(section, UNITS_HEADER_LEN + 8 * unit as usize, 16)?;
         touched.add(bounds);
         let files =
@@ -662,7 +783,7 @@ impl Segment {
     }
 
     fn section(&self, index: usize) -> &[u8] {
-        self.sections[index].map_or(&[], |s| &self.map[s.offset..s.offset + s.len])
+        self.sections[index].as_ref().map_or(&[], |section| self.bytes(section))
     }
 
     /// The size in bytes of file `id`.
@@ -705,12 +826,12 @@ impl Segment {
             return;
         }
         let page = page_size();
-        let section = self.sections[SECTION_FILE_IDS].unwrap();
-        let offset = |id| section.offset + FILE_ID_LEN * id as usize;
+        let (map, start) = self.place(self.sections[SECTION_FILE_IDS].as_ref().unwrap());
+        let offset = |id| start + FILE_ID_LEN * id as usize;
         for range in ids.chunk_by(|&a, &b| b >= a && (b - a) as usize <= page / FILE_ID_LEN) {
             let start = offset(range[0]);
             let end = offset(*range.last().unwrap()) + size_of::<u64>();
-            let _ = self.map.advise_range(Advice::WillNeed, start, end - start);
+            let _ = map.advise_range(Advice::WillNeed, start, end - start);
         }
     }
 

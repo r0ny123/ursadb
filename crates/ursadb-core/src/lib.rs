@@ -58,6 +58,11 @@
 //! strictly, and unit ends may repeat where files have no units. Queries
 //! use these ranges for the file-level posting-list shortcut.
 //!
+//! A fast copy is a separate file with the header and every section but the
+//! posting lists, back to back in id order; see [`Segment::write_fast_copy`].
+//! A lookup reads mostly those sections, so the copy can live on a faster
+//! disk. It is used only while its header equals the segment's.
+//!
 //! Posting lists are described in `codec.rs`. A directory finds a list in
 //! three steps, splitting the gram into 10 + 10 + 12 bits:
 //!
