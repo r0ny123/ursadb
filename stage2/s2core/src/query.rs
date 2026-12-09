@@ -196,10 +196,46 @@ pub fn select(
     deadline: Option<Instant>,
 ) -> Result<SelectResult> {
     let overlap = cfg!(target_os = "linux") && reader::recent_disk_reads();
-    select_with(segments, query, deadline, overlap)
+    select_ids_with(segments, query, deadline, overlap)
 }
 
-/// [`select`], walking up to four groups of segments at once if `overlap`.
+fn select_ids_with(
+    segments: &[&Segment],
+    query: &Query,
+    deadline: Option<Instant>,
+    overlap: bool,
+) -> Result<SelectResult> {
+    let mut found = select_with(segments, query, deadline, overlap, false)?;
+    found.ids.sort_unstable();
+    found.ids.dedup();
+    Ok(SelectResult {
+        ids: found.ids,
+        complete: found.complete,
+        bytes_touched: found.touched.bytes(),
+    })
+}
+
+/// Counts matches without reading catalog ids. Each catalog id must occur
+/// only once across the supplied segments. On timeout, counts the segments
+/// that finished and returns `complete = false`.
+pub fn select_count(
+    segments: &[&Segment],
+    query: &Query,
+    deadline: Option<Instant>,
+) -> Result<(u64, bool)> {
+    let overlap = cfg!(target_os = "linux") && reader::recent_disk_reads();
+    let found = select_with(segments, query, deadline, overlap, true)?;
+    Ok((found.count, found.complete))
+}
+
+struct Matches {
+    ids: Vec<u64>,
+    count: u64,
+    touched: Touched,
+    complete: bool,
+}
+
+/// Walks up to four groups of segments at once if `overlap`.
 /// Each group stops at the deadline by itself, so a timed out result holds a
 /// prefix of every group rather than of all segments.
 fn select_with(
@@ -207,11 +243,12 @@ fn select_with(
     query: &Query,
     deadline: Option<Instant>,
     overlap: bool,
-) -> Result<SelectResult> {
+    count_only: bool,
+) -> Result<Matches> {
     let faulted = AtomicBool::new(false);
     let evaluate = |group: &[&Segment]| {
         let (result, group_faulted) =
-            reader::observe_reads(|| select_group(group, query, Deadline(deadline)));
+            reader::observe_reads(|| select_group(group, query, Deadline(deadline), count_only));
         faulted.fetch_or(group_faulted, atomic::Ordering::Relaxed);
         result
     };
@@ -225,45 +262,51 @@ fn select_with(
                     std::thread::Builder::new().spawn_scoped(scope, move || evaluate(group));
                 workers.push((group, worker));
             }
-            let (mut ids, mut touched, mut complete) = evaluate(first)?;
+            let mut found = evaluate(first)?;
             for (group, worker) in workers {
-                let (more_ids, more_pages, more_complete) = match worker {
+                let more = match worker {
                     Ok(worker) => {
                         worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                     }
                     Err(_) => evaluate(group),
                 }?;
-                ids.extend(more_ids);
-                touched.extend(more_pages);
-                complete &= more_complete;
+                found.ids.extend(more.ids);
+                found.count += more.count;
+                found.touched.extend(more.touched);
+                found.complete &= more.complete;
             }
-            Ok((ids, touched, complete))
+            Ok(found)
         })
     } else {
         evaluate(segments)
     };
     reader::note_query(faulted.into_inner());
-    let (mut ids, touched, complete) = result?;
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(SelectResult { ids, complete, bytes_touched: touched.bytes() })
+    result
 }
 
 fn select_group(
     segments: &[&Segment],
     query: &Query,
     deadline: Deadline,
-) -> Result<(Vec<u64>, Touched, bool)> {
-    let mut ids = Vec::new();
-    let mut touched = Touched::new();
+    count_only: bool,
+) -> Result<Matches> {
+    let mut found = Matches {
+        ids: Vec::new(),
+        count: 0,
+        touched: if count_only { Touched::off() } else { Touched::new() },
+        complete: true,
+    };
     for segment in segments {
-        match select_segment(segment, query, deadline, &mut ids, &mut touched) {
+        match select_segment(segment, query, deadline, &mut found, count_only) {
             Ok(()) => {}
-            Err(EvalError::TimedOut) => return Ok((ids, touched, false)),
+            Err(EvalError::TimedOut) => {
+                found.complete = false;
+                break;
+            }
             Err(EvalError::Segment(err)) => return Err(err),
         }
     }
-    Ok((ids, touched, true))
+    Ok(found)
 }
 
 fn push_catalog_ids(
@@ -287,8 +330,8 @@ fn select_segment(
     segment: &Segment,
     query: &Query,
     deadline: Deadline,
-    out: &mut Vec<u64>,
-    touched: &mut Touched,
+    found: &mut Matches,
+    count_only: bool,
 ) -> EvalResult<()> {
     deadline.check()?;
     if segment.file_count() == 0 {
@@ -297,9 +340,19 @@ fn select_segment(
     let window = segment.units().map(|units| u64::from(units.chunking.window));
     let plan = compile(query, segment.capabilities(), window);
     let mut scratch = Vec::new();
+    let Matches { ids: out, count, touched, .. } = found;
     let mut select = |group, touched: &mut Touched| {
         let view = View { segment, group };
-        match eval_plan(view, &plan, false, deadline, &mut scratch, touched)? {
+        let matched = eval_plan(view, &plan, false, deadline, &mut scratch, touched)?;
+        if count_only {
+            *count += match matched {
+                MatchSet::Empty => 0,
+                MatchSet::All => u64::from(view.files().end - view.files().start),
+                MatchSet::Ids(ids) => ids.len() as u64,
+            };
+            return Ok(());
+        }
+        match matched {
             MatchSet::Empty => Ok(()),
             MatchSet::All => push_catalog_ids(segment, view.files(), deadline, out, touched),
             MatchSet::Ids(local) => {
@@ -1106,12 +1159,12 @@ mod tests {
         ] {
             let query = Query::from_json(json).unwrap();
             for deadline in [None, far] {
-                let serial = select_with(&segments, &query, deadline, false).unwrap();
-                let overlapped = select_with(&segments, &query, deadline, true).unwrap();
+                let serial = select_ids_with(&segments, &query, deadline, false).unwrap();
+                let overlapped = select_ids_with(&segments, &query, deadline, true).unwrap();
                 assert!(serial.complete && overlapped.complete, "{json}");
                 assert_eq!(serial, overlapped, "{json}");
             }
-            let expired = select_with(&segments, &query, Some(Instant::now()), true).unwrap();
+            let expired = select_ids_with(&segments, &query, Some(Instant::now()), true).unwrap();
             assert!(!expired.complete, "{json}");
         }
     }

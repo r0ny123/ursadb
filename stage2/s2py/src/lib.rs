@@ -2,7 +2,7 @@
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyBytes};
 use pyo3::IntoPyObjectExt;
 use s2core::{Error, Query, Segment as CoreSegment};
 use std::path::PathBuf;
@@ -95,6 +95,64 @@ fn select<'py>(
     deadline_ms: Option<u64>,
     with_bytes: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let result = with_segments(py, segments, ir, deadline_ms, s2core::select)?;
+    select_output(py, result.ids, result.complete, result.bytes_touched, with_bytes)
+}
+
+/// Like `select`, with the sorted, distinct ids packed as little-endian u64s.
+#[pyfunction]
+#[pyo3(signature = (segments, ir, deadline_ms=None, *, with_bytes=false))]
+fn select_ids<'py>(
+    py: Python<'py>,
+    segments: &Bound<'py, PyAny>,
+    ir: &str,
+    deadline_ms: Option<u64>,
+    with_bytes: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let result = with_segments(py, segments, ir, deadline_ms, s2core::select)?;
+    let ids = PyBytes::new_with(py, result.ids.len() * size_of::<u64>(), |bytes| {
+        for (dest, id) in bytes.chunks_exact_mut(size_of::<u64>()).zip(result.ids) {
+            dest.copy_from_slice(&id.to_le_bytes());
+        }
+        Ok(())
+    })?;
+    select_output(py, ids, result.complete, result.bytes_touched, with_bytes)
+}
+
+fn select_output<'py>(
+    py: Python<'py>,
+    ids: impl IntoPyObject<'py>,
+    complete: bool,
+    bytes_touched: u64,
+    with_bytes: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    if with_bytes {
+        (ids, complete, bytes_touched).into_bound_py_any(py)
+    } else {
+        (ids, complete).into_bound_py_any(py)
+    }
+}
+
+/// Returns `(count, complete)` without reading catalog ids. Each catalog id
+/// must occur only once across the supplied segments.
+#[pyfunction]
+#[pyo3(signature = (segments, ir, deadline_ms=None))]
+fn select_count(
+    py: Python<'_>,
+    segments: &Bound<'_, PyAny>,
+    ir: &str,
+    deadline_ms: Option<u64>,
+) -> PyResult<(u64, bool)> {
+    with_segments(py, segments, ir, deadline_ms, s2core::select_count)
+}
+
+fn with_segments<T: Send>(
+    py: Python<'_>,
+    segments: &Bound<'_, PyAny>,
+    ir: &str,
+    deadline_ms: Option<u64>,
+    run: impl FnOnce(&[&CoreSegment], &Query, Option<Instant>) -> s2core::Result<T> + Send,
+) -> PyResult<T> {
     let query = Query::from_json(ir).map_err(to_py_err)?;
     let mut inputs = Vec::new();
     for item in segments.try_iter()? {
@@ -106,32 +164,27 @@ fn select<'py>(
         }
     }
     let deadline = deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-    let result = py
-        .detach(move || -> s2core::Result<s2core::SelectResult> {
-            let mut opened = Vec::new();
-            for input in &inputs {
-                if let SegmentInput::Path(path) = input {
-                    opened.push(CoreSegment::open(path)?);
+    py.detach(move || {
+        let mut opened = Vec::new();
+        for input in &inputs {
+            if let SegmentInput::Path(path) = input {
+                opened.push(CoreSegment::open(path)?);
+            }
+        }
+        let mut refs = Vec::with_capacity(inputs.len());
+        let mut open_idx = 0;
+        for input in &inputs {
+            match input {
+                SegmentInput::Open(seg) => refs.push(seg.as_ref()),
+                SegmentInput::Path(_) => {
+                    refs.push(&opened[open_idx]);
+                    open_idx += 1;
                 }
             }
-            let mut refs = Vec::with_capacity(inputs.len());
-            let mut open_idx = 0;
-            for input in &inputs {
-                match input {
-                    SegmentInput::Open(seg) => refs.push(seg.as_ref()),
-                    SegmentInput::Path(_) => {
-                        refs.push(&opened[open_idx]);
-                        open_idx += 1;
-                    }
-                }
-            }
-            s2core::select(&refs, &query, deadline)
-        })
-        .map_err(to_py_err)?;
-    match with_bytes {
-        true => (result.ids, result.complete, result.bytes_touched).into_bound_py_any(py),
-        false => (result.ids, result.complete).into_bound_py_any(py),
-    }
+        }
+        run(&refs, &query, deadline)
+    })
+    .map_err(to_py_err)
 }
 
 #[pymodule]
@@ -139,5 +192,7 @@ fn s2py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySegment>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(select, m)?)?;
+    m.add_function(wrap_pyfunction!(select_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(select_count, m)?)?;
     Ok(())
 }
