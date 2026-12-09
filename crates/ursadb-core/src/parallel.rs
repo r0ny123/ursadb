@@ -47,8 +47,8 @@ use crate::compact::holds;
 use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
-    beside, entry_exists, grams, Chunking, Error, FileEntry, Kind, Result, Segment, SegmentWriter,
-    Slice, CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
+    beside, entry_exists, grams, Chunking, Error, FileEntry, Form, Kind, Result, Segment,
+    SegmentWriter, Slice, CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -177,7 +177,7 @@ fn remove_scratch(dir: &Path) -> io::Result<()> {
 /// other format version already.)
 fn ours(
     found: &Segment,
-    inputs: &[(u64, PathBuf, bool)],
+    inputs: &[(u64, PathBuf, Form)],
     options: &BuildOptions,
     table: Option<&[u8]>,
 ) -> io::Result<bool> {
@@ -198,12 +198,14 @@ fn ours(
 }
 
 /// The file table of `inputs`, read again from them.
-fn read_table(inputs: &[(u64, PathBuf, bool)]) -> io::Result<Vec<u8>> {
+fn read_table(inputs: &[(u64, PathBuf, Form)]) -> io::Result<Vec<u8>> {
     let mut table = Vec::with_capacity(ENTRY_LEN * inputs.len());
     let mut buffer = vec![0; CHUNK];
-    for (_, path, stored) in inputs {
-        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let mut file = crate::open_input(path, *stored).map_err(named)?;
+    for (_, path, form) in inputs {
+        let named = |e: io::Error| {
+            io::Error::new(e.kind(), format!("{}: {e}", crate::input_name(path, *form)))
+        };
+        let mut file = crate::open_input(path, *form).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         loop {
             let read = file.read(&mut buffer).map_err(named)?;
@@ -421,7 +423,7 @@ impl Shared<'_> {
 
 /// One shingle thread: scans files and spills sorted runs.
 struct Worker<'a> {
-    inputs: &'a [(u64, PathBuf, bool)],
+    inputs: &'a [(u64, PathBuf, Form)],
     /// By run key, whether the build covers the partition: for the grams of
     /// files, which in a chunked build are the g3 grams only, and of units.
     wanted: &'a [bool],
@@ -486,13 +488,15 @@ impl Worker<'_> {
     /// Indexes the input `file` under `id`.
     fn add(&mut self, id: u32, file: u32) -> Result<()> {
         let row = ENTRY_LEN as u64 * u64::from(file);
-        let (_, path, stored) = &self.inputs[file as usize];
-        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let (_, path, form) = &self.inputs[file as usize];
+        let named = |e: io::Error| {
+            io::Error::new(e.kind(), format!("{}: {e}", crate::input_name(path, *form)))
+        };
         let changed = || named(io::Error::other("the file changed during the build"));
         // The chunks the plan has for the file, and the bytes read of the next.
         let mut chunks = self.plan.map_or(&[][..], |plan| plan.chunks(file)).iter().peekable();
         let mut unchecked = Vec::new();
-        let mut file = crate::open_input(path, *stored).map_err(named)?;
+        let mut file = crate::open_input(path, *form).map_err(named)?;
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut data = std::mem::take(&mut self.data);
         data.clear();
@@ -548,10 +552,12 @@ impl Worker<'_> {
     /// Indexes the units `ids`, which one file brings in.
     fn add_units(&mut self, plan: &Plan, ids: Range<u32>) -> Result<()> {
         let (id, brought) = plan.file_of(ids.start);
-        let (_, path, stored) = &self.inputs[id as usize];
-        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let (_, path, form) = &self.inputs[id as usize];
+        let named = |e: io::Error| {
+            io::Error::new(e.kind(), format!("{}: {e}", crate::input_name(path, *form)))
+        };
         let changed = || named(io::Error::other("the file changed during the build"));
-        let mut file = crate::open_input(path, *stored).map_err(named)?;
+        let mut file = crate::open_input(path, *form).map_err(named)?;
         let side = plan.chunking.window as usize - 1;
         let mut data = std::mem::take(&mut self.data);
         data.clear();
@@ -796,7 +802,7 @@ fn pair(kind: Kind, gram: u32, relative: u32) -> u32 {
 fn shingle(
     scratch: &mut Scratch,
     table: &File,
-    inputs: &[(u64, PathBuf, bool)],
+    inputs: &[(u64, PathBuf, Form)],
     plan: Option<&Plan>,
     options: &BuildOptions,
 ) -> Result<()> {
@@ -1390,7 +1396,7 @@ fn final_merge(
 /// The rows of the segment's file table: the inputs' ids beside the sizes
 /// and hashes the build recorded.
 fn entries<'a>(
-    inputs: &'a [(u64, PathBuf, bool)],
+    inputs: &'a [(u64, PathBuf, Form)],
     table: &'a [u8],
 ) -> impl ExactSizeIterator<Item = FileEntry> + 'a {
     inputs.iter().zip(table.chunks_exact(ENTRY_LEN)).map(|(input, row)| FileEntry {
@@ -1400,8 +1406,18 @@ fn entries<'a>(
     })
 }
 
+/// What the build fingerprint holds of an input file. A pack grows, but the
+/// range of one of its samples never changes. Other inputs keep the text
+/// they had before packs, so a build begun by an older ursadb carries on.
+fn fingerprint_of(stat: &fs::Metadata, form: Form) -> io::Result<String> {
+    Ok(match form {
+        Form::Pack { .. } => format!("\0{form:?}\n"),
+        _ => format!("\0{} {:?} {}\n", stat.len(), stat.modified()?, form == Form::Zstd),
+    })
+}
+
 /// Builds the segment at `segment` from `inputs`: catalog id, path, and
-/// whether the file is a stored sample (see [`crate::open_input`]). A
+/// how the file keeps its content (see [`crate::open_input`]). A
 /// file's id in the segment is its position in the list.
 ///
 /// The build works in a directory of its own that it creates inside
@@ -1419,7 +1435,7 @@ fn entries<'a>(
 pub fn build(
     segment: &Path,
     scratch: &Path,
-    inputs: &[(u64, PathBuf, bool)],
+    inputs: &[(u64, PathBuf, Form)],
     options: &BuildOptions,
 ) -> Result<BuildStats> {
     if options.workers == 0 || options.fan_in < 2 {
@@ -1477,12 +1493,14 @@ pub fn build(
         chunking.checked()?;
         hasher.update(format!("{chunking:?}\n"));
     }
-    for (catalog_id, path, stored) in inputs {
-        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    for (catalog_id, path, form) in inputs {
+        let named = |e: io::Error| {
+            io::Error::new(e.kind(), format!("{}: {e}", crate::input_name(path, *form)))
+        };
         let stat = fs::metadata(path).map_err(named)?;
         hasher.update(catalog_id.to_le_bytes());
         hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update(format!("\0{} {:?} {stored}\n", stat.len(), stat.modified()?));
+        hasher.update(fingerprint_of(&stat, *form)?);
     }
     let fingerprint: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     let table_len = (ENTRY_LEN * inputs.len()) as u64;
@@ -1577,11 +1595,21 @@ mod tests {
         merger.encode(1, &mut part, 0, &starts[1..2], &starts[2..]).unwrap();
     }
 
-    fn write_inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, bool)> {
+    #[test]
+    fn whole_files_keep_their_fingerprint_text() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let stat = file.as_file().metadata().unwrap();
+        let old =
+            |stored: bool| format!("\0{} {:?} {stored}\n", stat.len(), stat.modified().unwrap());
+        assert_eq!(fingerprint_of(&stat, Form::Raw).unwrap(), old(false));
+        assert_eq!(fingerprint_of(&stat, Form::Zstd).unwrap(), old(true));
+    }
+
+    fn write_inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, Form)> {
         let write = |(i, data)| {
             let path = dir.join(format!("file{i}"));
             fs::write(&path, data).unwrap();
-            (i as u64, path, false)
+            (i as u64, path, Form::Raw)
         };
         files.iter().enumerate().map(write).collect()
     }

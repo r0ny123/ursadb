@@ -288,55 +288,97 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Opens an input file to read its content: as it is, or, when `stored`,
-/// as a sample kept as zstd frames, which reads as the bytes they hold.
-pub fn open_input(path: &std::path::Path, stored: bool) -> std::io::Result<Box<dyn std::io::Read>> {
-    let file = std::fs::File::open(path)?;
-    if stored {
-        return Ok(Box::new(Stored { frame: next_frame(file, 0)? }));
+/// How a build input keeps its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// The file's bytes as they are.
+    Raw,
+    /// A sample stored as checksummed zstd frames, which reads as the bytes
+    /// they hold.
+    Zstd,
+    /// Such frames, `len` bytes of a pack file from `offset`.
+    Pack { offset: u64, len: u64 },
+}
+
+/// How errors name an input: its path, and the range of a pack.
+pub fn input_name(path: &std::path::Path, form: Form) -> String {
+    match form {
+        Form::Pack { offset, len } => format!("{}@{offset}+{len}", path.display()),
+        _ => path.display().to_string(),
     }
-    Ok(Box::new(file))
+}
+
+/// Opens an input file to read its content, as `form` says it is kept.
+pub fn open_input(path: &std::path::Path, form: Form) -> std::io::Result<Box<dyn std::io::Read>> {
+    let file = std::fs::File::open(path)?;
+    let (start, len) = match form {
+        Form::Raw => return Ok(Box::new(file)),
+        Form::Zstd => (0, file.metadata()?.len()),
+        Form::Pack { offset, len } => (offset, len),
+    };
+    let window = Window { file, start, len, at: 0 };
+    Ok(Box::new(Stored { frame: next_frame(window, 0)? }))
 }
 
 /// A stored sample, read a frame at a time. Every frame must carry a
 /// checksum; a damaged, cut short or unchecked frame is an error, never a
 /// shorter file.
 struct Stored {
-    frame: Option<zstd::Decoder<'static, std::io::BufReader<std::fs::File>>>,
+    frame: Option<zstd::Decoder<'static, std::io::BufReader<Window>>>,
 }
 
-/// The frame at offset `at` of `file`, or None at the end of a file that
-/// had one before.
-fn next_frame(
-    mut file: std::fs::File,
+/// `len` bytes of `file` from `start`, read with pread: a frame that runs
+/// past the end is cut short.
+struct Window {
+    file: std::fs::File,
+    start: u64,
+    len: u64,
     at: u64,
-) -> std::io::Result<Option<zstd::Decoder<'static, std::io::BufReader<std::fs::File>>>> {
-    use std::io::{Error, ErrorKind, Seek, SeekFrom};
-    use std::os::unix::fs::FileExt;
-    if at > 0 && at == file.metadata()?.len() {
+}
+
+impl std::io::Read for Window {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let want = buf.len().min(usize::try_from(self.len - self.at).unwrap_or(usize::MAX));
+        let read = self.file.read_at(&mut buf[..want], self.start + self.at)?;
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
+/// The frame at offset `at` of `window`, or None at the end of a window
+/// that had one before.
+fn next_frame(
+    mut window: Window,
+    at: u64,
+) -> std::io::Result<Option<zstd::Decoder<'static, std::io::BufReader<Window>>>> {
+    use std::io::{Error, ErrorKind, Read};
+    if at > 0 && at == window.len {
         return Ok(None);
     }
     // Magic number, then the frame header descriptor: bit 2 says checksum.
     let mut head = [0; 5];
-    file.read_exact_at(&mut head, at)?;
+    window.at = at;
+    window.read_exact(&mut head)?;
     if head[..4] != [0x28, 0xb5, 0x2f, 0xfd] || head[4] & 4 == 0 {
         return Err(Error::new(ErrorKind::InvalidData, "not a checksummed zstd frame"));
     }
-    file.seek(SeekFrom::Start(at))?;
-    Ok(Some(zstd::Decoder::new(file)?.single_frame()))
+    window.at = at;
+    Ok(Some(zstd::Decoder::new(window)?.single_frame()))
 }
 
 impl std::io::Read for Stored {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::Seek;
         while let Some(frame) = &mut self.frame {
             let read = frame.read(buf)?;
             if read > 0 || buf.is_empty() {
                 return Ok(read);
             }
             let rest = self.frame.take().unwrap().finish();
-            let at = (&mut rest.get_ref()).stream_position()? - rest.buffer().len() as u64;
-            self.frame = next_frame(rest.into_inner(), at)?;
+            let unread = rest.buffer().len() as u64;
+            let window = rest.into_inner();
+            let at = window.at - unread;
+            self.frame = next_frame(window, at)?;
         }
         Ok(0)
     }
