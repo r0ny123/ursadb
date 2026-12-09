@@ -8,6 +8,8 @@
 //!   of `floor(log2(universe / count))` bits packed LSB first, then a unary
 //!   high-bit vector, both rounded up to whole bytes.
 
+use std::ops::Range;
+
 use crate::reader::Touched;
 use crate::{Error, Result};
 
@@ -231,6 +233,39 @@ pub struct Postings<'a> {
     body: &'a [u8],
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PostingCursor {
+    index: usize,
+    // Byte offset for varints, high bit offset for Elias-Fano.
+    pos: usize,
+    // Previous id for varints.
+    prev: u64,
+}
+
+pub(crate) struct PostingRange<'a> {
+    pub(crate) posting: Postings<'a>,
+    start: PostingCursor,
+    count: usize,
+}
+
+impl PostingRange<'_> {
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn decode(&self, ids: &mut Vec<u32>, touched: &mut Touched) -> Result<()> {
+        if self.count == self.posting.count {
+            self.posting.prefetch();
+        }
+        self.posting.decode_from(self.start, self.count, ids, touched)
+    }
+}
+
+fn high_bits_from(high: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
+    let base = pos / 8 * 8;
+    set_bits(&high[pos / 8..]).map(move |bit| base + bit).skip_while(move |&bit| bit < pos)
+}
+
 impl<'a> Postings<'a> {
     /// Reads the list that starts at `input[0]`; also returns the tag length.
     pub(crate) fn parse(input: &'a [u8], universe: u64) -> Result<(Self, usize)> {
@@ -253,6 +288,97 @@ impl<'a> Postings<'a> {
         self.count
     }
 
+    pub(crate) fn whole(self) -> PostingRange<'a> {
+        PostingRange { posting: self, start: PostingCursor::default(), count: self.count }
+    }
+
+    /// The entries between two cursors in this list.
+    pub(crate) fn between(self, cursors: &Range<PostingCursor>) -> PostingRange<'a> {
+        PostingRange {
+            posting: self,
+            start: cursors.start,
+            count: cursors.end.index - cursors.start.index,
+        }
+    }
+
+    /// Moves a cursor forward to the first entry at or above `bound`.
+    pub(crate) fn advance(
+        self,
+        mut cursor: PostingCursor,
+        bound: u32,
+        touched: &mut Touched,
+    ) -> Result<PostingCursor> {
+        let bound = u64::from(bound);
+        if cursor.index == self.count {
+            return Ok(cursor);
+        }
+        if !self.ef {
+            let start = cursor.pos;
+            while cursor.index < self.count {
+                let (id, len) = self.varint(cursor)?;
+                if id >= bound {
+                    touched.add(&self.body[start..cursor.pos + len]);
+                    return Ok(cursor);
+                }
+                cursor = PostingCursor { index: cursor.index + 1, pos: cursor.pos + len, prev: id };
+            }
+            touched.add(&self.body[start..cursor.pos]);
+            return Ok(cursor);
+        }
+
+        let ef = Ef::new(self.count, self.universe);
+        let (low, high) = self.body.split_at(ef.low_bytes);
+        let bucket = bound >> ef.low_bits;
+        let start = cursor.pos / 8;
+        // The high part of a set bit is the number of zeros before it. Skip
+        // whole words until a word could contain the boundary bucket.
+        let mut word_end = start;
+        for word in high[start..].chunks_exact(8) {
+            word_end += 8;
+            let word = u64::from_le_bytes(word.try_into().unwrap()) >> (cursor.pos % 8);
+            let index = cursor.index + word.count_ones() as usize;
+            let pos = (cursor.pos / 8 + 8) * 8;
+            if index >= self.count || ((pos - index) as u64) >= bucket {
+                break;
+            }
+            cursor.index = index;
+            cursor.pos = pos;
+        }
+        let mut high_end = high.len();
+        let mut lows = cursor.index..cursor.index;
+        for bit in high_bits_from(high, cursor.pos) {
+            let upper = (bit - cursor.index) as u64;
+            if upper >= bucket {
+                if lows.is_empty() {
+                    lows.start = cursor.index;
+                }
+                lows.end = cursor.index + 1;
+                let id = (upper << ef.low_bits) | read_low(low, cursor.index, ef.low_bits);
+                if id >= self.universe {
+                    return Err(Error::Corrupt("posting ids not ascending or out of range"));
+                }
+                if id >= bound {
+                    high_end = bit / 8 + 1;
+                    break;
+                }
+            }
+            cursor.index += 1;
+            cursor.pos = bit + 1;
+            if cursor.index == self.count {
+                high_end = cursor.pos.div_ceil(8);
+                break;
+            }
+        }
+        if bound >= self.universe && cursor.index != self.count {
+            return Err(Error::Corrupt("missing posting ids"));
+        }
+        touched.add(&high[start..high_end.max(word_end)]);
+        if !lows.is_empty() {
+            touched.add(&low[lows.start * ef.low_bits / 8..(lows.end * ef.low_bits).div_ceil(8)]);
+        }
+        Ok(cursor)
+    }
+
     /// Encoded length without the tag.
     pub(crate) fn byte_len(&self) -> Result<usize> {
         if self.ef {
@@ -269,7 +395,7 @@ impl<'a> Postings<'a> {
 
     /// Asks the system to start reading the list from the file, for a
     /// caller that found it by lookup and is about to decode it.
-    pub(crate) fn prefetch(&self) {
+    fn prefetch(&self) {
         // The varint coding is only used where it is the shorter one. The
         // lookup has read the start of the list already.
         let len = self.body.len().min(Ef::new(self.count, self.universe).byte_len());
@@ -280,39 +406,57 @@ impl<'a> Postings<'a> {
 
     /// Replaces `ids` with the list's file ids, ascending.
     pub fn decode(&self, ids: &mut Vec<u32>) -> Result<()> {
-        self.decode_counted(ids, &mut Touched::off())
+        self.decode_from(PostingCursor::default(), self.count, ids, &mut Touched::off())
     }
 
-    /// [`decode`](Self::decode), counting the encoded bytes it reads.
-    pub(crate) fn decode_counted(&self, ids: &mut Vec<u32>, touched: &mut Touched) -> Result<()> {
+    fn varint(self, cursor: PostingCursor) -> Result<(u64, usize)> {
+        let (gap, len) = get_vlq(&self.body[cursor.pos..])?;
+        let id = cursor.prev + gap;
+        if (cursor.index > 0 && gap == 0) || id >= self.universe {
+            return Err(Error::Corrupt("posting ids not ascending or out of range"));
+        }
+        Ok((id, len))
+    }
+
+    fn decode_from(
+        &self,
+        mut cursor: PostingCursor,
+        count: usize,
+        ids: &mut Vec<u32>,
+        touched: &mut Touched,
+    ) -> Result<()> {
         ids.clear();
-        ids.reserve(self.count);
+        ids.reserve(count);
+        let start = cursor.pos;
         if !self.ef {
-            let (mut pos, mut id) = (0, 0);
-            for i in 0..self.count {
-                let (gap, len) = get_vlq(&self.body[pos..])?;
-                id += gap;
-                // The range check must come before the cast below: gaps are
-                // up to 35 bits, ids must fit the 32-bit universe.
-                if (i > 0 && gap == 0) || id >= self.universe {
-                    return Err(Error::Corrupt("posting ids not ascending or out of range"));
-                }
+            for _ in 0..count {
+                let (id, len) = self.varint(cursor)?;
                 ids.push(id as u32);
-                pos += len;
+                cursor = PostingCursor { index: cursor.index + 1, pos: cursor.pos + len, prev: id };
             }
-            touched.add(&self.body[..pos]);
+            touched.add(&self.body[start..cursor.pos]);
             return Ok(());
         }
-        for id in Ef::new(self.count, self.universe).values(self.body, self.count) {
+        let ef = Ef::new(self.count, self.universe);
+        let (low, high) = self.body.split_at(ef.low_bytes);
+        let first = cursor.index;
+        for bit in high_bits_from(high, start).take(count) {
+            let id = (((bit - cursor.index) as u64) << ef.low_bits)
+                | read_low(low, cursor.index, ef.low_bits);
             if id >= self.universe || ids.last().is_some_and(|&last| u64::from(last) >= id) {
                 return Err(Error::Corrupt("posting ids not ascending or out of range"));
             }
             ids.push(id as u32);
+            cursor.index += 1;
+            cursor.pos = bit + 1;
         }
-        if ids.len() != self.count {
+        if ids.len() != count {
             return Err(Error::Corrupt("missing posting ids"));
         }
-        touched.add(self.body);
+        if count != 0 {
+            touched.add(&low[first * ef.low_bits / 8..(cursor.index * ef.low_bits).div_ceil(8)]);
+            touched.add(&high[start / 8..cursor.pos.div_ceil(8)]);
+        }
         Ok(())
     }
 
@@ -348,6 +492,38 @@ mod tests {
             assert_eq!(list.to_vec().unwrap(), ids);
             assert_eq!(tag_len + list.byte_len().unwrap(), used);
             codecs[usize::from(list.ef)] += 1;
+        }
+        assert!(codecs[0] > 0 && codecs[1] > 0);
+    }
+
+    #[test]
+    fn posting_ranges_match_decoded_lists() {
+        let mut codecs = [0; 2];
+        for ids in [
+            vec![0, 1, 123, 4095],
+            (0..4096).collect(),
+            (0..4096).filter(|i| i % 8 == 0 || i % 127 == 0).collect(),
+        ] {
+            let mut bytes = Vec::new();
+            put_list(&mut bytes, &ids, 4096);
+            let (list, _) = Postings::parse(&bytes, 4096).unwrap();
+            codecs[usize::from(list.ef)] += 1;
+            for step in [1, 7, 64, 233] {
+                let mut cursor = PostingCursor::default();
+                let mut decoded = Vec::new();
+                let mut touched = Touched::off();
+                for lo in (0..4096).step_by(step * 2) {
+                    let hi = (lo + step as u32).min(4096);
+                    let start = list.advance(cursor, lo, &mut touched).unwrap();
+                    cursor = list.advance(start, hi, &mut touched).unwrap();
+                    let range = list.between(&(start..cursor));
+                    let index = |bound| ids.partition_point(|&id| id < bound);
+                    let expected = &ids[index(lo)..index(hi)];
+                    assert_eq!(range.count(), expected.len());
+                    range.decode(&mut decoded, &mut touched).unwrap();
+                    assert_eq!(decoded, expected);
+                }
+            }
         }
         assert!(codecs[0] > 0 && codecs[1] > 0);
     }

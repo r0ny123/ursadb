@@ -7,7 +7,8 @@
 
 use s2core::{
     build, compact, compact_with_buffer, select, select_count, BuildOptions, Builder, Chunking,
-    Error, Kind, Query, Segment, Slice, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
+    Error, FileEntry, Kind, Query, Segment, SegmentWriter, Slice, UnitTable, CAP_ALL, CAP_G3,
+    CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -708,16 +709,22 @@ fn compacted_chunked_slices_keep_local_missing_gram_checks() {
     let root = dir.path();
     let chunking = Chunking::new(16, 16, 16, 8).unwrap();
     let slice = Some("0..2048".parse::<Slice>().unwrap());
-    let build = |id, data: &[u8]| {
+    let build = |id, data: Option<&[u8]>| {
         let path = root.join(format!("part{id}"));
         let mut builder = Builder::chunked(CAP_G4, slice, chunking).unwrap();
-        builder.add(id, data).unwrap();
+        if let Some(data) = data {
+            builder.add(id, data).unwrap();
+        }
         builder.finish(&path).unwrap();
         Segment::open(&path).unwrap()
     };
-    let inputs = [build(1, b"aaaa"), build(2, b"bbbb")];
-    let path = root.join("compacted");
-    compact(&path, root, &inputs).unwrap();
+    let inputs = [build(1, Some(b"aaaa")), build(2, Some(b"bbbb")), build(3, None)];
+    let first = root.join("compacted");
+    compact(&first, root, &inputs[..3]).unwrap();
+    let path = root.join("recompacted");
+    let upper = [build(5, None), Segment::open(&first).unwrap(), build(4, Some(b""))];
+    let sources = [&inputs[0], &inputs[1], &inputs[2], &upper[0], &upper[2]];
+    compact(&path, root, &upper).unwrap();
     let output = Segment::open(&path).unwrap();
     output.verify().unwrap();
     assert_eq!(output.slice(), slice);
@@ -725,16 +732,91 @@ fn compacted_chunked_slices_keep_local_missing_gram_checks() {
     let b = Query::Lit(b"bbbb".to_vec());
     let outside = Query::Lit(vec![0xff; 4]);
     let combined = Query::And(vec![a.clone(), b, outside.clone()]);
-    let sources = [&inputs[0], &inputs[1]];
     for (query, expected) in [
-        (Query::Near(Box::new(a), 8), vec![1]),
+        (Query::Near(Box::new(a.clone()), 8), vec![1]),
         (combined.clone(), vec![]),
-        (Query::Near(Box::new(combined), 8), vec![]),
+        (Query::Near(Box::new(combined.clone()), 8), vec![]),
+        (Query::Or(vec![Query::Near(Box::new(a), 8), combined]), vec![1]),
     ] {
         assert_eq!(select(&sources, &query, None).unwrap().ids, expected);
         assert_eq!(select(&[&output], &query, None).unwrap().ids, expected);
     }
     assert!(matches!(select(&[&output], &outside, None), Err(Error::OutsideSlice)));
+}
+
+fn grouped_query_posting_reads(fallback: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let chunking = Chunking::new(16, 16, 16, 8).unwrap();
+    let slice = Some("0..2048".parse::<Slice>().unwrap());
+    let long = root.join("long");
+    // Make the low parts occupy several pages even on systems with large pages.
+    // SAFETY: _SC_PAGESIZE is a valid selector and takes no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
+    let units = (128 * page).max(1 << 20);
+    let mut writer =
+        SegmentWriter::create(&long, CAP_G4, slice, 2).unwrap().chunked(units).unwrap();
+    writer
+        .push(Kind::G4, u32::from_be_bytes(*b"aaaa"), &(0..units).step_by(8).collect::<Vec<_>>())
+        .unwrap();
+    writer.push(Kind::G4, u32::from_be_bytes(*b"bbbb"), &[1]).unwrap();
+    let size = u64::from(units) * 16;
+    let table = UnitTable::new(chunking, [size, size], units, |add| {
+        for unit in (0..units).filter(|&unit| unit != 1) {
+            add(0, unit);
+        }
+        add(1, 1);
+    });
+    let files = [
+        FileEntry { catalog_id: 0, size: size - 16, sha256: [0; 32] },
+        FileEntry { catalog_id: 1, size: 16, sha256: [1; 32] },
+    ];
+    writer.finish_chunked(files, &table).unwrap();
+
+    let short = |id, data: &[u8]| {
+        let path = root.join(format!("part{id}"));
+        let mut builder = Builder::chunked(CAP_G4, slice, chunking).unwrap();
+        builder.add(id, data).unwrap();
+        builder.finish(&path).unwrap();
+        Segment::open(&path).unwrap()
+    };
+    let inputs = [Segment::open(&long).unwrap(), short(2, b"aaaacccc"), short(3, b"zzzz")];
+    let path = root.join("compacted");
+    compact(&path, root, &inputs).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    let sources = [&inputs[0], &inputs[1], &inputs[2]];
+
+    let lit = |word: &[u8]| Query::Lit(word.to_vec());
+    let pair = Query::And(vec![lit(b"aaaa"), lit(b"bbbb")]);
+    let full = select(&[&segment], &Query::Near(Box::new(pair.clone()), 8), None).unwrap();
+    assert!(full.ids.is_empty());
+    let (query, expected) = if fallback {
+        let outside = Query::And(vec![lit(b"aaaa"), lit(b"zzzz"), lit(&[0xff; 4])]);
+        let near = Query::Near(Box::new(Query::And(vec![lit(b"aaaa"), lit(b"cccc")])), 8);
+        (Query::Or(vec![outside, near]), vec![2])
+    } else {
+        (pair, vec![1])
+    };
+    let result = select(&[&segment], &query, None).unwrap();
+    assert_eq!(select(&sources, &query, None).unwrap().ids, expected);
+    assert_eq!(result.ids, expected);
+    assert!(result.complete && full.complete);
+    assert!(
+        result.bytes_touched < full.bytes_touched,
+        "read {} bytes with a shortcut, {} with a full intersection",
+        result.bytes_touched,
+        full.bytes_touched
+    );
+}
+
+#[test]
+fn grouped_shortcut_reads_less_than_a_full_posting() {
+    grouped_query_posting_reads(false);
+}
+
+#[test]
+fn grouped_slice_fallback_reads_less_than_a_full_posting() {
+    grouped_query_posting_reads(true);
 }
 
 #[test]
