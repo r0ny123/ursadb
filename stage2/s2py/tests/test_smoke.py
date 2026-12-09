@@ -1,6 +1,7 @@
 import json
 import mmap
 from pathlib import Path
+import struct
 
 import pytest
 import s2py
@@ -28,6 +29,26 @@ def test_select_with_bytes():
     assert (ids, complete) == ([1000], True)
     pages = -(-seg.byte_len // mmap.PAGESIZE)
     assert 0 < touched <= pages * mmap.PAGESIZE
+
+
+def test_select_ids_matches_the_list_api():
+    seg = s2py.open(FIXTURE)
+    segments = [FIXTURE, seg]
+    for ir in ('"all"', '{"lit":"68656c6c"}', '{"lit":"00000000"}'):
+        ids, complete, touched = s2py.select(segments, ir, with_bytes=True)
+        packed, packed_complete, packed_touched = s2py.select_ids(segments, ir, with_bytes=True)
+        assert isinstance(packed, bytes)
+        assert packed == struct.pack(f"<{len(ids)}Q", *ids)
+        assert (packed_complete, packed_touched) == (complete, touched)
+    assert s2py.select_ids([seg], '"all"', 0) == (b"", False)
+
+
+def test_select_count_on_unique_catalog_ids():
+    seg = s2py.open(FIXTURE)
+    assert s2py.select_count([FIXTURE], '"all"') == (4, True)
+    assert s2py.select_count([seg], '{"lit":"68656c6c"}') == (1, True)
+    assert s2py.select_count([seg], '{"lit":"00000000"}') == (0, True)
+    assert s2py.select_count([seg], '"all"', 0) == (0, False)
 
 
 def test_unknown_ir_is_refused():

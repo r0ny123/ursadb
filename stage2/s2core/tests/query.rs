@@ -1,6 +1,6 @@
 use s2core::{
-    select, Builder, Error, FileEntry, Kind, Query, Segment, SegmentWriter, CAP_ALL, CAP_G3,
-    CAP_G4, CAP_SIZE, CAP_W4,
+    select, select_count, Builder, Error, FileEntry, Kind, Query, Segment, SegmentWriter, CAP_ALL,
+    CAP_G3, CAP_G4, CAP_SIZE, CAP_W4,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -59,6 +59,21 @@ fn ids(segments: &[&Segment], json: &str) -> Vec<u64> {
     let res = select(segments, &q(json), None).unwrap();
     assert!(res.complete);
     res.ids
+}
+
+#[test]
+fn count_matches_in_disjoint_segments() {
+    let (_a, a) = build_segment(&[(100, b"abcd".to_vec()), (2, b"xy".to_vec())], CAP_ALL);
+    let (_b, b) = build_segment(&[(9, b"abcdz".to_vec()), (5, vec![])], CAP_ALL);
+    let segments = [&Segment::open(&a).unwrap(), &Segment::open(&b).unwrap()];
+    for json in [r#""all""#, r#"{"lit":"61626364"}"#, r#"{"filesize_lt":2}"#, r#"{"lit":"78797a"}"#]
+    {
+        assert_eq!(
+            select_count(&segments, &q(json), None).unwrap(),
+            (ids(&segments, json).len() as u64, true)
+        );
+    }
+    assert_eq!(select_count(&segments, &Query::All, Some(Instant::now())).unwrap(), (0, false));
 }
 
 /// The exact per-file model: the grams a file has, as the segment indexes them.

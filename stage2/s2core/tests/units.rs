@@ -6,8 +6,8 @@
 //! that do not hold the bytes close enough together.
 
 use s2core::{
-    build, compact, compact_with_buffer, select, BuildOptions, Builder, Chunking, Error, Kind,
-    Query, Segment, Slice, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
+    build, compact, compact_with_buffer, select, select_count, BuildOptions, Builder, Chunking,
+    Error, Kind, Query, Segment, Slice, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -604,6 +604,11 @@ fn compacted_chunked_queries_equal_the_union() {
             let actual = select(&[&merged], &query, None).unwrap();
             assert!(expected.complete && actual.complete);
             assert_eq!(actual.ids, expected.ids, "seed {seed}, {query:?}");
+            // The inputs share catalog ids, which a count does not dedupe.
+            let per_input: u64 =
+                sources.iter().map(|s| select(&[*s], &query, None).unwrap().ids.len() as u64).sum();
+            let counted = select_count(&[&merged], &query, None).unwrap();
+            assert_eq!(counted, (per_input, true), "seed {seed}, {query:?}");
         };
         check(Query::All);
         check(near(Query::Lit(wide.clone()), 8));
