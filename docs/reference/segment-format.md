@@ -32,6 +32,7 @@ The file ends with the magic again, as a trailer.
 | 8 | `CAP_SIZE` | Size column present |
 | 16 | `CAP_SLICE` | Partial segment: holds only a slice of gram space |
 | 32 | `CAP_UNITS` | Chunked segment: g4 and w4 lists hold unit ids |
+| 64 | `CAP_UNIT_GROUPS` | Original file and unit ranges in a compacted chunked segment |
 
 The low 16 bits are required: a reader refuses a segment with a bit there that it does not know (`unknown capability bits`), because skipping an index it cannot read could return fewer files than it should. The high 16 bits are optional: they mark additions that do not change what the known sections mean, and a reader ignores the ones it does not know. A reader also ignores sections with ids it does not know. So version 1 can grow new sections without a new major version. Any other major version is refused (`unsupported segment version`).
 
@@ -66,6 +67,8 @@ Three u16: start, end and step of the partitions held. Only the canonical form i
 ### Units
 
 The header, 40 bytes: window, shortest, average and longest chunk length (u32 each); unit count, bytes of all files and bytes of the distinct chunks (u64 each). Then `unit count + 1` u64 values: where each unit's files start, and where the last one's end, as indexes into the u32 file ids that follow. Each unit's file ids are ascending. See [Index chunks for proximity queries](../how-to/chunked-segments.md#how-it-works).
+
+Compaction adds the byte counts of the inputs. With `CAP_UNIT_GROUPS`, the file ids are followed by pairs of u32 values giving one past the last file and one past the last unit of each original range. The total file and unit counts give the last range's ends. The file ends increase strictly. Unit ends can repeat for ranges with files that have no units. Each unit's files belong to its range.
 
 ## Posting lists
 

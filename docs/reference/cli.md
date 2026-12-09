@@ -59,7 +59,7 @@ Output, unless `--reference`:
 s2 compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ```
 
-Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions and must not be chunked. They are taken as they are; `s2 verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
+Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `s2 verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
 
 | Option | Default | Meaning |
 | --- | --- | --- |

@@ -26,15 +26,17 @@ flowchart LR
 What you get:
 
 - The files keep their order: those of the first input first, then those of the second, and so on.
-- The result is byte for byte the segment that one build over all the files, in that order, would write.
+- For whole-file inputs, the result is byte for byte the segment that one build over all the files, in that order, would write.
+- For chunked inputs, the result keeps each input's chunks and seams, including chunks that also appear in another input.
 - Queries return the same catalog ids from the result as from the inputs together.
 
 ## Requirements
 
 - All inputs must have the same capabilities and the same partitions. A [partial segment](build-an-index.md#build-part-of-gram-space) only merges with partial segments of the same slice. Otherwise: `s2: invalid input: segments differ in capabilities or slice`.
-- Chunked segments (built with `--chunk-bytes`) cannot be compacted: `s2: invalid input: chunked segments cannot be compacted`.
+- Chunked segments (built with `--chunk-bytes`) must all have the same shortest, average and longest chunk lengths and the same proximity window: `s2: invalid input: segments differ in chunk parameters`. Chunked and whole-file segments do not mix: `s2: invalid input: cannot mix chunked and unchunked segments`.
+- Compacting chunked segments sets a new required format bit in the result, so `s2` and mquery builds from before chunked compaction refuse to open it. Upgrade every reader before you compact chunked segments.
 - The output must not exist yet: `s2: entity already exists`.
-- The inputs together must hold fewer than 2^32 files: `s2: invalid input: too many files for one segment`.
+- The inputs together must hold fewer than 2^32 files, and fewer than 2^32 files and units combined: `s2: invalid input: too many files for one segment`, or `too many files and units for one segment`.
 
 `s2 compact` trusts its inputs and does not verify them in full. If you are not sure an input is sound, run [`s2 verify`](verify-a-segment.md) on it first.
 
