@@ -25,10 +25,11 @@
 //!
 //! Chunks are the same unit when their bytes are equal; a hash only finds
 //! the ones to compare. Seams are the same unit when their two chunks are.
-//! Unit ids are dense and local to the segment, in order of first use:
+//! A build assigns dense ids in order of first use:
 //! going through the files in id order, each file's chunks in order, a chunk
 //! not seen before takes the next id, and then so does its seam with the
-//! chunk before it, if that pair was not seen before.
+//! chunk before it, if that pair was not seen before. Compaction appends the
+//! units of each input segment, keeping its chunks and seams intact.
 
 use crate::{Error, Result};
 
@@ -142,6 +143,29 @@ impl Chunking {
 /// The length of the fixed part of the units section.
 pub(crate) const UNITS_HEADER_LEN: usize = 40;
 
+pub(crate) fn group_ends(bytes: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    bytes.as_chunks::<8>().0.iter().map(|pair| {
+        let (files, units) = pair.split_at(4);
+        (
+            u32::from_le_bytes(files.try_into().unwrap()),
+            u32::from_le_bytes(units.try_into().unwrap()),
+        )
+    })
+}
+
+pub(crate) fn unit_header(
+    chunking: Chunking,
+    count: u32,
+    [input_bytes, unique_bytes]: [u64; 2],
+) -> Vec<u8> {
+    let mut header = Vec::with_capacity(UNITS_HEADER_LEN);
+    header.extend(chunking.words().iter().flat_map(|word| word.to_le_bytes()));
+    header.extend(
+        [u64::from(count), input_bytes, unique_bytes].into_iter().flat_map(u64::to_le_bytes),
+    );
+    header
+}
+
 /// The units of a chunked segment and the files each one is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitTable {
@@ -208,12 +232,7 @@ impl UnitTable {
 
     /// The section's bytes, a piece at a time.
     pub(crate) fn write(&self, mut out: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let mut header = Vec::with_capacity(UNITS_HEADER_LEN);
-        header.extend(self.chunking.words().iter().flat_map(|word| word.to_le_bytes()));
-        for word in [u64::from(self.unit_count()), self.input_bytes, self.unique_bytes] {
-            header.extend(word.to_le_bytes());
-        }
-        out(&header)?;
+        out(&unit_header(self.chunking, self.unit_count(), [self.input_bytes, self.unique_bytes]))?;
         let mut bytes = Vec::with_capacity(1 << 16);
         for words in self.starts.chunks(1 << 13) {
             bytes.clear();

@@ -49,6 +49,15 @@ fn compact_workers_produce_the_same_sliced_segment() {
 
 #[test]
 fn killed_compaction_never_publishes_a_partial_segment() {
+    kills_during_compaction(false);
+}
+
+#[test]
+fn killed_chunked_compaction_never_publishes_a_partial_segment() {
+    kills_during_compaction(true);
+}
+
+fn kills_during_compaction(chunked: bool) {
     let dir = tempfile::tempdir().unwrap();
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() as u64 | 1;
     println!("seed {seed}");
@@ -70,16 +79,20 @@ fn killed_compaction_never_publishes_a_partial_segment() {
         manifests[3] += &line;
     }
     let inputs = ["part0", "part1", "part2"];
-    for (name, manifest) in inputs.iter().chain(&["reference"]).zip(manifests) {
+    let names = inputs.iter().chain((!chunked).then_some(&"reference"));
+    for (name, manifest) in names.zip(manifests) {
         let list = dir.path().join("manifest");
         std::fs::write(&list, manifest).unwrap();
         let segment = dir.path().join(name);
-        let reference = Path::new("--reference");
-        assert!(s2(&[Path::new("build"), &segment, &list, reference]).status().unwrap().success());
+        let mut build = s2(&[Path::new("build"), &segment, &list]);
+        build.arg("--reference");
+        if chunked {
+            build.args(["--chunk-bytes", "2048"]);
+        }
+        assert!(build.status().unwrap().success());
         std::fs::remove_file(list).unwrap();
     }
     let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
-    let reference = read("reference");
     let before = inputs.map(read);
 
     let segment = dir.path().join("segment");
@@ -89,10 +102,12 @@ fn killed_compaction_never_publishes_a_partial_segment() {
     let start = Instant::now();
     assert!(compact().status().unwrap().success());
     let whole = start.elapsed().as_millis() as u64;
-    // Nothing is left beside the files but the four segments and the result.
+    let reference = if chunked { read("segment") } else { read("reference") };
+    assert!(s2(&[Path::new("verify"), &segment]).status().unwrap().success());
+    // Nothing is left beside the files and segments.
     let settled = || {
         assert!(read("segment") == reference);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 24 + 5);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 24 + 4 + usize::from(!chunked));
     };
     settled();
     let mut published = 0;

@@ -469,9 +469,9 @@ fn damaged_segments_are_refused() {
     assert!(matches!(open(&bytes), Err(Error::UnsupportedVersion(2))));
 
     let mut bytes = good.clone();
-    bytes[12] |= 0x40;
+    bytes[12] |= 0x80; // 0x40 is the unit-groups bit
     reseal(&mut bytes);
-    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x40))));
+    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x80))));
 
     // Any header byte, including the reserved word and the checksum itself.
     let header_len = header_len(&good);
