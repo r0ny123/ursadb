@@ -65,3 +65,20 @@ def test_verify_checksums_rejects_a_damaged_section(tmp_path):
     damaged.write_bytes(data)
     with pytest.raises(ValueError, match="checksum"):
         ursadb.open(damaged).verify_checksums()
+
+
+def test_open_reads_a_fast_copy(tmp_path):
+    data = bytearray(FIXTURE.read_bytes())
+    (count,) = struct.unpack_from("<H", data, 10)
+    table = [struct.unpack_from("<IIQQ", data, 32 + 24 * i) for i in range(count)]
+    header_len = 32 + 24 * count + 8
+    # The fast copy: the header, then every section but the posting lists (ids 0, 2, 4).
+    copy = bytes(data[:header_len])
+    for section, _, offset, length in table:
+        if section not in (0, 2, 4):
+            copy += bytes(data[offset : offset + length])
+            data[offset : offset + length] = b"\xff" * length
+    (tmp_path / "seg").write_bytes(data)
+    (tmp_path / "seg.fast").write_bytes(copy)
+    seg = ursadb.open(tmp_path / "seg", fast_dir=tmp_path)
+    assert ursadb.select([seg], '{"lit":"68656c6c"}') == ([1000], True)

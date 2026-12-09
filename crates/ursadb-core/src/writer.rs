@@ -390,7 +390,7 @@ impl Partition {
 }
 
 /// `path` with a suffix no other writer uses, ending in `.tmp`.
-fn temp_path(path: &Path) -> PathBuf {
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let unique = COUNTER.fetch_add(1, Ordering::Relaxed);

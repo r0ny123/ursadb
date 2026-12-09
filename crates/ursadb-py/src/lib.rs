@@ -26,14 +26,21 @@ pub struct PySegment {
 #[pymethods]
 impl PySegment {
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        Self::open(path)
+    #[pyo3(signature = (path, fast_dir=None))]
+    fn new(path: PathBuf, fast_dir: Option<PathBuf>) -> PyResult<Self> {
+        Self::open(path, fast_dir)
     }
 
+    /// Reads every section but the posting lists from the segment's fast
+    /// copy in `fast_dir`, if it has a matching one there.
     #[staticmethod]
-    fn open(path: PathBuf) -> PyResult<Self> {
-        let seg = CoreSegment::open(&path).map_err(to_py_err)?;
-        Ok(Self { inner: Arc::new(seg) })
+    #[pyo3(signature = (path, fast_dir=None))]
+    fn open(path: PathBuf, fast_dir: Option<PathBuf>) -> PyResult<Self> {
+        let seg = match fast_dir {
+            Some(dir) => CoreSegment::open_with_fast_copy(&path, &dir),
+            None => CoreSegment::open(&path),
+        };
+        Ok(Self { inner: Arc::new(seg.map_err(to_py_err)?) })
     }
 
     #[getter]
@@ -71,10 +78,11 @@ enum SegmentInput {
     Path(PathBuf),
 }
 
-/// Opens one segment file.
+/// Opens one segment file, with its fast copy in `fast_dir` if given.
 #[pyfunction]
-fn open(path: PathBuf) -> PyResult<PySegment> {
-    PySegment::open(path)
+#[pyo3(signature = (path, fast_dir=None))]
+fn open(path: PathBuf, fast_dir: Option<PathBuf>) -> PyResult<PySegment> {
+    PySegment::open(path, fast_dir)
 }
 
 /// Selects sorted candidate catalog ids for `ir`, the translator IR as JSON,

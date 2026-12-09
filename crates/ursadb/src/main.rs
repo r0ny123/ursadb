@@ -39,6 +39,11 @@ const USAGE: &str = "usage:
                                 at most 8)
       --scratch DIR             an existing directory on the filesystem of
                                 SEGMENT to work in (default: beside it)
+  ursadb fast-copy SEGMENT FAST_DIR
+      Copies every section of SEGMENT but its posting lists into FAST_DIR,
+      as SEGMENT's file name plus .fast. Lookups read mostly those sections,
+      so FAST_DIR can be a small, faster disk. Run it again after replacing
+      SEGMENT; an outdated or unreadable copy is ignored.
   ursadb info SEGMENT
   ursadb verify SEGMENT
   ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
@@ -46,6 +51,8 @@ const USAGE: &str = "usage:
   ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
   ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
   ursadb --help | --version
+
+The commands that read segments take --fast-dir FAST_DIR to use their fast copies.
 
 RULES_JSONL lines are {\"rule\": ANY, \"ir\": IR}; dump-rules prints {\"rule\": ANY, \"ids\": [...]} lines.
 Options may come before or after the paths.";
@@ -181,6 +188,7 @@ fn info(segment: &Segment) -> Result<()> {
         print_units(&units);
     }
     println!("bytes\t{}", segment.byte_len());
+    println!("fast copy\t{}", if segment.has_fast_copy() { "in use" } else { "none" });
     let len = |id: usize| segment.sections()[id].map_or(0, |section| section.len);
     for kind in Kind::ALL {
         let id = 2 * kind as usize;
@@ -254,8 +262,16 @@ fn read_rules(path: &str) -> Result<Vec<RuleEntry>> {
     Ok(rules)
 }
 
-fn open_segments(paths: &[&str]) -> Result<Vec<Segment>> {
-    paths.iter().map(|p| Segment::open(Path::new(p)).map_err(Into::into)).collect()
+fn open_segment(path: &str, fast_dir: Option<&str>) -> Result<Segment> {
+    let segment = match fast_dir {
+        Some(dir) => Segment::open_with_fast_copy(Path::new(path), Path::new(dir)),
+        None => Segment::open(Path::new(path)),
+    };
+    segment.map_err(|e| format!("{path}: {e}").into())
+}
+
+fn open_segments(paths: &[&str], fast_dir: Option<&str>) -> Result<Vec<Segment>> {
+    paths.iter().map(|path| open_segment(path, fast_dir)).collect()
 }
 
 /// Takes the value of a numeric option out of `flags`.
@@ -269,7 +285,8 @@ where
     Ok(flags.remove(name).map(str::parse).transpose()?)
 }
 
-/// The `--deadline-ms` option, the only one `select` and `dump-rules` take.
+/// The `--deadline-ms` option, the only one `select` and `dump-rules` take
+/// besides `--fast-dir`.
 fn take_deadline(mut flags: HashMap<&str, &str>) -> Result<Option<u64>> {
     let deadline_ms = take_number(&mut flags, "--deadline-ms")?;
     if !flags.is_empty() {
@@ -278,7 +295,8 @@ fn take_deadline(mut flags: HashMap<&str, &str>) -> Result<Option<u64>> {
     Ok(deadline_ms)
 }
 
-fn cmd_select(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
+fn cmd_select(args: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
+    let fast_dir = flags.remove("--fast-dir");
     let deadline_ms = take_deadline(flags)?;
     let [ir_path, seg_paths @ ..] = args else {
         return Err(USAGE.into());
@@ -287,7 +305,7 @@ fn cmd_select(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
         return Err(USAGE.into());
     }
     let query = Query::from_json(&read_text(ir_path)?)?;
-    let segments = open_segments(seg_paths)?;
+    let segments = open_segments(seg_paths, fast_dir)?;
     let refs: Vec<&Segment> = segments.iter().collect();
     let deadline = deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let res = select(&refs, &query, deadline)?;
@@ -299,7 +317,8 @@ fn cmd_select(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_dump_rules(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
+fn cmd_dump_rules(args: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
+    let fast_dir = flags.remove("--fast-dir");
     let deadline_ms = take_deadline(flags)?;
     let [rules_path, seg_paths @ ..] = args else {
         return Err(USAGE.into());
@@ -308,7 +327,7 @@ fn cmd_dump_rules(args: &[&str], flags: HashMap<&str, &str>) -> Result<()> {
         return Err(USAGE.into());
     }
     let rules = read_rules(rules_path)?;
-    let segments = open_segments(seg_paths)?;
+    let segments = open_segments(seg_paths, fast_dir)?;
     let refs: Vec<&Segment> = segments.iter().collect();
     let mut out = BufWriter::new(io::stdout().lock());
     for entry in &rules {
@@ -334,6 +353,7 @@ fn cmd_bench(args: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
     let warmup: usize = take_number(&mut flags, "--warmup")?.unwrap_or(1);
     let iters: usize = take_number(&mut flags, "--iters")?.unwrap_or(10);
     let deadline_ms: Option<u64> = take_number(&mut flags, "--deadline-ms")?;
+    let fast_dir = flags.remove("--fast-dir");
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
@@ -347,7 +367,7 @@ fn cmd_bench(args: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
     if rules.is_empty() {
         return Err("no rules in input".into());
     }
-    let segments = open_segments(seg_paths)?;
+    let segments = open_segments(seg_paths, fast_dir)?;
     let refs: Vec<&Segment> = segments.iter().collect();
     let run_one = |query: &Query| -> Result<(u128, bool)> {
         let deadline = deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -404,8 +424,8 @@ fn run(mut args: Vec<&str>) -> Result<()> {
         }
         _ => {}
     }
+    let mut flags = take_options(&mut args)?;
     if matches!(args.first(), Some(&"build" | &"compact" | &"select" | &"dump-rules" | &"bench")) {
-        let flags = take_options(&mut args)?;
         return match args[..] {
             ["build", segment, manifest] => build(segment, manifest, flags),
             ["compact", output, ref inputs @ ..] if !inputs.is_empty() => {
@@ -417,11 +437,20 @@ fn run(mut args: Vec<&str>) -> Result<()> {
             _ => Err(USAGE.into()),
         };
     }
+    let fast_dir = flags.remove("--fast-dir");
+    if !flags.is_empty() {
+        return Err(USAGE.into());
+    }
     match args[..] {
-        ["info", segment] => info(&Segment::open(Path::new(segment))?),
-        ["verify", segment] => Ok(Segment::open(Path::new(segment))?.verify()?),
+        ["fast-copy", segment, dir] if fast_dir.is_none() => {
+            let copy = Segment::write_fast_copy(Path::new(segment), Path::new(dir))?;
+            println!("fast copy\t{}\t{}", copy.display(), std::fs::metadata(&copy)?.len());
+            Ok(())
+        }
+        ["info", segment] => info(&open_segment(segment, fast_dir)?),
+        ["verify", segment] => Ok(open_segment(segment, fast_dir)?.verify()?),
         ["dump-postings", segment, kind, ref gram @ ..] if gram.len() <= 1 => {
-            dump_postings(&Segment::open(Path::new(segment))?, kind, gram.first().copied())
+            dump_postings(&open_segment(segment, fast_dir)?, kind, gram.first().copied())
         }
         _ => Err(USAGE.into()),
     }

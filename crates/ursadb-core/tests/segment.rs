@@ -617,3 +617,93 @@ fn a_directory_offset_near_the_top_of_the_address_space_does_not_panic() {
         while let Ok(Some(_)) = cursor.next() {}
     }
 }
+
+#[test]
+fn a_fast_copy_serves_everything_but_the_posting_lists() {
+    let files = corpus();
+    let (dir, path) = build(&files, CAP_ALL);
+    let fast = tempfile::tempdir().unwrap();
+    assert!(!Segment::open_with_fast_copy(&path, fast.path()).unwrap().has_fast_copy());
+    Segment::write_fast_copy(&path, fast.path()).unwrap();
+    let segment = Segment::open_with_fast_copy(&path, fast.path()).unwrap();
+    assert!(segment.has_fast_copy());
+    assert_matches(&segment, &files);
+    // Copies made at the same time each write a file of their own.
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| Segment::write_fast_copy(&path, fast.path()).unwrap());
+        }
+    });
+    let names: Vec<_> =
+        std::fs::read_dir(fast.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["segment.fast"]);
+    assert_matches(&Segment::open_with_fast_copy(&path, fast.path()).unwrap(), &files);
+    // A copy that cannot be read is ignored, like one that is too short or too long.
+    assert!(!Segment::open_with_fast_copy(&path, &path).unwrap().has_fast_copy());
+    let copy_path = fast.path().join("segment.fast");
+    let copy = std::fs::read(&copy_path).unwrap();
+    for len in [copy.len() - 1, copy.len() + 1] {
+        let mut wrong = copy.clone();
+        wrong.resize(len, 0);
+        std::fs::write(&copy_path, &wrong).unwrap();
+        assert!(!Segment::open_with_fast_copy(&path, fast.path()).unwrap().has_fast_copy());
+    }
+    // Damage in the copy itself is found by the checksum pass.
+    let mut damaged = copy.clone();
+    let header = 32 + 24 * segment.section_table().len() + 8;
+    damaged[header] ^= 1;
+    std::fs::write(&copy_path, &damaged).unwrap();
+    let broken = Segment::open_with_fast_copy(&path, fast.path()).unwrap();
+    assert!(broken.has_fast_copy());
+    assert!(matches!(broken.verify_checksums(), Err(Error::Checksum("g4 directory"))));
+    std::fs::write(&copy_path, &copy).unwrap();
+
+    // Damage every section of the segment that the copy holds: lookups
+    // still answer, and only the full checksum pass sees it.
+    let mut lists = Vec::new();
+    for kind in Kind::ALL {
+        let mut cursor = segment.cursor(kind).unwrap();
+        while let Some((gram, list)) = cursor.next().unwrap() {
+            lists.push((kind, gram, list.to_vec().unwrap()));
+        }
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    for section in segment.section_table().iter().filter(|s| !matches!(s.id, 0 | 2 | 4)) {
+        bytes[section.offset..][..section.len].fill(0xff);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let segment = Segment::open_with_fast_copy(&path, fast.path()).unwrap();
+    for (kind, gram, ids) in lists {
+        assert_eq!(segment.postings(kind, gram).unwrap().unwrap().to_vec().unwrap(), ids);
+    }
+    assert_eq!((segment.file_id(3).unwrap().0, segment.size(3).unwrap()), (1003, 3));
+    assert!(matches!(segment.verify_checksums(), Err(Error::Checksum("g4 directory"))));
+
+    // A copy made from another segment of the same name is ignored.
+    std::fs::remove_file(&path).unwrap();
+    let mut builder = Builder::new(CAP_ALL, None);
+    for (i, data) in small().iter().enumerate() {
+        builder.add(1000 + i as u64, data).unwrap();
+    }
+    builder.finish(&path).unwrap();
+    let segment = Segment::open_with_fast_copy(&path, fast.path()).unwrap();
+    assert!(!segment.has_fast_copy());
+    assert_matches(&segment, &small());
+    std::fs::write(fast.path().join("segment.fast"), b"").unwrap();
+    assert!(!Segment::open_with_fast_copy(&path, fast.path()).unwrap().has_fast_copy());
+    drop(dir);
+
+    // Chunked and sliced: the units and slice sections come from the copy too.
+    let (dir, path) = (tempfile::tempdir().unwrap(), fast.path().join("chunked"));
+    let chunking = Chunking::new(256, 256, 256, 64).unwrap();
+    let mut builder =
+        Builder::chunked(CAP_ALL, Some("0..2048".parse().unwrap()), chunking).unwrap();
+    for (i, data) in corpus().iter().enumerate() {
+        builder.add(i as u64, data).unwrap();
+    }
+    builder.finish(&path).unwrap();
+    Segment::write_fast_copy(&path, dir.path()).unwrap();
+    let segment = Segment::open_with_fast_copy(&path, dir.path()).unwrap();
+    assert!(segment.has_fast_copy());
+    segment.verify().unwrap();
+}
