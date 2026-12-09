@@ -52,6 +52,11 @@
 //! its files start and end in the u32 file ids that follow, ascending per
 //! unit. The bit is a required one: a reader that took unit ids for file
 //! ids would return the wrong files.
+//! With `CAP_UNIT_GROUPS`, pairs of u32 file and unit ends follow the file ids
+//! in that section. Each pair ends one original segment's range, in order.
+//! The last pair is implicit from the total counts. File ends increase
+//! strictly, and unit ends may repeat where files have no units. Queries
+//! use these ranges for the file-level posting-list shortcut.
 //!
 //! Posting lists are described in `codec.rs`. A directory finds a list in
 //! three steps, splitting the gram into 10 + 10 + 12 bits:
@@ -105,6 +110,7 @@ pub const CAP_ALL: u32 = CAP_G4 | CAP_W4 | CAP_G3 | CAP_SIZE;
 pub const CAP_SLICE: u32 = 16;
 /// Set by the writer when the posting lists hold units, not files; see [`units`].
 pub const CAP_UNITS: u32 = 32;
+pub(crate) const CAP_UNIT_GROUPS: u32 = 64;
 
 /// Capability bits a reader must know to open a segment; the rest are optional.
 pub const CAP_REQUIRED_MASK: u32 = 0xffff;

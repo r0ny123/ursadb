@@ -3,8 +3,10 @@
 //! The files of the inputs keep their order: those of the first segment come
 //! first, then those of the second, and so on, so a file's new id is its old
 //! one plus the file counts of the segments before its own. The list of a
-//! gram is then its lists in the inputs put end to end, and the result is,
-//! byte for byte, the segment a single build over all the files would write.
+//! gram is then its lists in the inputs put end to end. For whole-file
+//! segments the result is the same as one build over all the files.
+//! A chunked merge also appends the units in input order, keeping each
+//! chunk or seam and the files it belongs to.
 //!
 //! Workers merge independent gram partitions. The writer appends them in
 //! order, so the result is independent of how many workers were used.
@@ -17,10 +19,11 @@
 
 use crate::parallel::{lock_dir, sync_dir};
 use crate::reader::{Cursor, PartitionStart, RELEASE_BYTES};
+use crate::units::{group_ends, unit_header};
 use crate::writer::{part_paths, Partition};
 use crate::{
-    beside, BuildOptions, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice, CAP_ALL,
-    CAP_SIZE, PARTITIONS,
+    beside, BuildOptions, Chunking, Error, FileEntry, Kind, Result, Segment, SegmentWriter, Slice,
+    CAP_ALL, CAP_SIZE, CAP_UNITS, CAP_UNIT_GROUPS, PARTITIONS,
 };
 use std::cmp::Reverse;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
@@ -107,8 +110,8 @@ pub(crate) fn holds(
 
 /// Merges `inputs`, in this order, into one segment at `output`.
 ///
-/// The inputs must agree in capabilities and slice. They are only read, and
-/// trusted to be what [`Segment::verify`] accepts.
+/// The inputs must agree in capabilities, slice and chunk parameters. They
+/// are only read, and trusted to be what [`Segment::verify`] accepts.
 ///
 /// The work is done in a directory of its own that this creates inside
 /// `scratch`, an existing directory on the filesystem of `output`. The
@@ -118,7 +121,7 @@ pub(crate) fn holds(
 /// leaves the directory behind. Calling this again then starts over, or, if
 /// the segment had been published already, just tidies up: a segment found
 /// at `output` beside such a directory counts as published if it has the
-/// capabilities, the slice and, row for row, the files of the inputs.
+/// capabilities, the slice and, row for row, the files and units of the inputs.
 pub fn compact(output: &Path, scratch: &Path, inputs: &[Segment]) -> Result<()> {
     compact_with_workers(output, scratch, inputs, BuildOptions::default().workers)
 }
@@ -151,16 +154,7 @@ pub fn compact_with_buffer(
     if inputs.iter().any(|input| shape(input) != shape(first)) {
         return Err(Error::Invalid("segments differ in capabilities or slice"));
     }
-    // Their lists hold unit ids, which the merge below would take for files.
-    if inputs.iter().any(|input| input.units().is_some()) {
-        return Err(Error::Invalid("chunked segments cannot be compacted"));
-    }
-    let mut files = 0u32;
-    for input in inputs {
-        files = files
-            .checked_add(input.file_count())
-            .ok_or(Error::Invalid("too many files for one segment"))?;
-    }
+    let compaction = Compaction::new(inputs)?;
     let name = output.file_name().ok_or(Error::Invalid("segment path has no file name"))?;
     let mut dir = OsString::from("s2-compact-");
     dir.push(name);
@@ -179,8 +173,10 @@ pub fn compact_with_buffer(
             lock => lock?,
         };
         let (caps, slice) = shape(first);
-        let same =
-            |published: Segment| holds(&published, caps, slice, inputs.iter().flat_map(table));
+        let same = |published: Segment| {
+            holds(&published, caps, slice, inputs.iter().flat_map(table))
+                && compaction.matches_units(&published)
+        };
         if !Segment::open(output).is_ok_and(same) {
             return Err(exists());
         }
@@ -195,42 +191,198 @@ pub fn compact_with_buffer(
         Err(e) => return Err(e.into()),
     }
     let _lock = own(&dir)?;
-    let merged = merge(&dir, output, inputs, files, workers, buffer);
+    let merged = compaction.merge(&dir, output, workers, buffer);
     // Nothing in the directory is of use to another attempt.
     let removed = remove(&dir);
     merged?;
     Ok(removed?)
 }
 
-/// Writes the segment in `dir` and publishes it.
-fn merge(
-    dir: &Path,
-    output: &Path,
-    inputs: &[Segment],
+#[derive(Clone, Copy, Default)]
+struct Counts {
     files: u32,
-    workers: usize,
-    buffer: usize,
-) -> Result<()> {
-    let (caps, slice) = (inputs[0].capabilities() & CAP_ALL, inputs[0].slice());
-    // The id of each input's first file in the output.
-    let offsets: Vec<u32> = inputs
-        .iter()
-        .scan(0, |next, input| Some(std::mem::replace(next, *next + input.file_count())))
-        .collect();
-    let mut writer = SegmentWriter::create_in(dir, output, caps, slice, files)?;
-    for kind in Kind::ALL.into_iter().filter(|kind| caps & kind.cap() != 0) {
-        if workers == 1 {
-            let cursors = inputs
-                .iter()
-                .zip(&offsets)
-                .map(|(input, &offset)| Ok((input.cursor(kind)?, offset)))
-                .collect::<Result<_>>()?;
-            MergeLists::default().write(cursors, &mut writer, kind)?;
-        } else {
-            merge_partitions(&mut writer, dir, kind, inputs, &offsets, files, workers, buffer)?;
+    units: u32,
+}
+
+impl Counts {
+    fn add(self, files: u32, units: u32) -> Result<Self> {
+        let files = self
+            .files
+            .checked_add(files)
+            .ok_or(Error::Invalid("too many files for one segment"))?;
+        let units = self
+            .units
+            .checked_add(units)
+            .filter(|units| units.checked_add(files).is_some())
+            .ok_or(Error::Invalid("too many files and units for one segment"))?;
+        Ok(Self { files, units })
+    }
+}
+
+struct Compaction<'a> {
+    inputs: &'a [Segment],
+    offsets: Vec<Counts>,
+    total: Counts,
+    chunking: Option<Chunking>,
+    bytes: [u64; 2],
+    groups: Vec<(u32, u32)>,
+}
+
+impl<'a> Compaction<'a> {
+    fn new(inputs: &'a [Segment]) -> Result<Self> {
+        let chunking = inputs[0].units().map(|units| units.chunking);
+        let mut total = Counts::default();
+        let mut offsets = Vec::with_capacity(inputs.len());
+        let mut groups = Vec::new();
+        let mut bytes = [0u64; 2];
+        for input in inputs {
+            let units = input.units();
+            if units.is_some() != chunking.is_some() {
+                return Err(Error::Invalid("cannot mix chunked and unchunked segments"));
+            }
+            let first = total;
+            offsets.push(first);
+            total = total.add(input.file_count(), units.map_or(0, |units| units.count))?;
+            if let Some(units) = units {
+                if Some(units.chunking) != chunking {
+                    return Err(Error::Invalid("segments differ in chunk parameters"));
+                }
+                for (sum, add) in bytes.iter_mut().zip([units.input_bytes, units.unique_bytes]) {
+                    *sum =
+                        sum.checked_add(add).ok_or(Error::Invalid("chunk byte count overflow"))?;
+                }
+                groups.extend(
+                    group_ends(input.unit_group_bytes())
+                        .map(|(file, unit)| (first.files + file, first.units + unit)),
+                );
+                if input.file_count() != 0 {
+                    groups.push((total.files, total.units));
+                } else if units.count != 0 {
+                    return Err(Error::Corrupt("units without files"));
+                }
+            }
+        }
+        // The last group's ends are the counts already in the headers.
+        groups.pop();
+        Ok(Self { inputs, offsets, total, chunking, bytes, groups })
+    }
+
+    fn matches_units(&self, published: &Segment) -> bool {
+        match (self.chunking, published.unit_bytes()) {
+            (None, None) => true,
+            (Some(chunking), Some(mut stored)) => {
+                self.write_units(chunking, &mut |bytes| {
+                    stored = stored.strip_prefix(bytes).ok_or(Error::Corrupt("different units"))?;
+                    Ok(())
+                })
+                .is_ok()
+                    && stored.is_empty()
+            }
+            _ => false,
         }
     }
-    writer.finish(inputs.iter().flat_map(table))
+
+    /// Copies the unit table in columns, shifting membership offsets and file ids.
+    fn write_units(
+        &self,
+        chunking: Chunking,
+        out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        out(&unit_header(chunking, self.total.units, self.bytes))?;
+        let mut buf = Vec::with_capacity(1 << 16);
+        {
+            let mut push = |bytes: &[u8]| -> Result<()> {
+                buf.extend_from_slice(bytes);
+                if buf.len() >= 1 << 16 {
+                    out(&buf)?;
+                    buf.clear();
+                }
+                Ok(())
+            };
+            let mut base = 0u64;
+            push(&0u64.to_le_bytes())?;
+            for input in self.inputs {
+                let (starts, files) = input.unit_columns();
+                let limit = (files.len() / 4) as u64;
+                let mut prev = 0;
+                let mut starts = starts.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes);
+                if starts.next() != Some(0) {
+                    return Err(Error::Corrupt("unit memberships do not start at zero"));
+                }
+                let next =
+                    base.checked_add(limit).ok_or(Error::Invalid("too many unit memberships"))?;
+                for end in starts {
+                    if end <= prev || end > limit {
+                        return Err(Error::Corrupt("unit membership bounds"));
+                    }
+                    push(&(base + end).to_le_bytes())?;
+                    prev = end;
+                }
+                base = next;
+            }
+            for (input, first) in self.inputs.iter().zip(&self.offsets) {
+                for &id in input.unit_columns().1.as_chunks::<4>().0 {
+                    let id = u32::from_le_bytes(id);
+                    if id >= input.file_count() {
+                        return Err(Error::Corrupt("unit file out of range"));
+                    }
+                    push(&(first.files + id).to_le_bytes())?;
+                }
+            }
+            for &(file, unit) in &self.groups {
+                push(&file.to_le_bytes())?;
+                push(&unit.to_le_bytes())?;
+            }
+        }
+        out(&buf)
+    }
+
+    /// Writes the segment in `dir` and publishes it.
+    fn merge(&self, dir: &Path, output: &Path, workers: usize, buffer: usize) -> Result<()> {
+        let inputs = self.inputs;
+        let (caps, slice) = (inputs[0].capabilities() & CAP_ALL, inputs[0].slice());
+        let mut writer = SegmentWriter::create_in(dir, output, caps, slice, self.total.files)?;
+        if self.chunking.is_some() {
+            writer = writer.chunked(self.total.units)?;
+        }
+        for kind in Kind::ALL.into_iter().filter(|kind| caps & kind.cap() != 0) {
+            let ids = |counts: Counts| {
+                if self.chunking.is_some() && kind.lists_units() {
+                    counts.units
+                } else {
+                    counts.files
+                }
+            };
+            let offsets: Vec<_> = self.offsets.iter().copied().map(ids).collect();
+            if workers == 1 {
+                let cursors = inputs
+                    .iter()
+                    .zip(&offsets)
+                    .map(|(input, &offset)| Ok((input.cursor(kind)?, offset)))
+                    .collect::<Result<_>>()?;
+                MergeLists::default().write(cursors, &mut writer, kind)?;
+            } else {
+                merge_partitions(
+                    &mut writer,
+                    dir,
+                    kind,
+                    inputs,
+                    &offsets,
+                    ids(self.total),
+                    workers,
+                    buffer,
+                )?;
+            }
+        }
+        let files = inputs.iter().flat_map(table);
+        match self.chunking {
+            None => writer.finish(files),
+            Some(chunking) => {
+                let caps = CAP_UNITS | if self.groups.is_empty() { 0 } else { CAP_UNIT_GROUPS };
+                writer.finish_with_units(files, caps, |out| self.write_units(chunking, out))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,7 +392,7 @@ fn merge_partitions(
     kind: Kind,
     inputs: &[Segment],
     offsets: &[u32],
-    files: u32,
+    universe: u32,
     workers: usize,
     buffer: usize,
 ) -> Result<()> {
@@ -313,9 +465,9 @@ fn merge_partitions(
                 jobs.send((part, encoded, done)).unwrap();
                 (part, result)
             };
-            let files = u64::from(files);
+            let universe = u64::from(universe);
             let mut pending: VecDeque<_> =
-                initial.into_iter().map(|part| submit(part, Partition::new(files))).collect();
+                initial.into_iter().map(|part| submit(part, Partition::new(universe))).collect();
             // Keep the same number of partitions in flight and write in gram order.
             while let Some((_, result)) = pending.pop_front() {
                 let Some(mut encoded) =
@@ -325,7 +477,7 @@ fn merge_partitions(
                 };
                 writer.push_partition(kind, &mut encoded)?;
                 if let Some(next) = parts.next() {
-                    encoded.reset(files);
+                    encoded.reset(universe);
                     pending.push_back(submit(next, encoded));
                 }
             }
@@ -404,5 +556,21 @@ impl MergeLists {
         }
         cursors.iter_mut().for_each(|(cursor, _)| cursor.release());
         current.map_or(Ok(true), |gram| push(gram, ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_and_unit_counts_must_fit_together() {
+        let almost_full = Counts { files: u32::MAX - 2, units: 1 };
+        let full = almost_full.add(0, 1).unwrap();
+        assert_eq!(full.files + full.units, u32::MAX);
+        assert!(full.add(1, 0).is_err());
+        assert!(full.add(0, 1).is_err());
+        assert!(full.add(0, u32::MAX).is_err());
+        assert!(Counts { files: u32::MAX, units: 0 }.add(1, 0).is_err());
     }
 }

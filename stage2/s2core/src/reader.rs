@@ -1,12 +1,12 @@
 //! Memory-mapped segment reader.
 
 use crate::codec::{bitmap_rank, put_list, read_low, select, set_bits, Ef, Postings};
-use crate::units::UNITS_HEADER_LEN;
+use crate::units::{group_ends, UNITS_HEADER_LEN};
 use crate::writer::{Directory, Out};
 use crate::{
     header_len, Chunking, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN,
-    CAP_ALL, CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, CAP_UNITS, FILE_ID_LEN, MAGIC,
-    NODE_BITMAP_LEN, SECTION_ENTRY_LEN, SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES,
+    CAP_ALL, CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, CAP_UNITS, CAP_UNIT_GROUPS, FILE_ID_LEN,
+    MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN, SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES,
     SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
 };
 use memmap2::{Advice, Mmap};
@@ -201,32 +201,40 @@ pub struct Units {
     pub chunking: Chunking,
     /// Chunks and seams together.
     pub count: u32,
-    /// Bytes of all the files, and of the distinct chunks among them.
+    /// Bytes of all the files, and of the distinct chunks in each build.
     pub input_bytes: u64,
     pub unique_bytes: u64,
     pub section: Section,
 }
 
 impl Units {
-    fn parse(map: &[u8], section: Section) -> Option<Self> {
-        let bytes = map[section.offset..][..section.len].first_chunk::<UNITS_HEADER_LEN>()?;
+    fn parse(map: &[u8], section: Section, files: u32, grouped: bool) -> Option<(Self, usize)> {
+        let data = &map[section.offset..][..section.len];
+        let bytes = data.first_chunk::<UNITS_HEADER_LEN>()?;
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         // The window is what queries rely on; only lengths a builder takes are accepted.
         let chunking = Chunking::new(word(4), word(8), word(12), word(0)).ok()?;
         let count = u32::try_from(long(16)).ok()?;
-        let starts = UNITS_HEADER_LEN + 8 * (count as usize + 1);
-        if starts > section.len {
+        let starts =
+            UNITS_HEADER_LEN.checked_add(8usize.checked_mul((count as usize).checked_add(1)?)?)?;
+        let memberships = usize::try_from(u64_at(data, starts - 8).ok()?).ok()?;
+        let files_end = memberships.checked_mul(4)?.checked_add(starts)?;
+        let groups = data.get(files_end..)?;
+        if grouped == groups.is_empty() || !groups.len().is_multiple_of(8) {
             return None;
         }
-        let memberships = usize::try_from(u64_at(map, section.offset + starts - 8).ok()?).ok()?;
-        (memberships.checked_mul(4)?.checked_add(starts)? == section.len).then_some(Self {
-            chunking,
-            count,
-            input_bytes: long(24),
-            unique_bytes: long(32),
-            section,
-        })
+        let (mut prev_file, mut prev_unit) = (0, 0);
+        for (file, unit) in group_ends(groups) {
+            if !(prev_file < file && file < files && prev_unit <= unit && unit <= count) {
+                return None;
+            }
+            (prev_file, prev_unit) = (file, unit);
+        }
+        Some((
+            Self { chunking, count, input_bytes: long(24), unique_bytes: long(32), section },
+            files_end,
+        ))
     }
 }
 
@@ -236,6 +244,8 @@ pub struct Segment {
     caps: u32,
     slice: Option<Slice>,
     units: Option<Units>,
+    /// The end of the membership column, relative to the units section.
+    unit_files_end: usize,
     files: u32,
     /// Every section in the table, including ones with ids this reader does not know.
     table: Vec<Section>,
@@ -388,7 +398,8 @@ impl Segment {
             return Err(Error::Checksum("header"));
         }
         let caps = u32::from_le_bytes(map[12..16].try_into().unwrap());
-        let unknown = caps & CAP_REQUIRED_MASK & !(CAP_ALL | CAP_SLICE | CAP_UNITS);
+        let unknown =
+            caps & CAP_REQUIRED_MASK & !(CAP_ALL | CAP_SLICE | CAP_UNITS | CAP_UNIT_GROUPS);
         if unknown != 0 {
             return Err(Error::UnknownCapabilities(unknown));
         }
@@ -465,14 +476,17 @@ impl Segment {
             _ => return Err(Error::Corrupt("sections do not match the capabilities")),
         };
         let stored = table.iter().find(|section| section.id as usize == SECTION_UNITS);
-        let units = match (caps & CAP_UNITS != 0, stored) {
-            (false, None) => None,
+        let grouped = caps & CAP_UNIT_GROUPS != 0;
+        let (units, unit_files_end) = match (caps & CAP_UNITS != 0, stored) {
+            (false, None) if !grouped => (None, 0),
             (true, Some(&section)) => {
-                Some(Units::parse(&map, section).ok_or(Error::Corrupt("units section header"))?)
+                let (units, end) = Units::parse(&map, section, files, grouped)
+                    .ok_or(Error::Corrupt("units section header"))?;
+                (Some(units), end)
             }
             _ => return Err(Error::Corrupt("sections do not match the capabilities")),
         };
-        Ok(Self { map, caps, slice, units, files, table, sections })
+        Ok(Self { map, caps, slice, units, unit_files_end, files, table, sections })
     }
 
     /// Checks every section's CRC32C without decoding posting lists or directories.
@@ -543,11 +557,21 @@ impl Segment {
             }
         }
         let mut start = 0;
-        for unit in 0..self.units.map_or(0, |units| units.count) {
+        let mut groups = group_ends(self.unit_group_bytes());
+        let unit_count = self.units.map_or(0, |units| units.count);
+        let (mut file_start, mut group) = (0, groups.next().unwrap_or((self.files, unit_count)));
+        for unit in 0..unit_count {
+            while unit == group.1 {
+                file_start = group.0;
+                group = groups.next().unwrap_or((self.files, unit_count));
+            }
             let (files, end) = self.unit_files(unit, &mut Touched::off())?;
             let count = files.len();
             let ascending = files.clone().zip(files.clone().skip(1)).all(|(a, b)| a < b);
-            if !ascending || files.last().is_none_or(|id| id >= self.files) {
+            if !ascending
+                || files.clone().next().is_none_or(|id| id < file_start)
+                || files.last().is_none_or(|id| id >= group.0)
+            {
                 return Err(Error::Corrupt("a unit's files empty, out of range or not ascending"));
             }
             if end - 4 * count != start {
@@ -576,6 +600,21 @@ impl Segment {
         self.units
     }
 
+    pub(crate) fn unit_bytes(&self) -> Option<&[u8]> {
+        self.units.map(|units| &self.map[units.section.offset..][..units.section.len])
+    }
+
+    pub(crate) fn unit_group_bytes(&self) -> &[u8] {
+        self.unit_bytes().map_or(&[], |bytes| &bytes[self.unit_files_end..])
+    }
+
+    /// The unit starts (including the last end) and their file memberships.
+    pub(crate) fn unit_columns(&self) -> (&[u8], &[u8]) {
+        let units = self.units.expect("chunked segment");
+        let columns = &self.map[units.section.offset..][UNITS_HEADER_LEN..self.unit_files_end];
+        columns.split_at(8 * (units.count as usize + 1))
+    }
+
     /// What the ids in the posting lists of `kind` are below: the unit
     /// count where a chunked segment lists units, the file count otherwise.
     fn universe(&self, kind: Kind) -> u64 {
@@ -595,7 +634,8 @@ impl Segment {
         let section = &self.map[units.section.offset..][..units.section.len];
         let bounds = slice(section, UNITS_HEADER_LEN + 8 * unit as usize, 16)?;
         touched.add(bounds);
-        let files = &section[UNITS_HEADER_LEN + 8 * (units.count as usize + 1)..];
+        let files =
+            &section[UNITS_HEADER_LEN + 8 * (units.count as usize + 1)..self.unit_files_end];
         let (start, end) = (offset_at(bounds, 0)?, offset_at(bounds, 8)?);
         let list = start.checked_mul(4).zip(end.checked_mul(4));
         let list = list.and_then(|(start, end)| files.get(start..end));

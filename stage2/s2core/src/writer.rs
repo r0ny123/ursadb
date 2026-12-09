@@ -772,7 +772,7 @@ impl SegmentWriter {
     /// exactly the `file_count` given to [`create`](Self::create), in file-id
     /// order.
     pub fn finish(self, files: impl IntoIterator<Item = FileEntry>) -> Result<()> {
-        self.finish_with(files, None)
+        self.finish_with_units(files, 0, |_| Ok(()))
     }
 
     /// [`finish`](Self::finish) for a [`chunked`](Self::chunked) segment,
@@ -782,17 +782,19 @@ impl SegmentWriter {
         files: impl IntoIterator<Item = FileEntry>,
         units: &UnitTable,
     ) -> Result<()> {
-        self.finish_with(files, Some(units))
+        if Some(units.unit_count()) != self.units || !units.files_below(self.files) {
+            return Err(Error::Invalid("unit table differs from the unit and file counts"));
+        }
+        self.finish_with_units(files, CAP_UNITS, |out| units.write(out))
     }
 
-    fn finish_with(
+    pub(crate) fn finish_with_units(
         mut self,
         files: impl IntoIterator<Item = FileEntry>,
-        units: Option<&UnitTable>,
+        unit_caps: u32,
+        write_units: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        if units.map(UnitTable::unit_count) != self.units
-            || units.is_some_and(|units| !units.files_below(self.files))
-        {
+        if (unit_caps & CAP_UNITS != 0) != self.units.is_some() {
             return Err(Error::Invalid("unit table differs from the unit and file counts"));
         }
         for kind in Kind::ALL {
@@ -830,7 +832,7 @@ impl SegmentWriter {
             self.spans.push((SECTION_SIZES, sizes));
             self.spool.copy_into(spooled, &mut self.out)?;
         }
-        let mut caps = self.caps;
+        let mut caps = self.caps | unit_caps;
         if let Some(slice) = self.slice {
             caps |= CAP_SLICE;
             for word in slice.words() {
@@ -838,9 +840,8 @@ impl SegmentWriter {
             }
             self.spans.push((SECTION_SLICE, self.out.end_section()));
         }
-        if let Some(units) = units {
-            caps |= CAP_UNITS;
-            units.write(|bytes| self.out.write(bytes))?;
+        if self.units.is_some() {
+            write_units(&mut |bytes| self.out.write(bytes))?;
             self.spans.push((SECTION_UNITS, self.out.end_section()));
         }
         self.out.file.write_all(&MAGIC)?;

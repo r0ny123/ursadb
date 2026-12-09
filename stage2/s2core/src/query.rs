@@ -33,9 +33,11 @@
 
 use crate::grams::wide4;
 use crate::reader::{self, Touched};
+use crate::units::group_ends;
 use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::atomic::{self, AtomicBool};
 use std::time::Instant;
 
@@ -295,17 +297,70 @@ fn select_segment(
     let window = segment.units().map(|units| u64::from(units.chunking.window));
     let plan = compile(query, segment.capabilities(), window);
     let mut scratch = Vec::new();
-    match eval_plan(segment, &plan, false, deadline, &mut scratch, touched)? {
-        MatchSet::Empty => Ok(()),
-        MatchSet::All => push_catalog_ids(segment, 0..segment.file_count(), deadline, out, touched),
-        MatchSet::Ids(local) => {
-            for batch in local.chunks(4096) {
-                deadline.check()?;
-                segment.prefetch_file_ids(batch);
-                push_catalog_ids(segment, batch.iter().copied(), deadline, out, touched)?;
+    let mut select = |group, touched: &mut Touched| {
+        let view = View { segment, group };
+        match eval_plan(view, &plan, false, deadline, &mut scratch, touched)? {
+            MatchSet::Empty => Ok(()),
+            MatchSet::All => push_catalog_ids(segment, view.files(), deadline, out, touched),
+            MatchSet::Ids(local) => {
+                for batch in local.chunks(4096) {
+                    deadline.check()?;
+                    segment.prefetch_file_ids(batch);
+                    push_catalog_ids(segment, batch.iter().copied(), deadline, out, touched)?;
+                }
+                Ok(())
+            }
+        }
+    };
+    match select(None, touched) {
+        Err(EvalError::Segment(Error::OutsideSlice)) if !segment.unit_group_bytes().is_empty() => {
+            // A missing gram or an empty intersection can stop an original
+            // input before it is asked for a gram outside its slice.
+            touched.add(segment.unit_group_bytes());
+            for group in groups(segment) {
+                select(Some(group), touched)?;
             }
             Ok(())
         }
+        result => result,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    start: (u32, u32),
+    end: (u32, u32),
+}
+
+impl Group {
+    fn files(self) -> Range<u32> {
+        self.start.0..self.end.0
+    }
+
+    fn ids(self, kind: Kind, ids: &[u32]) -> &[u32] {
+        let range = if kind.lists_units() { self.start.1..self.end.1 } else { self.files() };
+        let from = ids.partition_point(|&id| id < range.start);
+        let to = ids.partition_point(|&id| id < range.end);
+        &ids[from..to]
+    }
+}
+
+fn groups(segment: &Segment) -> impl Iterator<Item = Group> + '_ {
+    let end = (segment.file_count(), segment.units().expect("grouped segment").count);
+    group_ends(segment.unit_group_bytes())
+        .chain([end])
+        .scan((0, 0), |start, end| Some(Group { start: std::mem::replace(start, end), end }))
+}
+
+#[derive(Clone, Copy)]
+struct View<'a> {
+    segment: &'a Segment,
+    group: Option<Group>,
+}
+
+impl View<'_> {
+    fn files(self) -> Range<u32> {
+        self.group.map_or(0..self.segment.file_count(), Group::files)
     }
 }
 
@@ -511,7 +566,7 @@ impl MatchSet {
 /// The ids that match `plan`: of units if `units`, which takes a chunked
 /// segment and a plan from inside a `Near`, and of files otherwise.
 fn eval_plan(
-    segment: &Segment,
+    view: View<'_>,
     plan: &Plan,
     units: bool,
     deadline: Deadline,
@@ -522,17 +577,17 @@ fn eval_plan(
     match plan {
         Plan::All => Ok(MatchSet::All),
         Plan::Empty => Ok(MatchSet::Empty),
-        Plan::Grams(grams) => eval_grams(segment, grams, units, deadline, scratch, touched),
-        Plan::Size(ranges) => {
-            eval_filesize(segment, std::slice::from_ref(ranges), deadline, touched)
-        }
+        Plan::Grams(grams) => eval_grams(view, grams, units, deadline, scratch, touched),
+        Plan::Size(ranges) => eval_filesize(view, std::slice::from_ref(ranges), deadline, touched),
         Plan::And { grams, children, sizes } => {
-            eval_and(segment, grams, children, sizes, units, deadline, scratch, touched)
+            eval_and(view, grams, children, sizes, units, deadline, scratch, touched)
         }
-        Plan::Or(children) => eval_or(segment, children, units, deadline, scratch, touched),
-        Plan::Min(min, args) => eval_min(segment, *min, args, deadline, scratch, touched),
-        Plan::Near(inner) => match eval_plan(segment, inner, true, deadline, scratch, touched)? {
-            MatchSet::Ids(ids) => files_of_units(segment, &ids, deadline, touched),
+        Plan::Or(children) => eval_or(view, children, units, deadline, scratch, touched),
+        Plan::Min(min, args) => eval_min(view, *min, args, deadline, scratch, touched),
+        Plan::Near(inner) => match eval_plan(view, inner, true, deadline, scratch, touched)? {
+            MatchSet::Ids(ids) => {
+                files_of_units(view.segment, &ids, view.files(), deadline, touched)
+            }
             // Every unit is in some file, but not every file has a unit.
             other => Ok(other),
         },
@@ -543,26 +598,27 @@ fn eval_plan(
 fn files_of_units(
     segment: &Segment,
     units: &[u32],
+    range: Range<u32>,
     deadline: Deadline,
     touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
-    let mut found = vec![0u64; (segment.file_count() as usize).div_ceil(64)];
+    let mut found = vec![0u64; range.len().div_ceil(64)];
     for (i, &unit) in units.iter().enumerate() {
         if i & 4095 == 0 {
             deadline.check()?;
         }
         for file in segment.unit_files(unit, touched)?.0 {
-            // A damaged table can name a file the segment does not have.
-            if file >= segment.file_count() {
+            if !range.contains(&file) {
                 return Err(Error::Corrupt("unit file out of range").into());
             }
+            let file = file - range.start;
             found[file as usize / 64] |= 1 << (file % 64);
         }
     }
     let mut files = Vec::new();
     for (at, mut word) in found.into_iter().enumerate() {
         while word != 0 {
-            files.push(at as u32 * 64 + word.trailing_zeros());
+            files.push(range.start + at as u32 * 64 + word.trailing_zeros());
             word &= word - 1;
         }
     }
@@ -573,12 +629,40 @@ fn files_of_units(
 /// taking to its files.
 const UNITS_PER_FILE: usize = 64;
 
+enum GramPosting<'a> {
+    Encoded(Postings<'a>),
+    Decoded(&'a [u32]),
+}
+
+impl GramPosting<'_> {
+    fn count(&self) -> usize {
+        match self {
+            Self::Encoded(posting) => posting.count(),
+            Self::Decoded(ids) => ids.len(),
+        }
+    }
+
+    fn decode(&self, out: &mut Vec<u32>, touched: &mut Touched) -> Result<()> {
+        match self {
+            Self::Encoded(posting) => {
+                posting.prefetch();
+                posting.decode_counted(out, touched)
+            }
+            Self::Decoded(ids) => {
+                out.clear();
+                out.extend_from_slice(ids);
+                Ok(())
+            }
+        }
+    }
+}
+
 fn lookup_grams<'a>(
     segment: &'a Segment,
     grams: &[(Kind, u32)],
     deadline: Deadline,
     touched: &mut Touched,
-) -> EvalResult<Option<Vec<(Kind, Postings<'a>)>>> {
+) -> EvalResult<Option<Vec<(Kind, GramPosting<'a>)>>> {
     // A missing gram rules out the conjunction without reading any posting tags.
     let mut pending = Vec::new();
     for &(kind, gram) in grams {
@@ -600,9 +684,8 @@ fn lookup_grams<'a>(
     let mut lists = Vec::with_capacity(pending.len());
     for (kind, bytes) in pending {
         deadline.check()?;
-        lists.push((kind, segment.parse_list(kind, bytes, touched)?));
+        lists.push((kind, GramPosting::Encoded(segment.parse_list(kind, bytes, touched)?)));
     }
-    lists.sort_unstable_by_key(|(_, list)| list.count());
     Ok(Some(lists))
 }
 
@@ -614,31 +697,75 @@ fn lookup_grams<'a>(
 /// longer than the files still in hand is left out: it would take few of
 /// them away, and leaving a list out only keeps more files.
 fn eval_grams(
-    segment: &Segment,
+    view: View<'_>,
     grams: &[(Kind, u32)],
     units: bool,
     deadline: Deadline,
     scratch: &mut Vec<u32>,
     touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
-    let Some(lists) = lookup_grams(segment, grams, deadline, touched)? else {
+    let segment = view.segment;
+    if let Some(group) = view.group {
+        let mut postings = Vec::with_capacity(grams.len());
+        for &(kind, gram) in grams {
+            deadline.check()?;
+            let Some(bytes) = segment.posting_bytes(kind, gram, touched)? else {
+                return Ok(MatchSet::Empty);
+            };
+            segment.parse_list(kind, bytes, touched)?.decode_counted(scratch, touched)?;
+            let ids = group.ids(kind, scratch);
+            if ids.is_empty() {
+                return Ok(MatchSet::Empty);
+            }
+            postings.push((kind, ids.to_vec()));
+        }
+        let mut local: Vec<_> =
+            postings.iter().map(|(kind, ids)| (*kind, GramPosting::Decoded(ids))).collect();
+        return intersect_postings(view, &mut local, units, deadline, scratch, touched);
+    }
+    let Some(mut lists) = lookup_grams(segment, grams, deadline, touched)? else {
         return Ok(MatchSet::Empty);
     };
-    let chunked = segment.units().is_some();
+    let groups = segment.unit_group_bytes();
+    // With one list, or fewer than 128 units in every list, there is nothing
+    // to skip once at least one candidate file is in hand.
+    if !units
+        && !groups.is_empty()
+        && lists.len() > 1
+        && lists.iter().any(|(kind, list)| kind.lists_units() && skip_unit_list(list.count(), 1))
+    {
+        return eval_grouped_grams(segment, lists, deadline, scratch, touched);
+    }
+    intersect_postings(view, &mut lists, units, deadline, scratch, touched)
+}
+
+fn intersect_postings(
+    view: View<'_>,
+    lists: &mut [(Kind, GramPosting<'_>)],
+    units: bool,
+    deadline: Deadline,
+    scratch: &mut Vec<u32>,
+    touched: &mut Touched,
+) -> EvalResult<MatchSet> {
+    // Check for absent grams before the shortcut can skip any lists.
+    if view.group.is_some() && lists.iter().any(|(_, list)| list.count() == 0) {
+        return Ok(MatchSet::Empty);
+    }
+    let chunked = view.segment.units().is_some();
+    lists.sort_unstable_by_key(|(_, list)| list.count());
     let mut acc: Option<Vec<u32>> = None;
-    for (kind, list) in lists {
+    for (kind, list) in lists.iter() {
         if acc.as_ref().is_some_and(Vec::is_empty) {
             return Ok(MatchSet::Empty);
         }
         deadline.check()?;
         let of_units = chunked && !units && kind.lists_units();
-        if of_units && acc.as_ref().is_some_and(|acc| list.count() / UNITS_PER_FILE > acc.len()) {
+        if of_units && acc.as_ref().is_some_and(|acc| skip_unit_list(list.count(), acc.len())) {
             continue;
         }
-        list.prefetch();
-        list.decode_counted(scratch, touched)?;
+        list.decode(scratch, touched)?;
         if of_units {
-            match files_of_units(segment, scratch, deadline, touched)? {
+            match files_of_units(view.segment, scratch, view.files(), deadline, touched)? {
                 MatchSet::Ids(files) => *scratch = files,
                 _ => scratch.clear(),
             }
@@ -651,23 +778,64 @@ fn eval_grams(
     Ok(acc.map_or(MatchSet::All, MatchSet::from_vec))
 }
 
+fn skip_unit_list(units: usize, candidates: usize) -> bool {
+    units / UNITS_PER_FILE > candidates
+}
+
+/// Apply the posting-list shortcut with the counts each input had before
+/// compaction. Look up and decode each posting only once, then use the unit
+/// and file ranges to recover each input's lists in their original order.
+fn eval_grouped_grams(
+    segment: &Segment,
+    lists: Vec<(Kind, GramPosting<'_>)>,
+    deadline: Deadline,
+    scratch: &mut Vec<u32>,
+    touched: &mut Touched,
+) -> EvalResult<MatchSet> {
+    let mut postings = Vec::with_capacity(lists.len());
+    for (kind, list) in lists {
+        deadline.check()?;
+        let mut ids = Vec::new();
+        list.decode(&mut ids, touched)?;
+        postings.push((kind, ids));
+    }
+
+    touched.add(segment.unit_group_bytes());
+    let mut found = Vec::new();
+    let mut local = Vec::with_capacity(postings.len());
+    for group in groups(segment) {
+        deadline.check()?;
+        local.clear();
+        let view = View { segment, group: Some(group) };
+        local.extend(
+            postings.iter().map(|(kind, ids)| (*kind, GramPosting::Decoded(group.ids(*kind, ids)))),
+        );
+        if let MatchSet::Ids(ids) =
+            intersect_postings(view, &mut local, false, deadline, scratch, touched)?
+        {
+            found.extend(ids);
+        }
+    }
+    Ok(MatchSet::from_vec(found))
+}
+
 /// True when `size` is in some range of every entry of `sizes`.
 fn size_ok(sizes: &[Ranges], size: u64) -> bool {
     sizes.iter().all(|ranges| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&size)))
 }
 
 fn eval_filesize(
-    segment: &Segment,
+    view: View<'_>,
     sizes: &[Ranges],
     deadline: Deadline,
     touched: &mut Touched,
 ) -> EvalResult<MatchSet> {
     let mut ids = Vec::new();
-    for id in 0..segment.file_count() {
+    for id in view.files() {
         if id & 4095 == 0 {
             deadline.check()?;
         }
-        let size = segment.size_counted(id, touched)?;
+        let size = view.segment.size_counted(id, touched)?;
         if size_ok(sizes, size) {
             ids.push(id);
         }
@@ -677,7 +845,7 @@ fn eval_filesize(
 
 #[allow(clippy::too_many_arguments)]
 fn eval_and(
-    segment: &Segment,
+    view: View<'_>,
     grams: &[(Kind, u32)],
     children: &[Plan],
     sizes: &[Ranges],
@@ -689,7 +857,7 @@ fn eval_and(
     let mut acc: Option<Vec<u32>> = if grams.is_empty() {
         None
     } else {
-        match eval_grams(segment, grams, units, deadline, scratch, touched)? {
+        match eval_grams(view, grams, units, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => None,
             MatchSet::Ids(ids) => Some(ids),
@@ -700,7 +868,7 @@ fn eval_and(
         if acc.as_ref().is_some_and(Vec::is_empty) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, units, deadline, scratch, touched)? {
+        match eval_plan(view, child, units, deadline, scratch, touched)? {
             MatchSet::Empty => return Ok(MatchSet::Empty),
             MatchSet::All => {}
             MatchSet::Ids(ids) => match &mut acc {
@@ -722,7 +890,7 @@ fn eval_and(
         return Ok(acc.map_or(MatchSet::All, MatchSet::from_vec));
     }
     match acc {
-        None => eval_filesize(segment, sizes, deadline, touched),
+        None => eval_filesize(view, sizes, deadline, touched),
         Some(mut ids) => {
             let mut write = 0;
             for read in 0..ids.len() {
@@ -730,7 +898,7 @@ fn eval_and(
                     deadline.check()?;
                 }
                 let id = ids[read];
-                let size = segment.size_counted(id, touched)?;
+                let size = view.segment.size_counted(id, touched)?;
                 if size_ok(sizes, size) {
                     ids[write] = id;
                     write += 1;
@@ -743,7 +911,7 @@ fn eval_and(
 }
 
 fn eval_or(
-    segment: &Segment,
+    view: View<'_>,
     children: &[Plan],
     units: bool,
     deadline: Deadline,
@@ -752,7 +920,7 @@ fn eval_or(
 ) -> EvalResult<MatchSet> {
     let mut lists = Vec::new();
     for child in children {
-        match eval_plan(segment, child, units, deadline, scratch, touched)? {
+        match eval_plan(view, child, units, deadline, scratch, touched)? {
             MatchSet::All => return Ok(MatchSet::All),
             MatchSet::Empty => {}
             MatchSet::Ids(ids) => lists.push(ids),
@@ -764,7 +932,7 @@ fn eval_or(
 /// Files in at least `min` of `children`. `compile_min` has already folded
 /// the degenerate cases; this only counts.
 fn eval_min(
-    segment: &Segment,
+    view: View<'_>,
     min: usize,
     children: &[Plan],
     deadline: Deadline,
@@ -777,7 +945,7 @@ fn eval_min(
         if needed > lists.len() + (children.len() - i) {
             return Ok(MatchSet::Empty);
         }
-        match eval_plan(segment, child, false, deadline, scratch, touched)? {
+        match eval_plan(view, child, false, deadline, scratch, touched)? {
             MatchSet::All => {
                 needed -= 1;
                 if needed == 0 {

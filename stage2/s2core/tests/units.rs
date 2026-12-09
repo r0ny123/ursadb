@@ -6,9 +6,10 @@
 //! that do not hold the bytes close enough together.
 
 use s2core::{
-    build, compact, select, BuildOptions, Builder, Chunking, Error, Kind, Query, Segment, CAP_ALL,
-    CAP_UNITS,
+    build, compact, compact_with_buffer, select, BuildOptions, Builder, Chunking, Error, Kind,
+    Query, Segment, Slice, CAP_ALL, CAP_G3, CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
 };
+use std::fs;
 use std::path::{Path, PathBuf};
 
 struct Rng(u64);
@@ -527,12 +528,247 @@ fn damaged_unit_tables_are_refused() {
     assert!(open(&bytes).is_err());
 }
 
+fn chunked_part(
+    path: &Path,
+    caps: u32,
+    chunking: Chunking,
+    first: u64,
+    files: &[Vec<u8>],
+) -> Segment {
+    let mut builder = Builder::chunked(caps, None, chunking).unwrap();
+    for (i, data) in files.iter().enumerate() {
+        builder.add(first + i as u64, data).unwrap();
+    }
+    builder.finish(path).unwrap();
+    Segment::open(path).unwrap()
+}
+
 #[test]
-fn chunked_segments_are_not_compacted() {
+fn compacted_chunked_queries_equal_the_union() {
     let dir = tempfile::tempdir().unwrap();
-    let segment = chunked(dir.path(), &[b"some file".to_vec()], Chunking::default());
-    let result = compact(&dir.path().join("compacted"), dir.path(), &[segment]);
-    assert!(matches!(result, Err(Error::Invalid(_))));
+    let root = dir.path();
+    let output = root.join("compacted");
+    let wide: Vec<_> = b"WIDE".iter().flat_map(|&c| [c, 0]).collect();
+    let near = |query, span| Query::Near(Box::new(query), span);
+    for (seed, caps) in
+        [CAP_ALL, CAP_W4 | CAP_G3, CAP_G4 | CAP_SIZE, CAP_SIZE].into_iter().enumerate()
+    {
+        let mut rng = Rng(seed as u64 + 87);
+        let chunking = Chunking::new(32, 32 + 8 * seed as u32, 32 + 16 * seed as u32, 16).unwrap();
+        let mut files = vec![Vec::new()];
+        for i in 0..15 {
+            let len = 96 + rng.next() as usize % 128;
+            let mut data = rng.bytes(len, b"abcde");
+            data[28..36].copy_from_slice(&wide);
+            if i % 3 == 0 {
+                data[60..64].copy_from_slice(b"FIND");
+            }
+            files.push(data);
+        }
+        // Share a whole file across inputs, including its chunks and seams.
+        files[10] = files[1].clone();
+        let inputs = [
+            chunked_part(&root.join("left"), caps, chunking, 40, &files[..6]),
+            chunked_part(&root.join("empty"), caps, chunking, 0, &[]),
+            chunked_part(&root.join("middle"), caps, chunking, 10, &files[6..10]),
+            chunked_part(&root.join("right"), caps, chunking, 42, &files[10..]),
+        ];
+        let [serial, parallel] = [1, 4].map(|workers| {
+            let path = root.join(format!("workers{workers}"));
+            compact_with_buffer(&path, root, &inputs, workers, 64).unwrap();
+            path
+        });
+        assert_eq!(fs::read(&serial).unwrap(), fs::read(&parallel).unwrap());
+        let merged = Segment::open(&parallel).unwrap();
+        merged.verify().unwrap();
+        let units = merged.units().unwrap();
+        assert_eq!(units.chunking, chunking);
+        assert_eq!(units.count, inputs.iter().map(|s| s.units().unwrap().count).sum::<u32>());
+        assert_eq!(units.input_bytes, files.iter().map(|f| f.len() as u64).sum::<u64>());
+        assert_eq!(
+            units.unique_bytes,
+            inputs.iter().map(|s| s.units().unwrap().unique_bytes).sum::<u64>()
+        );
+        for (i, (input, id)) in
+            inputs.iter().flat_map(|s| (0..s.file_count()).map(move |id| (s, id))).enumerate()
+        {
+            assert_eq!(merged.file_id(i as u32).unwrap(), input.file_id(id).unwrap());
+        }
+
+        compact(&output, root, &[merged]).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), fs::read(&serial).unwrap());
+        let merged = Segment::open(&output).unwrap();
+        let sources: Vec<_> = inputs.iter().collect();
+        let check = |query: Query| {
+            let expected = select(&sources, &query, None).unwrap();
+            let actual = select(&[&merged], &query, None).unwrap();
+            assert!(expected.complete && actual.complete);
+            assert_eq!(actual.ids, expected.ids, "seed {seed}, {query:?}");
+        };
+        check(Query::All);
+        check(near(Query::Lit(wide.clone()), 8));
+        for _ in 0..96 {
+            let lits = [3, 4, 8, 12].map(|len| {
+                let data = &files[1 + rng.next() as usize % 15];
+                let at = rng.next() as usize % (data.len() - len + 1);
+                Query::Lit(data[at..at + len].to_vec())
+            });
+            let [tri, left, right, long] = lits;
+            let pair = Query::And(vec![left.clone(), right.clone()]);
+            let span = [8, 16, 17][rng.next() as usize % 3];
+            let near_pair = near(Query::Or(vec![pair.clone(), long.clone()]), span);
+            let size = Query::Size(vec![(0, rng.next() % 225)]);
+            check(Query::And(vec![pair, tri.clone(), size.clone()]));
+            check(near_pair.clone());
+            check(Query::Min(2, vec![near_pair, tri, right, size]));
+            check(near(Query::And(vec![Query::Lit(wide.clone()), left]), 16));
+        }
+        for path in ["left", "empty", "middle", "right", "workers1", "workers4", "compacted"] {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn file_level_posting_shortcuts_stay_local_after_recompaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let chunking = Chunking::new(16, 16, 16, 8).unwrap();
+    let chunks = |word: [u8; 4], count| {
+        (0..count).map(move |i: u32| [word.as_slice(), &i.to_le_bytes(), b"aaaaaaaa"].concat())
+    };
+    let mut files = vec![b"rare".to_vec(), b"thin".to_vec()];
+    files.extend(chunks(*b"work", 129));
+    files.extend(chunks(*b"fill", 64));
+    let left = chunked_part(&root.join("left"), CAP_ALL, chunking, 0, &files);
+    let mut files = vec![b"rare----work".to_vec(), b"rare----here".to_vec()];
+    files.extend(chunks(*b"fill", 64));
+    let right = chunked_part(&root.join("right"), CAP_ALL, chunking, 1000, &files);
+    let extra = chunked_part(&root.join("extra"), CAP_ALL, chunking, 2000, &[Vec::new()]);
+    let first = root.join("first");
+    let merged = root.join("merged");
+    let queries = [
+        (
+            Query::And(vec![Query::Lit(b"rare".to_vec()), Query::Lit(b"work".to_vec())]),
+            vec![0, 1000],
+        ),
+        (Query::And(vec![Query::Lit(b"thin".to_vec()), Query::Lit(b"fill".to_vec())]), vec![]),
+    ];
+    for (query, expected) in &queries {
+        assert_eq!(select(&[&left, &right, &extra], query, None).unwrap().ids, *expected);
+    }
+    compact(&first, root, &[left, right]).unwrap();
+    compact(&merged, root, &[extra, Segment::open(&first).unwrap()]).unwrap();
+    for path in [first, merged] {
+        let segment = Segment::open(&path).unwrap();
+        segment.verify().unwrap();
+        for (query, expected) in &queries {
+            assert_eq!(select(&[&segment], query, None).unwrap().ids, *expected);
+        }
+    }
+}
+
+#[test]
+fn chunked_compaction_refuses_mixed_inputs_and_different_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = root.join("compacted");
+    let chunking = Chunking::new(16, 32, 64, 8).unwrap();
+    let left = chunked_part(&root.join("left"), CAP_ALL, chunking, 0, &[]);
+    let plain = root.join("plain");
+    Builder::new(CAP_ALL, None).finish(&plain).unwrap();
+    assert!(matches!(
+        compact(&output, root, &[Segment::open(&plain).unwrap(), left]),
+        Err(Error::Invalid("cannot mix chunked and unchunked segments"))
+    ));
+    for (min, avg, max, window) in
+        [(17, 32, 64, 8), (16, 33, 64, 8), (16, 32, 65, 8), (16, 32, 64, 9)]
+    {
+        let path = root.join("different");
+        let different = Chunking::new(min, avg, max, window).unwrap();
+        let right = chunked_part(&path, CAP_ALL, different, 0, &[]);
+        let left = Segment::open(&root.join("left")).unwrap();
+        assert!(matches!(
+            compact(&output, root, &[left, right]),
+            Err(Error::Invalid("segments differ in chunk parameters"))
+        ));
+        fs::remove_file(path).unwrap();
+    }
+    assert!(!output.exists() && !root.join("s2-compact-compacted").exists());
+}
+
+#[test]
+fn compacted_chunked_slices_keep_local_missing_gram_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let chunking = Chunking::new(16, 16, 16, 8).unwrap();
+    let slice = Some("0..2048".parse::<Slice>().unwrap());
+    let build = |id, data: &[u8]| {
+        let path = root.join(format!("part{id}"));
+        let mut builder = Builder::chunked(CAP_G4, slice, chunking).unwrap();
+        builder.add(id, data).unwrap();
+        builder.finish(&path).unwrap();
+        Segment::open(&path).unwrap()
+    };
+    let inputs = [build(1, b"aaaa"), build(2, b"bbbb")];
+    let path = root.join("compacted");
+    compact(&path, root, &inputs).unwrap();
+    let output = Segment::open(&path).unwrap();
+    output.verify().unwrap();
+    assert_eq!(output.slice(), slice);
+    let a = Query::Lit(b"aaaa".to_vec());
+    let b = Query::Lit(b"bbbb".to_vec());
+    let outside = Query::Lit(vec![0xff; 4]);
+    let combined = Query::And(vec![a.clone(), b, outside.clone()]);
+    let sources = [&inputs[0], &inputs[1]];
+    for (query, expected) in [
+        (Query::Near(Box::new(a), 8), vec![1]),
+        (combined.clone(), vec![]),
+        (Query::Near(Box::new(combined), 8), vec![]),
+    ] {
+        assert_eq!(select(&sources, &query, None).unwrap().ids, expected);
+        assert_eq!(select(&[&output], &query, None).unwrap().ids, expected);
+    }
+    assert!(matches!(select(&[&output], &outside, None), Err(Error::OutsideSlice)));
+}
+
+#[test]
+fn interrupted_chunked_compaction_checks_the_published_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let chunking = Chunking::new(16, 16, 16, 8).unwrap();
+    let files = [b"short".to_vec(), b"another short file".to_vec()];
+    let inputs = [
+        chunked_part(&root.join("left"), CAP_ALL, chunking, 0, &files[..1]),
+        chunked_part(&root.join("right"), CAP_ALL, chunking, 1, &files[1..]),
+    ];
+    let output = root.join("compacted");
+    let scratch = root.join("s2-compact-compacted");
+    fs::create_dir(&scratch).unwrap();
+    fs::write(scratch.join("segment.part"), b"incomplete segment").unwrap();
+    fs::write(scratch.join("spill-7.part"), b"incomplete spill").unwrap();
+    compact_with_buffer(&output, root, &inputs, 3, 1).unwrap();
+    assert!(!scratch.exists());
+    let expected = fs::read(&output).unwrap();
+
+    // The same file table is insufficient to identify a published compaction.
+    fs::create_dir(&scratch).unwrap();
+    fs::write(scratch.join("spool.part"), b"left behind").unwrap();
+    let other = Chunking::new(16, 16, 16, 9).unwrap();
+    let others = [
+        chunked_part(&root.join("other-left"), CAP_ALL, other, 0, &files[..1]),
+        chunked_part(&root.join("other-right"), CAP_ALL, other, 1, &files[1..]),
+    ];
+    let single = chunked_part(&root.join("single"), CAP_ALL, chunking, 0, &files);
+    for wrong in [&others[..], &[single]] {
+        assert!(
+            matches!(compact(&output, root, wrong), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert!(scratch.exists());
+    }
+    compact(&output, root, &inputs).unwrap();
+    assert_eq!(fs::read(&output).unwrap(), expected);
+    assert!(!scratch.exists());
 }
 
 /// An interrupted chunked build carries on from its plan and its checkpoint.
