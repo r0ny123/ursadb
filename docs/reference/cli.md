@@ -5,12 +5,13 @@ This page lists every `ursadb` subcommand, its arguments and options, and what i
 ```text
 ursadb build SEGMENT MANIFEST [OPTION...]
 ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
-ursadb info SEGMENT
-ursadb verify SEGMENT
-ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
-ursadb select [--deadline-ms MS] IR_JSON SEGMENT...
-ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
-ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb fast-copy SEGMENT FAST_DIR
+ursadb info SEGMENT [--fast-dir FAST_DIR]
+ursadb verify SEGMENT [--fast-dir FAST_DIR]
+ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX] [--fast-dir FAST_DIR]
+ursadb select [--deadline-ms MS] [--fast-dir FAST_DIR] IR_JSON SEGMENT...
+ursadb dump-rules [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
+ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
 ursadb --help | --version
 ```
 
@@ -18,7 +19,8 @@ ursadb --help | --version
 
 - On success `ursadb` exits with status 0. On any error it prints `ursadb: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
 - `ursadb --help` (or `-h`) prints the usage text and `ursadb --version` (or `-V`) prints the tool and segment format versions, both with status 0. `ursadb` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
-- `build`, `compact`, `select`, `dump-rules` and `bench` take their options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
+- Every subcommand takes its options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
+- `--fast-dir FAST_DIR` makes a command that reads segments take everything but the posting lists from each segment's [fast copy](#ursadb-fast-copy) in `FAST_DIR`. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment.
 - An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
 - Output is tab-separated text, except `dump-rules`, which prints JSON Lines.
 
@@ -68,6 +70,18 @@ Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the 
 
 Output: `files`, the number of files in the result, and `segment bytes`, its size.
 
+## ursadb fast-copy
+
+```text
+ursadb fast-copy SEGMENT FAST_DIR
+```
+
+Writes `FAST_DIR/NAME.fast`, where `NAME` is the segment's file name: a copy of every section of the segment except its posting lists. A lookup does most of its disk requests in those sections, so the copy can live on a small, fast disk (an NVMe) while the segments stay on hard disks. Commands read it when given `--fast-dir FAST_DIR`. Run it again after a segment is replaced; an outdated copy is ignored, not used.
+
+The copy is about 0.15 GB per GB of indexed files on a large corpus, and a larger share of a small segment.
+
+Output: `fast copy`, the path of the copy and its size in bytes.
+
 ## ursadb info
 
 ```text
@@ -84,6 +98,7 @@ Opens the segment, checks its header, and prints, one per line:
 | `files` | Number of files. |
 | `units`, `input bytes` | Chunked segments only, as printed by `ursadb build`. |
 | `bytes` | Size of the segment file. |
+| `fast copy` | `in use` when `--fast-dir` found a current copy, otherwise `none`. |
 | `g4`, `w4`, `g3` | Bytes of that kind's postings and directory sections. |
 | `section` table | For each section: name, offset, length in bytes and CRC32C, in hex. The units section of a chunked segment is listed last as `units`. |
 
