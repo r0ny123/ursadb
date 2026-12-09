@@ -855,6 +855,9 @@ fn intersect_postings(
         if of_units && acc.as_ref().is_some_and(|acc| skip_unit_list(list.count(), acc.len())) {
             continue;
         }
+        if !chunked && acc.as_mut().is_some_and(|acc| list.retain_in(acc, touched)) {
+            continue;
+        }
         list.decode(scratch, touched)?;
         if of_units {
             match files_of_units(view.segment, scratch, view.files(), deadline, touched)? {
