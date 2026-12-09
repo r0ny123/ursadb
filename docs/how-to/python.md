@@ -1,21 +1,20 @@
 # Use segments from Python
 
-This page shows how to install the `s2py` binding, query segments with it, and lists its whole API. mquery uses this binding. `s2py` opens and queries segments; it does not build them, so use [`s2 build`](build-an-index.md) for that.
+This page shows how to install the `ursadb` binding, query segments with it, and lists its whole API. mquery uses this binding. `ursadb` opens and queries segments; it does not build them, so use [`ursadb build`](build-an-index.md) for that.
 
 ## Install
 
-The `s2py` package on PyPI is a different project. Install from a checkout; this compiles the Rust code, so you need the same toolchain as for [building `s2`](../getting-started/install.md#build-from-source). The binding needs Python 3.10 or later.
+The `ursadb` package on PyPI is a different project. Install from a checkout; this compiles the Rust code, so you need the same toolchain as for [building `ursadb`](../getting-started/install.md#build-from-source). The binding needs Python 3.10 or later.
 
 ```sh
-pip install ./stage2/s2py
+pip install ./crates/ursadb-py
 ```
 
 For work on the binding itself, the repository's development environment, which needs Python 3.12 or later, builds it in place:
 
 ```sh
-cd stage2
-uv run --locked maturin develop --release --locked -m s2py/Cargo.toml
-uv run --locked python -m pytest -q s2py/tests
+uv run --locked maturin develop --release --locked -m crates/ursadb-py/Cargo.toml
+uv run --locked python -m pytest -q crates/ursadb-py/tests
 ```
 
 ## Query a segment
@@ -23,13 +22,13 @@ uv run --locked python -m pytest -q s2py/tests
 ```python
 import json
 
-import s2py
+import ursadb
 
-segment = s2py.open("bin.s2seg")
+segment = ursadb.open("bin.seg")
 print(segment.file_count)
 
 query = json.dumps({"lit": b"GNU coreutils".hex()})
-ids, complete = s2py.select([segment], query)
+ids, complete = ursadb.select([segment], query)
 print(len(ids), complete, ids[:5])
 ```
 
@@ -43,7 +42,7 @@ Open each segment once and reuse the object. Opening is cheap, but passing a pat
 A deadline stops a long query:
 
 ```python
-ids, complete = s2py.select([segment], query, deadline_ms=500)
+ids, complete = ursadb.select([segment], query, deadline_ms=500)
 if not complete:
     ...  # ids may be missing matches: treat this as a failed query
 ```
@@ -51,7 +50,7 @@ if not complete:
 `with_bytes=True` also returns the bytes the query read:
 
 ```python
-ids, complete, touched = s2py.select([segment], query, with_bytes=True)
+ids, complete, touched = ursadb.select([segment], query, with_bytes=True)
 print(touched)
 ```
 
@@ -61,22 +60,22 @@ print(touched)
 
 ## API
 
-### `s2py.open(path)`
+### `ursadb.open(path)`
 
 Opens one segment file and returns a `Segment`. Opening maps the file and checks its header, section table and trailer; it does not read the sections.
 
-### `class s2py.Segment(path)`
+### `class ursadb.Segment(path)`
 
-An open, immutable segment. `Segment(path)` and `Segment.open(path)` do the same as `s2py.open(path)`.
+An open, immutable segment. `Segment(path)` and `Segment.open(path)` do the same as `ursadb.open(path)`.
 
 | Member | Type | Meaning |
 | --- | --- | --- |
 | `file_count` | `int` | Number of files in the segment. |
 | `capabilities` | `int` | Capability bits from the header; see [Segment file format](../reference/segment-format.md#capability-bits). `15` is g4, w4, g3 and sizes. |
 | `byte_len` | `int` | Size of the segment file in bytes. |
-| `verify()` | `None` | Reads the whole segment and checks it as [`s2 verify`](verify-a-segment.md) does, raising on the first problem. Releases the GIL while it runs. |
+| `verify()` | `None` | Reads the whole segment and checks it as [`ursadb verify`](verify-a-segment.md) does, raising on the first problem. Releases the GIL while it runs. |
 
-### `s2py.select(segments, ir, deadline_ms=None, *, with_bytes=False)`
+### `ursadb.select(segments, ir, deadline_ms=None, *, with_bytes=False)`
 
 | Parameter | Type | Meaning |
 | --- | --- | --- |

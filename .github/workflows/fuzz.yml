@@ -1,17 +1,17 @@
 name: Fuzz
 
-# libFuzzer with ASan, debug assertions and overflow checks on the stage-2 segment reader and query parser.
-# Pull requests that touch stage2 get a short run per target; the nightly
+# libFuzzer with ASan, debug assertions and overflow checks on the segment reader and query parser.
+# Pull requests that touch the Rust code get a short run per target; the nightly
 # run goes longer. The corpus is cached between runs so each one starts
 # where the last left off.
 
 on:
   push:
     branches: [dev]
-    paths: [stage2/**, .github/workflows/fuzz.yml]
+    paths: [crates/**, fuzz/**, Cargo.*, rust-toolchain.toml, .github/workflows/fuzz.yml]
   pull_request:
     branches: [master, dev]
-    paths: [stage2/**, .github/workflows/fuzz.yml]
+    paths: [crates/**, fuzz/**, Cargo.*, rust-toolchain.toml, .github/workflows/fuzz.yml]
   schedule:
     - cron: "37 2 * * *"
   workflow_dispatch:
@@ -32,9 +32,6 @@ jobs:
       fail-fast: false
       matrix:
         target: [segment, query]
-    defaults:
-      run:
-        working-directory: stage2
     env:
       SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && 900 || 60 }}
       # Dated, so a broken nightly can't turn checks red. Bump by hand.
@@ -52,7 +49,7 @@ jobs:
           tool: cargo-fuzz@0.13.2
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: stage2/fuzz/corpus/${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-${{ matrix.target }}-
       - name: Build
@@ -75,12 +72,12 @@ jobs:
       - if: github.event_name != 'pull_request'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: stage2/fuzz/corpus/${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-${{ matrix.target }}-${{ github.run_id }}
       - name: Upload crash
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crash-${{ matrix.target }}
-          path: stage2/fuzz/artifacts/${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore

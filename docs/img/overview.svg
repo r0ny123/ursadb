@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 340" width="900" height="340" role="img" aria-labelledby="title desc">
-  <title id="title">How s2 fits into a YARA search</title>
-  <desc id="desc">s2 build reads the files listed in a manifest and writes an immutable segment. A YARA rule is translated into a query IR outside s2. s2 select, or s2py.select, evaluates the IR over one or more segments and returns candidate catalog ids. Only those candidates are scanned with YARA.</desc>
+  <title id="title">How ursadb fits into a YARA search</title>
+  <desc id="desc">ursadb build reads the files listed in a manifest and writes an immutable segment. A YARA rule is translated into a query IR outside ursadb. ursadb select, or ursadb.select, evaluates the IR over one or more segments and returns candidate catalog ids. Only those candidates are scanned with YARA.</desc>
   <defs>
     <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <rect width="8" height="8" fill="#ffffff"/>
@@ -27,14 +27,14 @@
   <text x="95" y="90" text-anchor="middle" class="small">listed in a manifest</text>
 
   <rect class="box compute" x="250" y="40" width="150" height="70" rx="8"/>
-  <text x="325" y="80" text-anchor="middle">s2 build</text>
+  <text x="325" y="80" text-anchor="middle">ursadb build</text>
 
   <rect class="box data" x="480" y="40" width="160" height="70" rx="8"/>
   <text x="560" y="70" text-anchor="middle">segments</text>
-  <text x="560" y="90" text-anchor="middle" class="small">immutable .s2seg files</text>
+  <text x="560" y="90" text-anchor="middle" class="small">immutable .seg files</text>
 
   <rect class="box compute optional" x="720" y="40" width="150" height="70" rx="8"/>
-  <text x="795" y="70" text-anchor="middle">s2 compact</text>
+  <text x="795" y="70" text-anchor="middle">ursadb compact</text>
   <text x="795" y="90" text-anchor="middle" class="small">optional</text>
 
   <path class="edge" d="M170,75 L248,75"/>
@@ -48,11 +48,11 @@
 
   <rect class="box compute optional" x="250" y="230" width="150" height="70" rx="8"/>
   <text x="325" y="260" text-anchor="middle">translator</text>
-  <text x="325" y="280" text-anchor="middle" class="small">in mquery, not in s2</text>
+  <text x="325" y="280" text-anchor="middle" class="small">in mquery, not in ursadb</text>
 
   <rect class="box compute" x="480" y="230" width="160" height="70" rx="8"/>
-  <text x="560" y="260" text-anchor="middle">s2 select</text>
-  <text x="560" y="280" text-anchor="middle" class="small">or s2py.select</text>
+  <text x="560" y="260" text-anchor="middle">ursadb select</text>
+  <text x="560" y="280" text-anchor="middle" class="small">or ursadb.select</text>
 
   <rect class="box compute optional" x="720" y="230" width="150" height="70" rx="8"/>
   <text x="795" y="260" text-anchor="middle">YARA scan</text>

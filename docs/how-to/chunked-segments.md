@@ -4,10 +4,10 @@ This page shows how to build a chunked segment, how it works, and how to ask it 
 
 ## Build a chunked segment
 
-Add `--chunk-bytes N` to `s2 build`:
+Add `--chunk-bytes N` to `ursadb build`:
 
 ```sh
-s2 build bin-chunked.s2seg files.tsv --chunk-bytes 4096
+ursadb build bin-chunked.seg files.tsv --chunk-bytes 4096
 ```
 
 ```text
@@ -59,6 +59,6 @@ The node inside `near` may use only `lit`, `and` and `or`. 3-byte literals insid
 
 ## Limits
 
-- Chunked segments [compact](compact-segments.md) only with chunked segments of the same chunk lengths. A compacted chunked segment sets a new required format bit, so older `s2` and mquery builds refuse to open it.
+- Chunked segments [compact](compact-segments.md) only with chunked segments of the same chunk lengths. A compacted chunked segment sets a new required format bit, so older `ursadb` and mquery builds refuse to open it.
 - The window is fixed at 256 bytes; only the chunk length can be chosen.
 - A resumed chunked build must use the same `--chunk-bytes`.

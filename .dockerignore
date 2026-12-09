@@ -1,5 +1,7 @@
 # Only the Rust workspace goes into the build.
 *
-!stage2
-stage2/target
-stage2/fuzz
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates
+target

@@ -28,7 +28,7 @@ printf 'kernel32' | iconv -f ascii -t utf-16le | od -An -v -tx1 | tr -d ' \n'; e
 
 ```sh
 echo '{"lit": "474e5520636f72657574696c73"}' > query.json
-s2 select query.json bin.s2seg
+ursadb select query.json bin.seg
 ```
 
 The output is a `complete` line and then the candidate catalog ids, one per line, sorted:
@@ -44,7 +44,7 @@ complete	true
 Pass `-` instead of a file name to read the query from standard input. Pass several segments to search all of them; each catalog id is printed once:
 
 ```sh
-echo '{"lit": "474e5520636f72657574696c73"}' | s2 select - bin.s2seg new.s2seg
+echo '{"lit": "474e5520636f72657574696c73"}' | ursadb select - bin.seg new.seg
 ```
 
 ## Set a deadline
@@ -52,7 +52,7 @@ echo '{"lit": "474e5520636f72657574696c73"}' | s2 select - bin.s2seg new.s2seg
 `--deadline-ms MS` stops the query after `MS` milliseconds:
 
 ```sh
-s2 select --deadline-ms 0 query.json bin.s2seg
+ursadb select --deadline-ms 0 query.json bin.seg
 ```
 
 ```text
@@ -63,14 +63,14 @@ When the first line says `complete` and `false`, the ids that follow are not the
 
 ## Run many rules at once
 
-`s2 dump-rules` takes a JSON Lines file, one `{"rule": ANY, "ir": IR}` object per line, and prints one `{"ids":[...],"rule":...}` line per rule. `rule` can be any JSON value; it is copied to the output.
+`ursadb dump-rules` takes a JSON Lines file, one `{"rule": ANY, "ir": IR}` object per line, and prints one `{"ids":[...],"rule":...}` line per rule. `rule` can be any JSON value; it is copied to the output.
 
 ```sh
 cat > rules.jsonl <<'EOF'
 {"rule": "zstd", "ir": {"lit": "7a737464"}}
 {"rule": "sqlite", "ir": {"lit": "73716c6974655f6d6173746572"}}
 EOF
-s2 dump-rules rules.jsonl bin.s2seg
+ursadb dump-rules rules.jsonl bin.seg
 ```
 
 ```text
@@ -78,14 +78,14 @@ s2 dump-rules rules.jsonl bin.s2seg
 {"ids":[219,361],"rule":"sqlite"}
 ```
 
-With `--deadline-ms`, each rule gets its own deadline. A rule that runs out of time stops the command with `s2: rule "zstd" exceeded deadline` and status 1.
+With `--deadline-ms`, each rule gets its own deadline. A rule that runs out of time stops the command with `ursadb: rule "zstd" exceeded deadline` and status 1.
 
 ## Time queries
 
-`s2 bench` runs every rule of a JSON Lines file `--iters` times (default 10) after `--warmup` rounds (default 1) and prints latency percentiles over all runs:
+`ursadb bench` runs every rule of a JSON Lines file `--iters` times (default 10) after `--warmup` rounds (default 1) and prints latency percentiles over all runs:
 
 ```sh
-s2 bench --warmup 1 --iters 10 rules.jsonl bin.s2seg
+ursadb bench --warmup 1 --iters 10 rules.jsonl bin.seg
 ```
 
 ```text

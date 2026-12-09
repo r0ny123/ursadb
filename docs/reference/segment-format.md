@@ -1,8 +1,8 @@
 # Segment file format
 
-This page specifies the on-disk format of a segment, version 1, as `s2core` writes and reads it. A picture of the layout is in [Segments and builds](../explanation/segments.md).
+This page specifies the on-disk format of a segment, version 1, as `ursadb-core` writes and reads it. A picture of the layout is in [Segments and builds](../explanation/segments.md).
 
-A segment is one immutable file that maps grams to the files that contain them. File ids are dense, `0` to `file count - 1`, and local to the segment. All integers are little-endian. The extension `.s2seg` is a convention; s2 does not check it.
+A segment is one immutable file that maps grams to the files that contain them. File ids are dense, `0` to `file count - 1`, and local to the segment. All integers are little-endian. The extension `.seg` is a convention; ursadb does not check it.
 
 ## Header
 
@@ -53,7 +53,7 @@ The low 16 bits are required: a reader refuses a segment with a bit there that i
 
 A section exists if and only if its capability bit is set. Sections follow the header back to back, in any order, and fill the file up to the trailer with no gaps or overlaps. The writer puts them in the order postings (g4, w4, g3), directories (g4, w4, g3), file ids, sizes, slice, units.
 
-Each section has a CRC32C over its bytes in the section table. Opening a segment checks the header CRC, the magic, the version, the capabilities, the file length, the trailer and the tiling. `s2 verify` checks every section CRC and decodes everything.
+Each section has a CRC32C over its bytes in the section table. Opening a segment checks the header CRC, the magic, the version, the capabilities, the file length, the trailer and the tiling. `ursadb verify` checks every section CRC and decodes everything.
 
 ### File ids and sizes
 
@@ -81,7 +81,7 @@ Lists of one kind are stored in ascending gram order. Every list has at least on
 
 ## Gram keys and partitions
 
-A g4 or w4 key is a u32 and a g3 key a 24-bit number, built as [Query IR](query.md#gram-kinds) defines. `s2 dump-postings` prints keys as 8 hex digits, so the g3 key of `ELF` prints as `00454c46`. Each kind's keys are split into 4096 partitions by their top 12 bits, in key order; a partial segment holds only some of them.
+A g4 or w4 key is a u32 and a g3 key a 24-bit number, built as [Query IR](query.md#gram-kinds) defines. `ursadb dump-postings` prints keys as 8 hex digits, so the g3 key of `ELF` prints as `00454c46`. Each kind's keys are split into 4096 partitions by their top 12 bits, in key order; a partial segment holds only some of them.
 
 ## Directories
 
@@ -107,4 +107,4 @@ Node and block offsets are relative to the directory section; posting offsets ar
 
 ## Compatibility
 
-There is one format version, 1. The fixture `stage2/s2core/tests/fixtures/v1.s2seg` pins version 1 byte for byte: the tests build the same input again and compare. A change to the format fails them and needs a new major version. s2 cannot read the index files of ursadb 1.x.
+There is one format version, 1. The fixture `crates/ursadb-core/tests/fixtures/v1.seg` pins version 1 byte for byte: the tests build the same input again and compare. A change to the format fails them and needs a new major version. ursadb cannot read the index files of ursadb 1.x.

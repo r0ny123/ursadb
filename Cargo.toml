@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/ursadb-core", "crates/ursadb", "crates/ursadb-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+
+[profile.release]
+debug = 1
+
+# The tests build real segments, which takes minutes unoptimized.
+[profile.dev]
+opt-level = 1

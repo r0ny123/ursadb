@@ -1,6 +1,6 @@
 [project]
 site_name = "ursadb"
-site_description = "s2: an n-gram index that narrows a YARA search to candidate files"
+site_description = "ursadb: an n-gram index that narrows a YARA search to candidate files"
 site_url = "https://r0ny123.github.io/ursadb/"
 repo_url = "https://github.com/r0ny123/ursadb"
 repo_name = "r0ny123/ursadb"
@@ -20,7 +20,7 @@ nav = [
     { "Use segments from Python" = "how-to/python.md" },
   ] },
   { "Reference" = [
-    { "s2 command line" = "reference/cli.md" },
+    { "ursadb command line" = "reference/cli.md" },
     { "Query IR" = "reference/query.md" },
     { "Segment file format" = "reference/segment-format.md" },
     { "Limits" = "reference/limits.md" },
