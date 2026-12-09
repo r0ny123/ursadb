@@ -46,4 +46,4 @@ A killed compaction leaves the working directory behind. Run the same command ag
 
 ## Memory
 
-A compaction holds one cursor per input and the longest posting list, 4 bytes per file in it. It reads the inputs through memory maps and gives pages back as it moves on.
+A compaction merges gram partitions in parallel, one per worker (`--workers`, by default one per core, at most 8). Each worker buffers about 128 MiB of output, and holds one cursor per input and the longest posting list, 4 bytes per file in it. The inputs are read through memory maps, and pages are given back as the merge moves on. Lower `--workers` to use less memory; the result is the same byte for byte.

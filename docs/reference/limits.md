@@ -35,6 +35,6 @@ These figures come from indexing the 708 files (661 MB) of `/usr/bin` on one Lin
 | Peak scratch disk, segment included | 1.30 x segment | 1.17 x segment |
 | `s2 verify` time, warm cache | 5.4 s | 7.5 s |
 
-Memory during a build is about `workers x run-mib x 2` plus one 4 MiB read buffer per worker. A merge holds one 128 KiB frame per run it reads and the longest posting list, 4 bytes per file. The reference builder (`--reference`) keeps about 8 bytes per (gram, file) pair in memory and suits only small inputs.
+Memory during a build is about `workers x run-mib x 2` plus one 4 MiB read buffer per worker. A merge holds one 128 KiB frame per run it reads and the longest posting list, 4 bytes per file. `s2 compact` needs about 128 MiB per worker. The reference builder (`--reference`) keeps about 8 bytes per (gram, file) pair in memory and suits only small inputs.
 
 A query maps the segments and reads only the directory pages and posting lists it needs. `s2py.select(..., with_bytes=True)` reports how many bytes that was.
