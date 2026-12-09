@@ -106,3 +106,70 @@ fn a_damaged_stored_sample_fails_the_build() {
         }
     }
 }
+
+/// Builds `ranges` (offset, length) of the pack at `pack` with both builders.
+fn pack_segments(dir: &Path, name: &str, pack: &Path, ranges: &[(usize, usize)]) -> Vec<Output> {
+    let mut manifest = String::new();
+    for (i, (offset, len)) in ranges.iter().enumerate() {
+        manifest += &format!("{}:zstd@{offset}+{len}\t{}\n", 500 + i, pack.display());
+    }
+    let list = dir.join(format!("{name}.manifest"));
+    std::fs::write(&list, manifest).unwrap();
+    [false, true]
+        .into_iter()
+        .map(|reference| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ursadb"));
+            command.arg("build").arg(dir.join(format!("{name}-{reference}.seg"))).arg(&list);
+            if reference {
+                command.arg("--reference");
+            }
+            command.output().unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn packed_samples_build_the_segment_of_their_raw_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = [b"x".to_vec(), b"some text, some more text".repeat(999), b"tail".repeat(5000)];
+    let raw: Vec<_> =
+        ["0", "1", "2"].iter().zip(&contents).map(|(n, c)| (*n, c.clone(), false)).collect();
+    for built in segments(dir.path(), "raw", &raw) {
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    }
+    // Junk between the samples, and the last one as two frames.
+    let (mut pack, mut ranges) = (b"junk".to_vec(), Vec::new());
+    for (i, data) in contents.iter().enumerate() {
+        let mut frames = frame(data);
+        if i == 2 {
+            frames = [frame(&data[..7]), frame(&data[7..])].concat();
+        }
+        ranges.push((pack.len(), frames.len()));
+        pack.extend(frames);
+        pack.extend(b"junk");
+    }
+    let path = dir.path().join("samples.pack");
+    std::fs::write(&path, &pack).unwrap();
+    for built in pack_segments(dir.path(), "pack", &path, &ranges) {
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    }
+    for reference in [false, true] {
+        let read =
+            |name: &str| std::fs::read(dir.path().join(format!("{name}-{reference}.seg"))).unwrap();
+        assert_eq!(read("raw"), read("pack"));
+    }
+    // A range that is off by a byte either way fails, naming the range.
+    let (offset, len) = ranges[1];
+    for (name, bad) in
+        [("short", (offset, len - 1)), ("long", (offset, len + 1)), ("off", (offset + 1, len))]
+    {
+        for built in pack_segments(dir.path(), name, &path, &[ranges[0], bad]) {
+            assert!(!built.status.success(), "{name}");
+            let stderr = String::from_utf8_lossy(&built.stderr);
+            assert!(
+                stderr.contains(&format!("samples.pack@{}+{}: ", bad.0, bad.1)),
+                "{name}: {stderr}"
+            );
+        }
+    }
+}

@@ -12,7 +12,7 @@
 //! are taken from one file for all the files it is in.
 
 use super::{write_atomic, CHUNK};
-use crate::{open_input, Chunking, Error, Result, UnitTable};
+use crate::{input_name, open_input, Chunking, Error, Form, Result, UnitTable};
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fs::File;
@@ -23,7 +23,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-type Inputs = [(u64, PathBuf, bool)];
+type Inputs = [(u64, PathBuf, Form)];
 
 #[derive(Clone, Copy)]
 pub(super) struct Chunk {
@@ -49,22 +49,22 @@ pub(super) struct Plan {
     unique_bytes: u64,
 }
 
-fn named(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
-    move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+fn named(path: &Path, form: Form) -> impl Fn(io::Error) -> io::Error + '_ {
+    move |e| io::Error::new(e.kind(), format!("{}: {e}", input_name(path, form)))
 }
 
 /// Reads one file and returns the hash and length of each of its chunks.
 fn scan(
-    (_, path, stored): &(u64, PathBuf, bool),
+    (_, path, form): &(u64, PathBuf, Form),
     chunking: &Chunking,
     seed: u64,
     data: &mut Vec<u8>,
 ) -> io::Result<Vec<(u64, u32)>> {
-    let mut file = open_input(path, *stored).map_err(named(path))?;
+    let mut file = open_input(path, *form).map_err(named(path, *form))?;
     let mut chunks = Vec::new();
     data.clear();
     loop {
-        let read = (&mut file).take(CHUNK as u64).read_to_end(data).map_err(named(path))?;
+        let read = (&mut file).take(CHUNK as u64).read_to_end(data).map_err(named(path, *form))?;
         let (last, mut at) = (read < CHUNK, 0);
         while at < data.len() {
             let Some(len) = chunking.cut(&data[at..]).or(last.then_some(data.len() - at)) else {
@@ -90,20 +90,21 @@ struct Stretches<'a> {
 
 impl Stretches<'_> {
     fn read(&mut self, file: u32, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        let (_, path, stored) = &self.inputs[file as usize];
-        if !stored {
+        let (_, path, form) = &self.inputs[file as usize];
+        let named = || named(path, *form);
+        if *form == Form::Raw {
             if self.open.as_ref().is_none_or(|open| open.0 != file) {
-                self.open = Some((file, File::open(path).map_err(named(path))?));
+                self.open = Some((file, File::open(path).map_err(named())?));
             }
-            return self.open.as_ref().unwrap().1.read_exact_at(out, offset).map_err(named(path));
+            return self.open.as_ref().unwrap().1.read_exact_at(out, offset).map_err(named());
         }
         if self.stored.as_ref().is_none_or(|open| open.0 != file || open.1 > offset) {
-            self.stored = Some((file, 0, open_input(path, true).map_err(named(path))?));
+            self.stored = Some((file, 0, open_input(path, *form).map_err(named())?));
         }
         let (_, at, input) = self.stored.as_mut().unwrap();
         let skipped = io::copy(&mut input.take(offset - *at), &mut io::sink());
-        *at += skipped.map_err(named(path))?;
-        input.read_exact(out).map_err(named(path))?;
+        *at += skipped.map_err(named())?;
+        input.read_exact(out).map_err(named())?;
         *at += out.len() as u64;
         Ok(())
     }
@@ -222,7 +223,7 @@ impl Plan {
         if self.chunking.hash(self.seed, data) == hash {
             return Ok(());
         }
-        Err(named(path)(io::Error::other("the file changed during the build")))
+        Err(named(path, Form::Raw)(io::Error::other("the file changed during the build")))
     }
 
     /// Fails unless `data` is the chunk `chunk` of the file at `path`.
@@ -352,7 +353,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         std::fs::write(&path, b"same bytes").unwrap();
-        let inputs = [(0, path.clone(), false), (1, path.clone(), false)];
+        let inputs = [(0, path.clone(), Form::Raw), (1, path.clone(), Form::Raw)];
         let plan = Plan::make(&inputs, Chunking::default(), 1).unwrap();
         let chunk = plan.chunks[0];
         plan.check_chunk(&path, &chunk, b"same bytes").unwrap();

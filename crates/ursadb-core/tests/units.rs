@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use ursadb_core::{
     build, compact, compact_with_buffer, select, select_count, BuildOptions, Builder, Chunking,
-    Error, FileEntry, Kind, Query, Segment, SegmentWriter, Slice, UnitTable, CAP_ALL, CAP_G3,
+    Error, FileEntry, Form, Kind, Query, Segment, SegmentWriter, Slice, UnitTable, CAP_ALL, CAP_G3,
     CAP_G4, CAP_SIZE, CAP_UNITS, CAP_W4,
 };
 
@@ -43,13 +43,13 @@ fn chunked(dir: &Path, files: &[Vec<u8>], chunking: Chunking) -> Segment {
         builder.add(1 + i as u64, data).unwrap();
     }
     builder.finish(&reference).unwrap();
-    let inputs: Vec<(u64, PathBuf, bool)> = files
+    let inputs: Vec<(u64, PathBuf, Form)> = files
         .iter()
         .enumerate()
         .map(|(i, data)| {
             let path = dir.join(format!("file{i}"));
             std::fs::write(&path, data).unwrap();
-            (1 + i as u64, path, false)
+            (1 + i as u64, path, Form::Raw)
         })
         .collect();
     let path = dir.join("segment");
@@ -464,7 +464,7 @@ fn stored_samples_are_chunked_as_their_content() {
         let path = dir.path().join(format!("file{i}"));
         let plain = i == 3;
         std::fs::write(&path, if plain { data.clone() } else { stored(data, 7000) }).unwrap();
-        inputs.push((i as u64, path, !plain));
+        inputs.push((i as u64, path, if plain { Form::Raw } else { Form::Zstd }));
     }
     builder.finish(&reference).unwrap();
     let segment = dir.path().join("segment");
@@ -874,7 +874,7 @@ fn a_chunked_build_resumes() {
         builder.add(i as u64, data).unwrap();
         let path = dir.path().join(format!("file{i}"));
         std::fs::write(&path, data).unwrap();
-        inputs.push((i as u64, path, false));
+        inputs.push((i as u64, path, Form::Raw));
     }
     builder.finish(&reference).unwrap();
 

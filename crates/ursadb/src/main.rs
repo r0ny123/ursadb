@@ -9,15 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use ursadb_core::{
-    select, BuildOptions, Builder, Chunking, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES,
+    select, BuildOptions, Builder, Chunking, Form, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES,
 };
 
 const USAGE: &str = "usage:
   ursadb build SEGMENT MANIFEST [OPTION...]
       MANIFEST lines: CATALOG_ID<tab>PATH, or CATALOG_ID:zstd<tab>PATH for a
       sample stored as checksummed zstd frames, which is read as the bytes
-      they hold. An interrupted build carries on when the same command is
-      run again.
+      they hold, or CATALOG_ID:zstd@OFFSET+LENGTH<tab>PATH for such frames
+      at that range of a pack file. An interrupted build carries on when the
+      same command is run again.
       --partitions A..B[/STEP]  index only these of the 4096 gram partitions
       --workers N               scanning and merging threads (default: one per
                                 core, at most 8)
@@ -81,8 +82,18 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     let mut inputs = Vec::new();
     for line in std::fs::read_to_string(manifest)?.lines() {
         let (id, path) = line.split_once('\t').ok_or("manifest line without a tab")?;
-        let (id, stored) = id.strip_suffix(":zstd").map_or((id, false), |id| (id, true));
-        inputs.push((id.parse()?, PathBuf::from(path), stored));
+        let (id, form) = match id.split_once(":zstd") {
+            None => (id, Form::Raw),
+            Some((id, "")) => (id, Form::Zstd),
+            Some((id, range)) => {
+                let (offset, len) = range
+                    .strip_prefix('@')
+                    .and_then(|range| range.split_once('+'))
+                    .ok_or("manifest range is not @OFFSET+LENGTH")?;
+                (id, Form::Pack { offset: offset.parse()?, len: len.parse()? })
+            }
+        };
+        inputs.push((id.parse()?, PathBuf::from(path), form));
     }
     let slice = flags.remove("--partitions").map(str::parse).transpose()?;
     let mut options = BuildOptions { slice, ..Default::default() };
@@ -105,11 +116,11 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
             Some(chunking) => Builder::chunked(options.caps, options.slice, chunking)?,
             None => Builder::new(options.caps, options.slice),
         };
-        for (id, path, stored) in inputs {
+        for (id, path, form) in inputs {
             let mut data = Vec::new();
-            ursadb_core::open_input(&path, stored)
+            ursadb_core::open_input(&path, form)
                 .and_then(|mut input| input.read_to_end(&mut data))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| format!("{}: {e}", ursadb_core::input_name(&path, form)))?;
             builder.add(id, &data)?;
         }
         return Ok(builder.finish(Path::new(segment))?);

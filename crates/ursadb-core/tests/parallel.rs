@@ -5,8 +5,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use ursadb_core::{
-    build, BuildOptions, Builder, Error, FileEntry, Kind, Segment, SegmentWriter, Slice, CAP_ALL,
-    CAP_G3, CAP_G4, CAP_SLICE, CAP_W4,
+    build, BuildOptions, Builder, Error, FileEntry, Form, Kind, Segment, SegmentWriter, Slice,
+    CAP_ALL, CAP_G3, CAP_G4, CAP_SLICE, CAP_W4,
 };
 
 struct Rng(u64);
@@ -38,11 +38,11 @@ fn corpus(rng: &mut Rng) -> Vec<Vec<u8>> {
 }
 
 /// Writes `files` into `dir` and lists them as build inputs.
-fn inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, bool)> {
+fn inputs(dir: &Path, files: &[Vec<u8>]) -> Vec<(u64, PathBuf, Form)> {
     let write = |(i, data)| {
         let path = dir.join(format!("file{i}"));
         std::fs::write(&path, data).unwrap();
-        (1000 + i as u64, path, false)
+        (1000 + i as u64, path, Form::Raw)
     };
     files.iter().enumerate().map(write).collect()
 }
@@ -244,7 +244,7 @@ fn spills_before_the_relative_file_id_wraps_and_resumes() {
     std::fs::write(&empty, []).unwrap();
     std::fs::write(&full, data).unwrap();
     let inputs: Vec<_> = (0..4098)
-        .map(|id| (1000 + id, if id < 4095 { empty.clone() } else { full.clone() }, false))
+        .map(|id| (1000 + id, if id < 4095 { empty.clone() } else { full.clone() }, Form::Raw))
         .collect();
     let segment = dir.path().join("segment");
     let options = BuildOptions { workers: 1, ..Default::default() };
