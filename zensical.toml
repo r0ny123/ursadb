@@ -29,6 +29,13 @@ nav = [
     { "How the index narrows a search" = "explanation/narrowing.md" },
     { "Segments and builds" = "explanation/segments.md" },
   ] },
+  { "Deep dive" = [
+    { "Overview" = "deep-dive/index.md" },
+    { "Why the Rust rewrite" = "deep-dive/why-rust.md" },
+    { "How a query runs" = "deep-dive/query.md" },
+    { "Segment layout" = "deep-dive/segment-layout.md" },
+    { "Build and compaction" = "deep-dive/compaction.md" },
+  ] },
 ]
 
 [project.theme]

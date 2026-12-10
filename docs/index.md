@@ -28,6 +28,10 @@ ursadb select query.json bin.seg
 
 [Your first index](getting-started/first-index.md) walks through these steps and what they print.
 
+Contributors can start with the [deep dive](deep-dive/index.md): why the
+index is a single Rust tool, how a query is evaluated and how segments are
+built.
+
 ## Upgrading from 1.x
 
 The C++ daemon of ursadb 1.x, its command language and its `db.ursa` databases are gone. `ursadb` cannot read 1.x indexes; build new segments from the original files.
