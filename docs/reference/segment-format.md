@@ -1,6 +1,6 @@
 # Segment file format
 
-This page specifies the on-disk format of a segment, version 1, as `ursadb-core` writes and reads it. A picture of the layout is in [Segments and builds](../explanation/segments.md).
+This page specifies the on-disk format of a segment, version 1, as `ursadb-core` writes and reads it. A picture of the layout is in [Segment format](../internals/segment-format.md).
 
 A segment is one immutable file that maps grams to the files that contain them. File ids are dense, `0` to `file count - 1`, and local to the segment. All integers are little-endian. The extension `.seg` is a convention; ursadb does not check it.
 
@@ -66,7 +66,7 @@ Three u16: start, end and step of the partitions held. Only the canonical form i
 
 ### Units
 
-The header, 40 bytes: window, shortest, average and longest chunk length (u32 each); unit count, bytes of all files and bytes of the distinct chunks (u64 each). Then `unit count + 1` u64 values: where each unit's files start, and where the last one's end, as indexes into the u32 file ids that follow. Each unit's file ids are ascending. See [Index chunks for proximity queries](../how-to/chunked-segments.md#how-it-works).
+The header, 40 bytes: window, shortest, average and longest chunk length (u32 each); unit count, bytes of all files and bytes of the distinct chunks (u64 each). Then `unit count + 1` u64 values: where each unit's files start, and where the last one's end, as indexes into the u32 file ids that follow. Each unit's file ids are ascending. See [Index chunks for proximity queries](../guides/chunked-segments.md#how-it-works).
 
 Compaction adds the byte counts of the inputs. With `CAP_UNIT_GROUPS`, the file ids are followed by pairs of u32 values giving one past the last file and one past the last unit of each original range. The total file and unit counts give the last range's ends. The file ends increase strictly. Unit ends can repeat for ranges with files that have no units. Each unit's files belong to its range.
 

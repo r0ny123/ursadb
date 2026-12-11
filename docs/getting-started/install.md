@@ -1,6 +1,6 @@
 # Install
 
-This page shows the two ways to get the `ursadb` tool: the Docker image, or a build from source. Both give the same binary. To use segments from Python, see [Use segments from Python](../how-to/python.md).
+This page shows the two ways to get the `ursadb` tool: the Docker image, or a build from source. Both give the same binary. To use segments from Python, see [Use segments from Python](../guides/python.md).
 
 ## Docker image
 
