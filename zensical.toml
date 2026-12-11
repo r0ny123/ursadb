@@ -6,29 +6,52 @@ repo_url = "https://github.com/r0ny123/ursadb"
 repo_name = "r0ny123/ursadb"
 
 nav = [
-  { "Home" = "index.md" },
-  { "Getting started" = [
-    { "Install" = "getting-started/install.md" },
-    { "Your first index" = "getting-started/first-index.md" },
+  { "Overview" = "index.md" },
+  { "Get started" = [
+    "getting-started/install.md",
+    "getting-started/first-index.md",
   ] },
-  { "How-to guides" = [
-    { "Build and update an index" = "how-to/build-an-index.md" },
-    { "Query segments" = "how-to/query-segments.md" },
-    { "Compact segments" = "how-to/compact-segments.md" },
-    { "Verify a segment" = "how-to/verify-a-segment.md" },
-    { "Index chunks for proximity queries" = "how-to/chunked-segments.md" },
-    { "Use segments from Python" = "how-to/python.md" },
+  { "Guides" = [
+    "guides/build-an-index.md",
+    "guides/query-segments.md",
+    "guides/compact-segments.md",
+    "guides/verify-a-segment.md",
+    "guides/chunked-segments.md",
+    "guides/python.md",
+  ] },
+  { "Concepts" = [
+    "concepts/architecture.md",
+    "concepts/narrowing.md",
+    "concepts/segments.md",
+    "concepts/what-changed.md",
+    "concepts/performance.md",
+    "concepts/glossary.md",
+  ] },
+  { "Internals" = [
+    "internals/index.md",
+    "internals/why-rust.md",
+    "internals/segment-format.md",
+    "internals/builder-and-indexer.md",
+    "internals/query-engine.md",
+    "internals/compaction-and-generations.md",
+    "internals/fast-copy-and-io.md",
+    "internals/cli-and-python.md",
   ] },
   { "Reference" = [
-    { "ursadb command line" = "reference/cli.md" },
-    { "Query IR" = "reference/query.md" },
-    { "Segment file format" = "reference/segment-format.md" },
-    { "Limits" = "reference/limits.md" },
+    "reference/cli.md",
+    "reference/query.md",
+    "reference/segment-format.md",
+    "reference/limits.md",
   ] },
-  { "Explanation" = [
-    { "How the index narrows a search" = "explanation/narrowing.md" },
-    { "Segments and builds" = "explanation/segments.md" },
+  { "Contributing" = [
+    "contributing/develop.md",
+    "contributing/writing-docs.md",
   ] },
+]
+
+extra_javascript = [
+  "https://cdn.jsdelivr.net/npm/mermaid@12/dist/mermaid.min.js",
+  "javascripts/mermaid-init.js",
 ]
 
 [project.theme]

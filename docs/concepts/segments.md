@@ -14,7 +14,9 @@ Inside a segment, files have dense local ids, `0` to `files - 1`. The posting li
 
 ## Layout
 
-![The segment file from top to bottom: header, g4 w4 g3 postings, g4 w4 g3 directories, file ids, sizes, optional slice and units sections, trailer; and a lookup that splits the gram key into 10, 10 and 12 bits to walk from the root node to a mid node to a block, which points at the posting list](../img/segment-layout.svg)
+![The sections of a segment from top to bottom: header, posting lists, directories, file ids and sizes, optional slice and units; and a lookup that goes from the directory's root node by the top 10 bits of the gram to a mid node by the next 10 bits and a block by the last 12, which points at the posting list](../img/segment-layout.svg)
+
+*Notice that a lookup reads three small directory pieces before it touches a posting list.*
 
 The header holds a section table with the offset, length and CRC32C of every section. Posting lists of each gram kind are stored together, in gram order, followed by a directory per kind.
 
@@ -54,4 +56,4 @@ The parallel builder writes the same bytes as the in-memory reference builder, w
 
 ## How compaction works
 
-`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../how-to/compact-segments.md) says what the result guarantees.
+`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../guides/compact-segments.md) says what the result guarantees.

@@ -1,6 +1,6 @@
 # Use segments from Python
 
-This page shows how to install the `ursadb` binding, query segments with it, and lists its whole API. mquery uses this binding. `ursadb` opens and queries segments; it does not build them, so use [`ursadb build`](build-an-index.md) for that.
+Query index segments from Python with the `ursadb` binding. mquery uses this binding; it opens and queries segments but does not build them, so use [`ursadb build`](build-an-index.md) for that.
 
 ## Install
 
@@ -37,7 +37,7 @@ print(len(ids), complete, ids[:5])
 105 True [4, 19, 28, 29, 30]
 ```
 
-Open each segment once and reuse the object. Opening is cheap, but passing a path instead opens the segment again on every call.
+Open each segment once and reuse the object. Opening is cheap, but passing a path instead opens the segment again on every call. Paths are allowed: `ursadb.select(["bin.seg"], query)` works too.
 
 A deadline stops a long query:
 
@@ -58,7 +58,32 @@ print(touched)
 217088
 ```
 
+### Get packed ids
+
+`select_ids` returns the sorted ids as bytes, eight per id, little-endian:
+
+```python
+import struct
+
+packed, complete = ursadb.select_ids([segment], query)
+ids = struct.unpack(f"<{len(packed) // 8}Q", packed)
+```
+
+It takes the same `deadline_ms` and keyword-only `with_bytes` as `select`.
+
+### Count without collecting ids
+
+`select_count` returns `(count, complete)` and does not build the id list:
+
+```python
+count, complete = ursadb.select_count([segment], query)
+```
+
+Each catalog id must occur at most once across the segments passed to it. It has no `with_bytes` option.
+
 ## API
+
+The module exports four functions and one class. The query string is described in [Query IR](../reference/query.md), and the command line equivalent is in [ursadb command line](../reference/cli.md). [CLI and Python binding](../internals/cli-and-python.md) explains how both front ends reach the same query engine.
 
 ### `ursadb.open(path, fast_dir=None)`
 
@@ -66,14 +91,15 @@ Opens one segment file and returns a `Segment`. Opening maps the file and checks
 
 ### `class ursadb.Segment(path, fast_dir=None)`
 
-An open, immutable segment. `Segment(path, fast_dir)` and `Segment.open(path, fast_dir)` do the same as `ursadb.open(path, fast_dir)`.
+An open, immutable segment. `Segment(path, fast_dir)` and the static method `Segment.open(path, fast_dir)` do the same as `ursadb.open(path, fast_dir)`.
 
 | Member | Type | Meaning |
 | --- | --- | --- |
 | `file_count` | `int` | Number of files in the segment. |
 | `capabilities` | `int` | Capability bits from the header; see [Segment file format](../reference/segment-format.md#capability-bits). `15` is g4, w4, g3 and sizes. |
 | `byte_len` | `int` | Size of the segment file in bytes. |
-| `verify()` | `None` | Reads the whole segment and checks it as [`ursadb verify`](verify-a-segment.md) does, raising on the first problem. Releases the GIL while it runs. |
+| `verify()` | `None` | Full check, as [`ursadb verify`](verify-a-segment.md) does. Raises on the first problem. Releases the GIL. |
+| `verify_checksums()` | `None` | Recomputes every section CRC32C. Catches bit rot and truncation, but does not check posting-list encoding, gram order or directories. Not a substitute for `verify()`. Releases the GIL. |
 
 ### `ursadb.select(segments, ir, deadline_ms=None, *, with_bytes=False)`
 
@@ -90,13 +116,28 @@ Returns `(ids, complete)`, or `(ids, complete, bytes_touched)` with `with_bytes=
 - `complete`: `False` if the deadline ran out first; `ids` may then be missing matches;
 - `bytes_touched`: the bytes of the distinct segment file pages the query read: directory nodes and blocks, posting lists, sizes and file ids. That is what it reads from disk with a cold page cache, not counting read-ahead.
 
-It releases the GIL while it opens paths and runs the query, so other Python threads keep going.
+### `ursadb.select_ids(segments, ir, deadline_ms=None, *, with_bytes=False)`
 
-### Exceptions
+Same parameters and return shape as `select`, except that `ids` is a `bytes` object with each catalog id as a little-endian u64. Use it to hand ids to native code without building Python integers.
+
+### `ursadb.select_count(segments, ir, deadline_ms=None)`
+
+Same `segments`, `ir` and `deadline_ms` parameters. Returns `(count, complete)`. It does not read catalog ids, and requires that each catalog id occurs in at most one of the segments.
+
+### GIL and errors
+
+`select`, `select_ids` and `select_count` release the GIL while they open paths and run the query. `verify()` and `verify_checksums()` release it while they read. `open()` does not. Other Python threads keep running during the released stretches.
 
 | Exception | When |
 | --- | --- |
 | `ValueError` | An invalid query (`invalid query: unsupported IR node {"lit":"zz"}`), or a damaged or unknown segment (`checksum mismatch in header`). |
-| `OSError` | A segment file that cannot be opened or read. |
+| `OSError` | A segment file that cannot be opened or read, including input/output errors during a query. |
 | `TypeError` | An item of `segments` that is neither a `Segment` nor a path. |
 | `OverflowError` | A negative `deadline_ms`. |
+
+## Related
+
+- [CLI and Python binding](../internals/cli-and-python.md)
+- [Query IR](../reference/query.md)
+- [Query segments](query-segments.md)
+- [ursadb command line](../reference/cli.md)
