@@ -2,11 +2,10 @@
 
 A segment is one immutable file that maps grams to the files that contain them. This page is the contributor view of those bytes; the normative field list is in [Segment file format reference](../reference/segment-format.md).
 
-**In short**
-
-- Version 1 starts with a 232 byte header for a plain segment, ends with a repeated magic, and has a CRC32C for the header and for each section.
-- A sparse three level directory finds a gram in 4,096 gram blocks; empty gram ranges cost no posting bytes.
-- Posting lists use varint gaps or Elias Fano, whichever is smaller, over dense local file ids.
+!!! info "In short"
+    - Version 1 starts with a 232 byte header for a plain segment, ends with a repeated magic, and has a CRC32C for the header and for each section.
+    - A sparse three-level directory finds a gram in blocks of 4,096 grams; empty gram ranges cost nothing.
+    - Posting lists use varint gaps or Elias-Fano, whichever is smaller, over dense local file ids.
 
 ## What it does and where it sits
 
@@ -14,41 +13,19 @@ The segment format is the storage contract between the builder, the query engine
 
 ## Before and now
 
-Before, the 1.x index was a mutable database with a 128 MiB uint64 footer per gram type and a radix countsort over every n gram occurrence. Now it is one versioned, immutable file with a section table and sparse structures.
-
-```mermaid
-flowchart TB
-    A[Files] --> B[Radix countsort every occurrence]
-    B --> C[128 MiB footer per gram type]
-    C --> D[Mutable database]
-```
-
-```mermaid
-flowchart TB
-    A[Files] --> B[Sorted runs and partitions]
-    B --> C[Section table and sparse directory]
-    C --> D[Varint or Elias Fano postings]
-    D --> E[Immutable segment with CRCs]
-```
-
-*Caption: the same four stages appear in both diagrams. The before half sorts all occurrences and keeps a large footer; the now half writes partitioned, encoded sections.*
-
-Legend: solid boxes are compute, hatched boxes are stored data, dashed boxes are gates. The before half shows the removed format.
-
-| What changed | Why it matters | Evidence |
+| | 1.x | Now |
 | --- | --- | --- |
-| Footer replaced by a sparse directory | No fixed 128 MiB cost per gram type | The old footer was 128 MiB of uint64 per type, 537 MB over one dataset and 49% of a 7.26 GiB benchmark database (profile on the removed server, before) |
-| Radix countsort replaced by sorted runs and codecs | Less CPU in sorting and fewer bytes written | `countsort` was 60.76% self time (profile, before); a one shot 800 file build wrote 1.94 times its output (cloud container estimate) |
-| Mutable database replaced by a versioned file | A reader can check a segment before trusting it | Magic `URS2SEG\0`, version 1, header and per section CRC32C, repeated magic at EOF |
-| Global ids replaced by dense local ids and 40 byte rows | Posting numbers stay small | Each row is a u64 catalog id plus a 32 byte SHA-256 |
+| Container | a mutable database of datasets | one immutable, versioned file |
+| Gram lookup | a 128 MiB uint64 offset table per index type, 49% of a 7.26 GiB database | a sparse three-level directory per gram kind |
+| Building the lists | a radix sort of every gram occurrence, 60.76% of build CPU | sorted runs merged one partition at a time |
 
-Methods and raw series are in [Performance](../concepts/performance.md). The before numbers come from profiles on the removed C++ server over the benchmark datasets. The build figure comes from a one shot build of 800 files (1.31 GB input) in the cloud container (4 shared vCPU Xeon 2.30 GHz, 15-15.7 GiB RAM, virtio/SSD-like disk), measured in a cloud container (estimate).
+The 1.x figures are from profiles of the removed daemon; see [Performance](../concepts/performance.md).
 
 ## How it works
 
-![The header, section table, back to back sections and trailer of a version 1 segment, with the three level gram directory expanded](../img/segment-layout.svg)
+![The sections of a segment from top to bottom: header, posting lists, directories, file ids and sizes, optional slice and units; and a lookup that goes from the directory's root node by the top 10 bits of the gram to a mid node by the next 10 bits and a block by the last 12, which points at the posting list](../img/segment-layout.svg)
 
-*Caption: the header is followed by sections with no gaps, and the directory splits a gram key into 10 + 10 + 12 bits.*
+*Notice that a lookup reads three small directory pieces before it touches a posting list.*
 
 The byte layout, in order:
 
@@ -58,7 +35,7 @@ The byte layout, in order:
 4. Sections back to back in any order, with no gaps or overlaps. A plain segment has 8 sections, ids 0 to 7; adding slice and units gives 10, ids 8 and 9. The header is `32 + 24 x sections + 8` bytes, so 232 bytes for 8 sections.
 5. Trailer: the magic repeated at EOF.
 
-Capabilities are bits: `CAP_G4` 1, `CAP_W4` 2, `CAP_G3` 4, `CAP_SIZE` 8, `CAP_SLICE` 16, `CAP_UNITS` 32 and `CAP_UNIT_GROUPS` 64; `ALL` is 15. The low 16 bits are required and the high 16 bits are optional. Gram keys are big endian: g4 takes every 4 bytes as a u32, w4 takes every 8 byte window whose odd bytes are zero and even bytes are printable ASCII as a u32, and g3 takes every 3 bytes as a 24 bit key. Each kind has 4,096 partitions from the top 12 bits. The directory has three levels of 10 + 10 + 12 bits, using 128 byte node bitmaps and 4,096 gram blocks. A posting list starts with the varint tag `2 x count + codec`; codec 0 is varint gaps and codec 1 is Elias Fano over `0..universe`. File ids are dense and local; section 7 holds a 40 byte row per file (u64 catalog id plus 32 byte SHA-256), and section 6 holds a u64 size per file. Chunked segments add units (section 9) and, after compaction, unit groups under `CAP_UNIT_GROUPS`.
+Capabilities are bits: `CAP_G4` 1, `CAP_W4` 2, `CAP_G3` 4, `CAP_SIZE` 8, `CAP_SLICE` 16, `CAP_UNITS` 32 and `CAP_UNIT_GROUPS` 64; `ALL` is 15. The low 16 bits are required and the high 16 bits are optional. Gram keys are big-endian: g4 takes every 4 bytes as a u32, w4 takes every 8 byte window whose odd bytes are zero and even bytes are printable ASCII as a u32, and g3 takes every 3 bytes as a 24 bit key. Each kind has 4,096 partitions from the top 12 bits. The directory has three-levels of 10 + 10 + 12 bits, using 128 byte node bitmaps and 4,096 gram blocks. A posting list starts with the varint tag `2 x count + codec`; codec 0 is varint gaps and codec 1 is Elias-Fano over `0..universe`. File ids are dense and local; section 7 holds a 40 byte row per file (u64 catalog id plus 32 byte SHA-256), and section 6 holds a u64 size per file. Chunked segments add units (section 9) and, after compaction, unit groups under `CAP_UNIT_GROUPS`.
 
 ```mermaid
 flowchart TB
@@ -73,11 +50,11 @@ flowchart TB
     E -->|verify| G[Check every section CRC and decode]
 ```
 
-*Caption: opening checks only cheap fields; `ursadb verify` adds the full decode.*
+*Notice that opening checks only cheap fields; `ursadb verify` adds the full decode.*
 
 ## Why it is faster
 
-The sparse directory and compact codecs cut index size. A one million file slice of SOREL (1.898 TB raw) stored 0.82 to 0.86 bytes per corpus byte, measured in a cloud container (estimate), against about 1.42 for the 1.x format ([Performance](../concepts/performance.md)). Checking the header, layout and CRC instead of decoding everything dropped pre publish verify from 8.5 s to 0.18 s on a one shot build in the same cloud container (estimate), with full decoding still in `ursadb verify` ([Performance](../concepts/performance.md)).
+The sparse directory and compact codecs cut index size: 1.19 bytes per corpus byte for a full index of 3,900 files, and an estimated 0.82 to 0.86 at a million SOREL files, calibrated from slices, against about 1.42 for 1.x ([Performance](../concepts/performance.md)). Checking the header, layout and CRC instead of decoding everything dropped pre publish verify from 8.5 s to 0.18 s on a one-shot build in the same cloud container (estimate), with full decoding still in `ursadb verify` ([Performance](../concepts/performance.md)).
 
 ## Configuration
 
@@ -85,7 +62,7 @@ The byte layout is fixed by version 1; no flag changes field order. Two build fl
 
 ## Design decisions and trade-offs
 
-Everything is little endian and the version is 1, pinned by a golden fixture so a segment written now stays readable later. Unknown high capability bits and unknown section ids are ignored, so the format can grow without a new major version; unknown required bits are refused to avoid silently dropping matches. Varints win ties with Elias Fano, and bitmap block encoding is used only when Elias Fano would exceed 512 bytes. Dense local ids keep posting numbers small at the cost of a mapping step for final results.
+Everything is little-endian and the version is 1, pinned by a golden fixture so a segment written now stays readable later. Unknown high capability bits and unknown section ids are ignored, so the format can grow without a new major version; unknown required bits are refused to avoid silently dropping matches. Varints win ties with Elias-Fano, and bitmap block encoding is used only when Elias-Fano would exceed 512 bytes. Dense local ids keep posting numbers small at the cost of a mapping step for final results.
 
 ## Edge cases and failure modes
 

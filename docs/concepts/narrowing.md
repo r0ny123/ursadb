@@ -21,7 +21,7 @@ flowchart LR
     D -->|yes| F["complete: false, discard the result"]
 ```
 
-Notice that both paths end at candidate ids; only the deadline branch produces a result you must throw away.
+*Notice that both paths end at candidate ids; only the deadline branch produces a result you must throw away.*
 
 ## What the index can and cannot narrow
 
@@ -49,7 +49,7 @@ Whenever the index lacks the information to rule a file out, it keeps the file:
 - If a segment has no lists of a gram kind or no size column, conditions that need them are skipped and the result widens.
 - A partial segment does not know grams outside its partitions; a query that needs one fails instead of guessing.
 
-Widening keeps the superset property. It costs more scanning, not missed matches. Query CPU is a small part of a hunt, and most hunts have no candidates at all.
+Widening keeps the superset property. It costs more scanning, not missed matches.
 
 ## Deadlines and incomplete results
 

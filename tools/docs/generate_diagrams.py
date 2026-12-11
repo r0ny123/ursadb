@@ -1,347 +1,645 @@
-"""Generate every ursadb docs diagram from one style and inline data.
+"""Generate the ursadb docs diagrams and charts into docs/img.
 
-Run from the repository root with `python tools/docs/generate_diagrams.py`.
+Run with `python tools/docs/generate_diagrams.py` (standard library only).
+Every picture is defined below with its data inline, so changing a number
+or a label means editing this file and running it again.
+
+House style (docs/contributing/writing-docs.md): Excalifont and one violet
+hue. A solid box is compute, a hatched box is data or storage, a dashed box
+is optional or a gate, and arrows are labelled with what flows. A before
+and after pair draws both panels from one layout function: removed parts
+are grey and dashed, new or changed parts have a thick border. Charts are
+horizontal bars, grey for before and violet for now, with the value on each
+bar and the unit in the title.
 """
 
-from pathlib import Path
 import html
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-OUT = ROOT / "docs" / "img"
+OUT = HERE.parents[1] / "docs" / "img"
 FONT = (HERE / "excalifont.b64").read_text().strip()
 
-VIOLET = "#6d28d9"
-LIGHT = "#ede9fe"
-GREY = "#9ca3af"
-GREY_BG = "#f3f4f6"
-WHITE = "#ffffff"
-
+INK, VIOLET, TINT, HATCH = "#3b1a78", "#6d28d9", "#ede9fe", "#c4b5fd"
+GREY, GREY_TINT, GREY_INK = "#9ca3af", "#f3f4f6", "#6b7280"
+SIZE = {"t": 18, "s": 13, "l": 13, "h": 20, "k": 13}
 STYLE = (
-    f"@font-face{{font-family:Excalifont;src:url(data:font/woff2;base64,{FONT}) format('woff2')}}"
-    "text{font-family:Excalifont,'Comic Neue',sans-serif;fill:#4c1d95;text-anchor:middle}"
-    ".t{font-size:19px}.s{font-size:13px}.l{font-size:13px;fill:#6d28d9}"
-    ".h{font-size:24px;fill:#4c1d95;text-anchor:start}.k{font-size:13px;fill:#6d28d9;text-anchor:start}"
-    ".grey text{fill:#6b7280}"
+    f"@font-face{{font-family:Excalifont;src:url(data:font/woff2;base64,{FONT})}}"
+    f"text{{font-family:Excalifont,sans-serif;fill:{INK}}}"
+    + "".join(f".{k}{{font-size:{v}px}}" for k, v in SIZE.items())
+    + f".l{{fill:{VIOLET}}}.g{{fill:{GREY_INK}}}"
 )
-
 DEFS = (
-    '<defs><pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse" '
-    'patternTransform="rotate(45)"><rect width="10" height="10" fill="#f5f3ff"/>'
-    '<line x1="0" y1="0" x2="0" y2="10" stroke="#c4b5fd" stroke-width="3"/></pattern>'
-    '<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" '
-    'markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" '
-    'fill="#6d28d9"/></marker></defs>'
+    '<defs><pattern id="hatch" width="9" height="9" patternUnits="userSpaceOnUse"'
+    ' patternTransform="rotate(45)"><rect width="9" height="9" fill="#f5f3ff"/>'
+    f'<line x1="0" y1="0" x2="0" y2="9" stroke="{HATCH}" stroke-width="3"/>'
+    "</pattern>"
+    + "".join(
+        f'<marker id="{name}" viewBox="0 0 10 10" refX="9" refY="5" '
+        f'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+        f'<path d="M0,0L10,5L0,10z" fill="{color}"/></marker>'
+        for name, color in (("a", VIOLET), ("ag", GREY))
+    )
+    + "</defs>"
 )
 
 
-def e(text):
-    return html.escape(str(text), quote=True)
+def esc(value):
+    return html.escape(str(value), quote=True)
 
 
-def frame(name, title, desc, width, height, body):
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'width="{width}" height="{height}" role="img" aria-labelledby="t d">'
-        f'<title id="t">{e(title)}</title><desc id="d">{e(desc)}</desc>{DEFS}'
-        f'<style>{STYLE}</style><rect width="{width}" height="{height}" fill="{WHITE}"/>'
-        f'{body}</svg>'
+def width_of(value, cls):
+    """Rough Excalifont advance width, on the generous side."""
+    return 0.56 * SIZE[cls] * len(value)
+
+
+def text(x, y, value, cls, anchor="middle", grey=False):
+    extra = " g" if grey else ""
+    return (
+        f'<text x="{x:.0f}" y="{y:.0f}" class="{cls}{extra}" '
+        f'text-anchor="{anchor}">{esc(value)}</text>'
     )
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"{name}.svg").write_text(svg + "\n")
 
 
-def box(x, y, w, h, title, sub="", kind="compute", grey=False, now=False):
-    if grey:
-        fill, stroke = GREY_BG, GREY
-    elif kind == "data":
-        fill, stroke = "url(#hatch)", VIOLET
-    elif kind == "gate":
-        fill, stroke = WHITE, VIOLET
-    else:
-        fill, stroke = LIGHT, VIOLET
-    dash = ' stroke-dasharray="7 5"' if kind == "gate" or grey else ""
-    width = 3 if now else 2
-    cy = y + h / 2 + (10 if sub else 0)
-    bits = [
-        f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{fill}" '
-        f'stroke="{stroke}" stroke-width="{width}"{dash}/>',
-        f'<text x="{x + w / 2}" y="{cy}" class="t">{e(title)}</text>',
-    ]
-    if sub:
-        bits.append(f'<text x="{x + w / 2}" y="{cy + 21}" class="s">{e(sub)}</text>')
-    return "".join(bits)
+# Horizontal spacing factor for node centres. pair() raises it, so the
+# arrows between columns are long enough for their labels.
+SPREAD = 1.0
 
 
-def edge(x1, y1, x2, y2, label="", lx=None, ly=None, grey=False):
-    color = GREY if grey else VIOLET
-    bits = [f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{color}" '
-            f'stroke-width="2" marker-end="url(#ah)"/>']
-    if label:
-        bits.append(f'<text x="{lx if lx is not None else (x1 + x2) / 2}" '
-                    f'y="{ly if ly is not None else (y1 + y2) / 2 - 9}" class="l">{e(label)}</text>')
-    return "".join(bits)
+class Node:
+    """A box centred on (cx * SPREAD, cy), at least wide enough for its
+    text. state: "" (plain), "removed" (grey, dashed) or "new" (thick
+    border)."""
+
+    def __init__(self, cx, cy, title, sub="", kind="compute", w=0, state=""):
+        self.title, self.sub, self.kind, self.state = title, sub, kind, state
+        self.w = max(w, width_of(title, "t") + 28, width_of(sub, "s") + 28)
+        self.h = 62 if sub else 44
+        self.x, self.y = cx * SPREAD - self.w / 2, cy - self.h / 2
+
+    @property
+    def cx(self):
+        return self.x + self.w / 2
+
+    @property
+    def cy(self):
+        return self.y + self.h / 2
+
+    def rect(self, rx=10):
+        grey = self.state == "removed"
+        fill = {"data": "url(#hatch)", "gate": "#ffffff"}.get(self.kind, TINT)
+        stroke = GREY if grey else VIOLET
+        if grey:
+            fill = GREY_TINT
+        dash = ' stroke-dasharray="7 5"' if grey or self.kind == "gate" else ""
+        width = 4 if self.state == "new" else 2
+        return (
+            f'<rect x="{self.x:.0f}" y="{self.y:.0f}" width="{self.w:.0f}" '
+            f'height="{self.h:.0f}" rx="{rx}" fill="{fill}" stroke="{stroke}" '
+            f'stroke-width="{width}"{dash}/>'
+        )
+
+    def svg(self):
+        grey = self.state == "removed"
+        top = self.cy + (-3 if self.sub else 6)
+        out = self.rect() + text(self.cx, top, self.title, "t", grey=grey)
+        if self.sub:
+            out += text(self.cx, top + 19, self.sub, "s", grey=grey)
+        return out
 
 
-def legend(x, y, entries):
-    out = []
-    for i, (label, kind) in enumerate(entries):
-        cx = x + i * 185
-        if kind == "before":
-            sw = f'<rect x="{cx}" y="{y}" width="24" height="16" fill="{GREY_BG}" stroke="{GREY}" stroke-width="2" stroke-dasharray="6 4"/>'
-        elif kind == "data":
-            sw = f'<rect x="{cx}" y="{y}" width="24" height="16" fill="url(#hatch)" stroke="{VIOLET}" stroke-width="2"/>'
-        elif kind == "gate":
-            sw = f'<rect x="{cx}" y="{y}" width="24" height="16" fill="{WHITE}" stroke="{VIOLET}" stroke-width="2" stroke-dasharray="6 4"/>'
+def label(x, y, value, grey=False, anchor="middle"):
+    w = width_of(value, "l") + 10
+    left = {"middle": x - w / 2, "start": x - 5, "end": x - w + 5}[anchor]
+    return (
+        f'<rect x="{left:.0f}" y="{y - 13:.0f}" width="{w:.0f}" height="18" '
+        f'rx="4" fill="#ffffff" fill-opacity="0.92"/>' + text(x, y, value, "l", anchor, grey)
+    )
+
+
+def port(node, side, shift=0):
+    """The middle of a side, moved `shift` px along it."""
+    return {
+        "l": (node.x, node.cy + shift),
+        "r": (node.x + node.w, node.cy + shift),
+        "t": (node.cx + shift, node.y),
+        "b": (node.cx + shift, node.y + node.h),
+    }[side]
+
+
+class Arrow(str):
+    """An arrow's line, with its label kept apart so that it is drawn
+    above the boxes."""
+
+    tag = ""
+
+
+def arrow(
+    a,
+    b,
+    value="",
+    route="",
+    both=False,
+    grey=False,
+    dashed=False,
+    at=0.5,
+    left=False,
+    shift=(0, 0),
+):
+    """An arrow from node a to node b. `route` names the side it leaves a
+    by and the side it enters b by (two of l, r, t, b). Sides on different
+    axes bend once; facing sides on one axis bend twice, half way.
+    `shift` moves the two ends along their sides."""
+    if not route:
+        dx, dy = b.cx - a.cx, b.cy - a.cy
+        if abs(dy) < 1:
+            route = "rl" if dx > 0 else "lr"
+        elif abs(dx) < 1:
+            route = "bt" if dy > 0 else "tb"
         else:
-            sw = f'<rect x="{cx}" y="{y}" width="24" height="16" fill="{LIGHT}" stroke="{VIOLET}" stroke-width="2"/>'
-        out.append(sw + f'<text x="{cx + 31}" y="{y + 14}" class="k">{e(label)}</text>')
+            route = ("r" if dx > 0 else "l") + ("t" if dy > 0 else "b")
+    (x1, y1), (x2, y2) = (
+        port(a, route[0], shift[0]),
+        port(b, route[1], shift[1]),
+    )
+    first, last = route[0] in "lr", route[1] in "lr"
+    if route[0] == route[1]:
+        # Out and back in on the same side: go round, 30 px clear.
+        out = max(x1, x2) + 30 if route[0] == "r" else min(x1, x2) - 30
+        low = max(y1, y2) + 30 if route[0] == "b" else min(y1, y2) - 30
+        if first:
+            points = [(x1, y1), (out, y1), (out, y2), (x2, y2)]
+        else:
+            points = [(x1, y1), (x1, low), (x2, low), (x2, y2)]
+    elif first and last and abs(y1 - y2) > 1:
+        mid = (x1 + x2) / 2
+        points = [(x1, y1), (mid, y1), (mid, y2), (x2, y2)]
+    elif not first and not last and abs(x1 - x2) > 1:
+        mid = (y1 + y2) / 2
+        points = [(x1, y1), (x1, mid), (x2, mid), (x2, y2)]
+    elif first and not last:
+        points = [(x1, y1), (x2, y1), (x2, y2)]
+    elif last and not first:
+        points = [(x1, y1), (x1, y2), (x2, y2)]
+    else:
+        points = [(x1, y1), (x2, y2)]
+    color, marker = (GREY, "ag") if grey else (VIOLET, "a")
+    path = "M" + " L".join(f"{x:.0f},{y:.0f}" for x, y in points)
+    out = Arrow(
+        f'<path d="{path}" fill="none" stroke="{color}" stroke-width="2"'
+        + (' stroke-dasharray="6 5"' if dashed else "")
+        + f' marker-end="url(#{marker})"'
+        + (f' marker-start="url(#{marker})"' if both else "")
+        + "/>"
+    )
+    if value:
+        # On the longest segment, `at` of the way along it.
+        (sx, sy), (ex, ey) = max(
+            zip(points, points[1:], strict=False),
+            key=lambda s: abs(s[1][0] - s[0][0]) + abs(s[1][1] - s[0][1]),
+        )
+        lx, ly = sx + (ex - sx) * at, sy + (ey - sy) * at
+        if abs(ex - sx) >= abs(ey - sy):
+            out.tag = label(lx, ly - 7, value, grey)
+        elif left:
+            out.tag = label(lx - 9, ly + 5, value, grey, "end")
+        else:
+            out.tag = label(lx + 9, ly + 5, value, grey, "start")
+    return out
+
+
+def draw(nodes, edges):
+    """Lines first, then boxes, then the arrow labels on top."""
+    return (
+        "".join(edges)
+        + "".join(n.svg() for n in nodes)
+        + "".join(getattr(e, "tag", "") for e in edges)
+    )
+
+
+LEGEND = {
+    "compute": "compute",
+    "data": "data or storage",
+    "gate": "optional or gate",
+    "removed": "replaced or removed",
+    "new": "new or changed",
+}
+
+
+def legend(x, y, kinds):
+    out = []
+    for kind in kinds:
+        plain = kind in ("new", "removed")
+        swatch = Node(0, 0, "", kind="compute" if plain else kind)
+        swatch.state = kind if plain else ""
+        swatch.x, swatch.y, swatch.w, swatch.h = x, y, 26, 16
+        out.append(swatch.rect(3) + text(x + 34, y + 13, LEGEND[kind], "k", "start"))
+        x += 54 + width_of(LEGEND[kind], "k")
     return "".join(out)
 
 
-def panel(x, heading, body, grey=False):
-    cls = "grey" if grey else ""
-    return f'<g transform="translate({x},0)"><text x="240" y="34" class="h">{e(heading)}</text><g class="{cls}">{body}</g></g>'
+def write(name, title, desc, width, height, body):
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height:.0f}" '
+        f'width="{width}" height="{height:.0f}" role="img" aria-labelledby="t d">'
+        f'<title id="t">{esc(title)}</title><desc id="d">{esc(desc)}</desc>'
+        f"{DEFS}<style>{STYLE}</style>"
+        f'<rect width="100%" height="100%" fill="#ffffff"/>{body}</svg>\n'
+    )
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"{name}.svg").write_text(svg)
 
 
-def pair(name, title, desc, left, right, entries, width=1110, height=440):
-    frame(name, title, desc, width, height,
-          panel(20, "Before", left, grey=True) + panel(560, "Now", right)
-          + legend(30, height - 32, entries))
+def picture(name, title, desc, width, height, nodes, edges, kinds):
+    body = draw(nodes, edges) + legend(24, height - 30, kinds)
+    write(name, title, desc, width, height, body)
 
 
-def bars(name, title, unit, rows):
-    width, height, left, top, span = 920, 130 + 62 * len(rows), 300, 90, 540
-    values = [v for _, b, n, _ in rows for v in (b, n) if v is not None]
-    scale = span / (max(values) * 1.15)
-    out = [f'<text x="24" y="42" class="h">{e(title)}</text>']
-    for i, (label, before, now, fmt) in enumerate(rows):
-        y = top + i * 62
-        out.append(f'<text x="{left - 12}" y="{y + 24}" class="k">{e(label)}</text>')
-        if before is not None:
-            bw = max(2, before * scale)
-            out.append(f'<rect x="{left}" y="{y}" width="{bw:.1f}" height="20" fill="{GREY}"/>')
-            out.append(f'<text x="{left + bw + 8}" y="{y + 16}" class="k">{e(fmt.format(before))}</text>')
-        if now is not None:
-            nw = max(2, now * scale)
-            ny = y + 26 if before is not None else y
-            out.append(f'<rect x="{left}" y="{ny}" width="{nw:.1f}" height="20" fill="{VIOLET}"/>')
-            out.append(f'<text x="{left + nw + 8}" y="{ny + 16}" class="k">{e(fmt.format(now))}</text>')
-    out.append(legend(24, height - 26, [("before", "before"), ("now", "now"), ("unit: " + unit, "compute")]))
-    frame(name, title,
-          f"Horizontal bar chart of {title.lower()}, in {unit}. Grey bars are the before design; violet bars are now, with each value labelled.",
-          width, height, "".join(out))
+def pair(name, title, desc, width, panel, build):
+    """Before above now, from one layout. `build(old)` returns the nodes
+    and edges of a panel whose top is at y=0."""
+    global SPREAD
+    body = []
+    for i, old in enumerate((True, False)):
+        SPREAD = 1.25
+        nodes, edges = build(old)
+        SPREAD = 1.0
+        body.append(f'<g transform="translate(0,{10 + i * (panel + 16)})">')
+        body.append(text(24, 22, "Before" if old else "Now", "h", "start"))
+        body.append(draw(nodes, edges) + "</g>")
+    height = 2 * panel + 70
+    kinds = ["compute", "data", "gate", "removed", "new"]
+    body.append(legend(24, height - 30, kinds))
+    write(name, title, desc, round(width * 1.25), height, "".join(body))
+
+
+def bars(name, title, rows, note="", keys=("before", "now"), width=760):
+    """rows: (label, before, now, format); None leaves that bar out.
+    `keys` names the grey and the violet series in the legend."""
+    left = max(width_of(row[0], "k") for row in rows) + 40
+    span = width - left - 120
+    biggest = max(v for row in rows for v in row[1:3] if v is not None)
+    out, y = [text(24, 32, title, "h", "start")], 56
+    for name_, before, now, fmt in rows:
+        values = [(v, c) for v, c in ((before, GREY), (now, VIOLET)) if v is not None]
+        out.append(text(left - 14, y + 12 * len(values) + 5, name_, "k", "end"))
+        for value, color in values:
+            w = max(2.0, span * value / biggest)
+            out.append(
+                f'<rect x="{left}" y="{y + 3}" width="{w:.1f}" height="18" rx="2" fill="{color}"/>'
+            )
+            out.append(text(left + w + 8, y + 17, fmt.format(value), "k", "start"))
+            y += 24
+        y += 16
+    height = y + 36
+    x = 24
+    for key, color in zip(keys, (GREY, VIOLET), strict=True):
+        out.append(
+            f'<rect x="{x}" y="{height - 30}" width="26" height="14" rx="2" fill="{color}"/>'
+        )
+        out.append(text(x + 34, height - 18, key, "k", "start"))
+        x += 60 + width_of(key, "k")
+    if note:
+        out.append(text(x + 10, height - 18, note, "k", "start"))
+    desc = "; ".join(
+        f"{row[0]}: "
+        + ", ".join(
+            f"{key} {row[3].format(value)}"
+            for key, value in zip(keys, row[1:3], strict=True)
+            if value is not None
+        )
+        for row in rows
+    )
+    write(name, title, f"{title}. {desc}.", width, height, "".join(out))
+
+
+# The pictures. One idea each; the page caption says what to notice.
+
+# The pictures. One idea each; the page caption says what to notice.
 
 
 def overview():
-    b = ""
-    b += box(20, 40, 150, 70, "files", "in a manifest", "data")
-    b += box(250, 40, 150, 70, "ursadb build")
-    b += box(480, 40, 160, 70, "segments", "immutable files", "data")
-    b += box(720, 40, 150, 70, "ursadb compact", "optional", "gate")
-    b += box(250, 200, 150, 70, "query IR", "from the caller", "data")
-    b += box(480, 200, 160, 70, "ursadb select")
-    b += box(720, 200, 150, 70, "YARA scan", "in the caller", "gate")
-    b += edge(170, 75, 248, 75, "list")
-    b += edge(400, 75, 478, 75, "write")
-    b += edge(640, 75, 718, 75, "merge")
-    b += edge(400, 235, 478, 235, "IR")
-    b += edge(640, 235, 718, 235, "candidate ids")
-    b += edge(560, 110, 560, 198, "read", 572, 155)
-    b += legend(20, 300, [("compute", "compute"), ("data", "data"), ("optional or gate", "gate")])
-    frame("overview", "How ursadb fits into a YARA search",
-          "A build turns a manifest into immutable segments. A caller sends query IR to select and scans only the candidate catalog ids it returns.",
-          900, 340, b)
+    manifest = Node(100, 70, "Manifest", "catalog id, path", "data")
+    build = Node(330, 70, "ursadb build")
+    segments = Node(560, 70, "Segments", "immutable files", "data", w=180)
+    compact = Node(850, 70, "ursadb compact", "optional", "gate")
+    ir = Node(100, 230, "Query IR", "JSON", "data")
+    select = Node(330, 230, "ursadb select")
+    ids = Node(560, 230, "Candidate ids", "may match", "data", w=180)
+    scan = Node(850, 230, "YARA-X scan", "in the caller", "gate")
+    edges = [
+        arrow(manifest, build, "files"),
+        arrow(build, segments, "write"),
+        arrow(segments, compact, "merge", both=True),
+        arrow(segments, select, "read", route="bt", at=0.5),
+        arrow(ir, select, "query"),
+        arrow(select, ids, "ids"),
+        arrow(ids, scan, "files to scan"),
+    ]
+    picture(
+        "overview",
+        "How ursadb fits into a YARA search",
+        "A build reads the files a manifest lists and writes immutable "
+        "segments, which compact can merge. A query in JSON goes to select, "
+        "which reads the segments and returns candidate catalog ids. The "
+        "caller scans only those files with YARA-X.",
+        960,
+        320,
+        [manifest, build, segments, compact, ir, select, ids, scan],
+        edges,
+        ["compute", "data", "gate"],
+    )
+
+
+def system_pair():
+    def build(old):
+        state = "removed" if old else "new"
+        client = Node(90, 75, "Client", "mquery agent" if old else "CLI or Python")
+        link = Node(
+            300,
+            75,
+            "ZMQ socket" if old else "In-process call",
+            "command text" if old else "GIL released",
+            state=state,
+            w=190,
+        )
+        engine = Node(
+            530,
+            75,
+            "C++ daemon" if old else "Rust library",
+            "always running" if old else "ursadb-core",
+            state=state,
+            w=200,
+        )
+        data = Node(
+            770,
+            75,
+            "db.ursa" if old else "Segments",
+            "datasets, 4 index types" if old else "one file each, mmap",
+            "data",
+            state=state,
+            w=210,
+        )
+        result = Node(
+            530,
+            200,
+            "Iterator" if old else "Candidate ids",
+            "kept in the daemon" if old else "returned to the caller",
+            "data",
+            state=state,
+            w=210,
+        )
+        edges = [
+            arrow(client, link, "query", grey=old),
+            arrow(link, engine, "command" if old else "call", grey=old),
+            arrow(engine, data, "reads", grey=old),
+            arrow(engine, result, "select into" if old else "ids", grey=old),
+            arrow(
+                result,
+                client,
+                "pop" if old else "all at once",
+                route="lb",
+                grey=old,
+            ),
+        ]
+        return [client, link, engine, data, result], edges
+
+    pair(
+        "before-after-system",
+        "ursadb before and now",
+        "Before: a client sent text commands over ZMQ to the always-running "
+        "C++ daemon, which read datasets from the 1.x database and kept an "
+        "iterator of results that the client popped. Now: the CLI or the "
+        "Python binding calls the Rust library in-process with the GIL "
+        "released, the library memory-maps immutable segment files and hands "
+        "the candidate ids back, with no state kept between calls.",
+        890,
+        250,
+        build,
+    )
 
 
 def segment_layout():
-    b = f'<text x="20" y="34" class="h">On disk</text>'
-    parts = [("header", 70), ("g4 postings", 150), ("w4 postings", 230), ("g3 postings", 310),
-             ("directories", 390), ("file ids", 470), ("sizes", 550)]
-    for label, y in parts:
-        kind = "data" if label != "header" else "compute"
-        b += box(20, y, 260, 56, label, "" if label == "header" else "with CRC32C" if label == "directories" else "", kind)
-    b += box(20, 630, 260, 50, "trailer", "magic repeated", "data")
-    b += f'<text x="330" y="34" class="h">A lookup walks</text>'
-    b += box(340, 70, 200, 56, "header", "root offset")
-    b += box(580, 70, 200, 56, "root node", "top 10 bits", "data")
-    b += box(580, 160, 200, 56, "mid node", "next 10 bits", "data")
-    b += box(580, 250, 200, 56, "block", "4096 grams", "data")
-    b += box(580, 340, 200, 56, "postings", "varint or EF", "data")
-    b += edge(540, 98, 578, 98, "offset")
-    b += edge(680, 126, 680, 158, "10 bits")
-    b += edge(680, 216, 680, 248, "10 bits")
-    b += edge(680, 306, 680, 338, "12 bits")
-    b += legend(330, 430, [("compute", "compute"), ("data", "data")])
-    frame("segment-layout", "Segment layout and a gram lookup",
-          "The header points to a three-level directory. A lookup splits the gram key into 10, 10 and 12 bits, walks root to mid to block, then reads one posting list.",
-          840, 710, b)
-
-
-def before_after():
-    def layout(grey):
-        s = dict(grey=grey, now=not grey)
-        b = box(10, 70, 150, 66, "Client", "response text" if grey else "CLI or Python", **s)
-        b += box(190, 70, 150, 66, "Front end", "ZMQ Context" if grey else "in-process", **s)
-        b += box(370, 70, 150, 66, "Engine", "C++ daemon" if grey else "Rust library", **s)
-        b += box(190, 230, 150, 66, "State", "iterator map" if grey else "mmap segments", "data", grey)
-        b += box(370, 230, 150, 66, "On disk", "1.x db.ursa" if grey else "segments v1", "data", grey)
-        b += edge(160, 103, 188, 103, "command", 174, 92, grey)
-        b += edge(340, 103, 368, 103, "query", 354, 92, grey)
-        b += edge(445, 136, 265, 228, "pop", 350, 175, grey)
-        b += edge(445, 263, 445, 230, "read", 466, 246, grey)
-        b += f'<text x="10" y="330" class="k">{"26.1 ms ping at 10k iterators" if grey else "GIL released, no iterator state"}</text>'
-        return b
-    pair("before-after-system", "ursadb before and now",
-         "Before, a ZMQ daemon kept iterator state and copied a database snapshot for every command. Now one Rust CLI and library read immutable segments in-process, with the GIL released from Python.",
-         layout(True), layout(False),
-         [("compute", "compute"), ("data", "data"), ("before", "before"), ("now", "now")])
+    sections = [
+        Node(150, 70, "Header", "232 bytes, CRC32C per section", w=260),
+        Node(150, 160, "Posting lists", "g4, w4, g3, in gram order", "data", w=260),
+        Node(150, 250, "Directories", "one per gram kind", "data", w=260),
+        Node(150, 340, "File ids and sizes", "catalog id, sha256, size", "data", w=260),
+        Node(150, 430, "Slice, units", "only in some segments", "gate", w=260),
+    ]
+    root = Node(560, 250, "Root node", "top 10 bits of the gram")
+    mid = Node(560, 340, "Mid node", "next 10 bits")
+    block = Node(560, 430, "Block", "last 12 bits, 4,096 grams")
+    edges = [
+        arrow(sections[2], root, "root offset", route="rl"),
+        arrow(root, mid, "child"),
+        arrow(mid, block, "child"),
+        arrow(block, sections[1], "list offset", route="rr", at=0.5),
+    ]
+    picture(
+        "segment-layout",
+        "Segment layout and a gram lookup",
+        "A segment is one file: a 232-byte header with a CRC32C for every "
+        "section, the posting lists of g4, w4 and g3 grams in gram order, a "
+        "directory per gram kind, the file ids with their sha256 and sizes, "
+        "and optional slice and unit sections. A lookup goes from the "
+        "directory's root node by the top 10 bits of the gram to a mid node "
+        "by the next 10 bits and a block by the last 12, which gives the "
+        "offset of the gram's posting list.",
+        800,
+        520,
+        sections + [root, mid, block],
+        edges,
+        ["compute", "data", "gate"],
+    )
 
 
 def build_flow():
-    b = ""
-    b += box(20, 80, 140, 60, "Manifest", "catalog id + path", "data")
-    b += box(200, 80, 140, 60, "Workers", "read, grams")
-    b += box(380, 80, 140, 60, "Runs", "128 KiB frames", "data")
-    b += box(560, 80, 140, 60, "Merges", "fan-in 256")
-    b += box(740, 80, 140, 60, "Segment", "hard-link publish", "data")
-    b += box(380, 220, 140, 60, "Scratch", "resume + CRC", "data")
-    b += edge(160, 110, 198, 110, "scan")
-    b += edge(340, 110, 378, 110, "spill")
-    b += edge(520, 110, 558, 110, "merge")
-    b += edge(700, 110, 738, 110, "encode")
-    b += edge(450, 140, 450, 218, "checkpoint")
-    b += edge(520, 250, 738, 250, "fingerprint", 630, 238)
-    b += legend(20, 310, [("compute", "compute"), ("data", "data")])
-    frame("build-flow", "How a segment is built",
-          "Workers scan files and spill sorted runs. Merge passes fold runs into partitions, and the final merge writes a segment that is published with a hard link.",
-          920, 350, b)
-
-
-def query_flow():
-    b = ""
-    b += box(20, 80, 140, 60, "Query IR", "JSON", "data")
-    b += box(200, 80, 140, 60, "Plan", "flatten, dedup")
-    b += box(380, 80, 140, 60, "Gram lookup", "g4, w4, g3")
-    b += box(560, 80, 140, 60, "Intersect", "shortest first")
-    b += box(740, 80, 140, 60, "File ids", "sorted, distinct", "data")
-    b += box(380, 220, 140, 60, "Size leaf", "size column", "data")
-    b += edge(160, 110, 198, 110, "nodes")
-    b += edge(340, 110, 378, 110, "grams")
-    b += edge(520, 110, 558, 110, "lists")
-    b += edge(700, 110, 738, 110, "union")
-    b += edge(450, 140, 450, 218, "ranges")
-    b += edge(520, 250, 738, 250, "filter", 630, 238)
-    b += legend(20, 310, [("compute", "compute"), ("data", "data")])
-    frame("query-flow", "How a query runs",
-          "The planner turns IR nodes into gram lookups and size ranges. Posting lists are intersected shortest first and the result is sorted, distinct catalog ids.",
-          920, 350, b)
+    manifest = Node(100, 70, "Manifest", "files in id order", "data")
+    workers = Node(330, 70, "Workers", "read, collect grams")
+    runs = Node(570, 70, "Runs", "sorted, on scratch", "data")
+    final = Node(810, 70, "Final merge", "whole partitions")
+    segment = Node(1060, 70, "Segment", "checked, hard-linked", "data")
+    passes = Node(570, 210, "Merge passes", "while over --fan-in")
+    checkpoint = Node(810, 210, "Checkpoint", "resume point", "data")
+    edges = [
+        arrow(manifest, workers, "files"),
+        arrow(workers, runs, "spill"),
+        arrow(runs, final, "merge"),
+        arrow(final, segment, "gram order"),
+        arrow(runs, passes, "too many runs", both=True),
+        arrow(final, checkpoint, "progress", dashed=True),
+    ]
+    picture(
+        "build-flow",
+        "How a segment is built",
+        "Workers read the manifest's files in id order and collect gram and "
+        "file pairs, spilling each full buffer as a sorted run on scratch. "
+        "While there are more runs than --fan-in, merge passes combine "
+        "neighbouring runs. The final merge encodes whole partitions, writes "
+        "the segment in gram order and records a checkpoint so an interrupted "
+        "build can carry on. The segment is checked and published with a "
+        "hard link.",
+        1170,
+        310,
+        [manifest, workers, runs, final, segment, passes, checkpoint],
+        edges,
+        ["compute", "data"],
+    )
 
 
 def compaction_flow():
-    b = ""
-    for i in range(3):
-        b += box(20, 60 + i * 70, 150, 54, f"segment {i + 1}", "immutable", "data")
-        b += edge(170, 87 + i * 70, 250, 150, "", grey=False)
-    b += box(260, 120, 170, 60, "Partition workers", "128 MiB buffer")
-    b += box(470, 120, 150, 60, "Merged lists", "ids shifted", "data")
-    b += box(660, 120, 150, 60, "New segment", "hard-link publish", "data")
-    b += box(260, 250, 170, 60, "Scratch", "s2-compact-*", "data")
-    b += edge(430, 150, 468, 150, "append")
-    b += edge(620, 150, 658, 150, "verify")
-    b += edge(345, 180, 345, 248, "spill")
-    b += legend(20, 340, [("compute", "compute"), ("data", "data")])
-    frame("compaction-flow", "How compaction works",
-          "Inputs must agree on capabilities, slice and chunking. Partition workers merge each gram's lists in input order, shifting ids, then publish one new segment.",
-          860, 380, b)
+    inputs = [Node(110, 60 + i * 80, f"Segment {i + 1}", "immutable", "data") for i in range(3)]
+    workers = Node(380, 140, "Partition workers", "one partition at a time", w=220)
+    output = Node(710, 140, "New segment", "checked, hard-linked", "data", w=200)
+    scratch = Node(380, 280, "Scratch", "s2-compact-NAME", "data", w=220)
+    edges = [
+        arrow(inputs[0], workers, "lists", route="rt", shift=(0, -40)),
+        arrow(inputs[1], workers, "lists"),
+        arrow(inputs[2], workers, "lists", route="rb", shift=(0, -40)),
+        arrow(workers, output, "ids shifted"),
+        arrow(workers, scratch, "work files", both=True),
+    ]
+    picture(
+        "compaction-flow",
+        "How compaction works",
+        "Compaction reads the posting lists of several immutable segments one "
+        "gram partition at a time, puts each gram's lists end to end with the "
+        "ids of each later input shifted by the files before it, and writes "
+        "one new segment, which is checked and published with a hard link. "
+        "Work files live in a scratch directory named s2-compact-NAME.",
+        840,
+        370,
+        inputs + [workers, output, scratch],
+        edges,
+        ["compute", "data"],
+    )
+
+
+def query_flow():
+    ir = Node(90, 70, "Query IR", "JSON", "data")
+    plan = Node(310, 70, "Plan", "grams and sizes")
+    lookup = Node(550, 70, "Directory lookup", "per gram", w=190)
+    lists = Node(800, 70, "Posting lists", "per gram", "data")
+    combine = Node(800, 210, "Combine", "and: shortest first", w=190)
+    sizes = Node(560, 210, "Sizes", "size leaves", "data")
+    ids = Node(1040, 210, "Candidate ids", "sorted, distinct", "data", w=170)
+    edges = [
+        arrow(ir, plan, "nodes"),
+        arrow(plan, lookup, "grams"),
+        arrow(lookup, lists, "offsets"),
+        arrow(lists, combine, "lists"),
+        arrow(sizes, combine, "ranges"),
+        arrow(combine, ids, "ids"),
+    ]
+    picture(
+        "query-flow",
+        "How a query runs",
+        "The planner turns the query's nodes into gram lookups and size "
+        "ranges. Each gram's directory lookup gives the offset of its posting "
+        "list. The lists are combined, intersections shortest first, and "
+        "filtered by the size column, and the result is sorted, distinct "
+        "catalog ids.",
+        1150,
+        300,
+        [ir, plan, lookup, lists, combine, sizes, ids],
+        edges,
+        ["compute", "data"],
+    )
 
 
 def fast_copy_layout():
-    b = f'<text x="20" y="34" class="h">Segment</text>'
-    b += box(20, 60, 220, 50, "header")
-    for i, label in enumerate(["g4 postings", "w4 postings", "g3 postings"]):
-        b += box(20, 120 + i * 58, 220, 46, label, "on the index disk", "data")
-    for i, label in enumerate(["directories", "file ids", "sizes", "units"]):
-        b += box(20, 300 + i * 58, 220, 46, label, "", "data")
-    b += f'<text x="300" y="34" class="h">Fast copy in --fast-dir</text>'
-    b += box(300, 60, 220, 50, "same header", "byte identical", "gate")
-    for i, label in enumerate(["directories", "file ids", "sizes", "units"]):
-        b += box(300, 300 + i * 58, 220, 46, label, "on the fast disk", "data")
-    b += edge(240, 323, 298, 323, "copied")
-    b += edge(240, 149, 298, 149, "not copied", 269, 138)
-    b += f'<text x="570" y="120" class="k">Postings still come from the segment.</text>'
-    b += f'<text x="570" y="150" class="k">A stale or short copy is ignored.</text>'
-    b += legend(300, 560, [("data", "on disk"), ("gate", "optional"), ("compute", "compute")])
-    frame("fast-copy-layout", "Fast copy layout",
-          "The fast copy holds the header and every section except postings. Directory reads move to the fast disk; postings still come from the segment.",
-          860, 600, b)
-
-
-def deep_dive_regen():
-    b = box(20, 70, 150, 60, "Manifest", "id + path", "data")
-    b += box(210, 70, 150, 60, "Scan", "grams")
-    b += box(400, 70, 150, 60, "Runs", "spill", "data")
-    b += box(400, 210, 150, 60, "Merge", "partitions")
-    b += box(210, 210, 150, 60, "Verify", "CRC, layout")
-    b += box(20, 210, 150, 60, "Segment", "published", "data")
-    b += edge(170, 100, 208, 100, "read")
-    b += edge(360, 100, 398, 100, "sort")
-    b += edge(475, 130, 475, 208, "fan-in")
-    b += edge(398, 240, 360, 240, "encode")
-    b += edge(208, 240, 170, 240, "check")
-    b += legend(20, 300, [("compute", "compute"), ("data", "data")])
-    frame("deep-dive-build", "Build internals",
-          "Files are scanned in id order, sorted runs are spilled and merged, and the finished segment is verified before publication.",
-          600, 340, b)
-    b = box(20, 80, 140, 60, "IR", "JSON", "data")
-    b += box(200, 80, 140, 60, "Plan", "grams, sizes")
-    b += box(380, 80, 140, 60, "Directory", "3 levels", "data")
-    b += box(560, 80, 140, 60, "Postings", "varint / EF", "data")
-    b += box(380, 220, 140, 60, "Intersect", "shortest first")
-    b += box(560, 220, 140, 60, "Ids", "candidates", "data")
-    b += edge(160, 110, 198, 110, "nodes")
-    b += edge(340, 110, 378, 110, "keys")
-    b += edge(520, 110, 558, 110, "offsets")
-    b += edge(630, 140, 450, 218, "lists", 530, 175)
-    b += edge(520, 250, 558, 250, "union")
-    b += legend(20, 310, [("compute", "compute"), ("data", "data")])
-    frame("deep-dive-query", "Query internals",
-          "A query walks the directory to find posting lists, intersects them shortest first, and returns sorted candidate ids.",
-          740, 350, b)
+    seg = [
+        Node(130, 90, "Header", "", "data", w=180),
+        Node(350, 90, "Posting lists", "most of the bytes", "data", w=190),
+        Node(570, 90, "Directories", "", "data", w=180),
+        Node(790, 90, "File ids, sizes", "", "data", w=180),
+    ]
+    fast = [
+        Node(130, 230, "Header", "byte-identical", "gate", w=180),
+        Node(570, 230, "Directories", "", "gate", w=180),
+        Node(790, 230, "File ids, sizes", "", "gate", w=180),
+    ]
+    query = Node(350, 370, "Query", "with --fast-dir", w=190)
+    edges = [
+        arrow(seg[0], fast[0], "copied"),
+        arrow(seg[2], fast[1], "copied"),
+        arrow(seg[3], fast[2], "copied"),
+        arrow(seg[1], query, "postings", at=0.3),
+        arrow(fast[1], query, "lookups", route="br"),
+    ]
+    body = (
+        text(910, 96, "Segment, large disk", "h", "start")
+        + text(910, 236, "Fast copy, fast disk", "h", "start")
+        + draw(seg + fast + [query], edges)
+        + legend(24, 430, ["compute", "data", "gate"])
+    )
+    write(
+        "fast-copy-layout",
+        "Fast copy layout",
+        "A fast copy, kept on a fast disk, holds the segment's header byte "
+        "for byte and every section except the posting lists. A query given "
+        "--fast-dir reads directories, file ids and sizes from the copy and "
+        "only the posting lists from the segment on the large disk.",
+        1140,
+        460,
+        body,
+    )
 
 
 def charts():
-    bars("perf-build-speed", "Index build throughput before and now", "MB per CPU-second", [
-        ("One-shot build", 6.0, 14.7, "{:.1f}"),
-    ])
-    bars("perf-query-latency", "Warm query time with the short-candidate probe", "seconds", [
-        ("Signator, 1,687 rules", 9.21, 6.77, "{:.2f} s"),
-        ("Signature-base", 25.7, 22.0, "{:.1f} s"),
-        ("Elastic", 5.48, 4.49, "{:.2f} s"),
-    ])
-    bars("perf-cold-lookup", "Cold signator lookup before and now", "milliseconds", [
-        ("Cold lookup, p50", 33.8, 14.4, "{:.1f} ms"),
-        ("Cold lookup, p95", 79.2, 36.1, "{:.1f} ms"),
-    ])
-    bars("perf-fast-copy", "Cold dump-rules time before and now", "milliseconds", [
-        ("Signator", 13.6, 8.0, "{:.1f} ms"),
-        ("Signature-base", 11.7, 7.0, "{:.1f} ms"),
-        ("Elastic", 12.2, 9.6, "{:.1f} ms"),
-    ])
-    bars("perf-size", "Index size relative to corpus", "bytes per corpus byte", [
-        ("1M files, calibrated", 1.42, 0.86, "{:.2f}"),
-        ("3,900 files", 1.42, 1.19, "{:.2f}"),
-    ])
+    bars(
+        "perf-size",
+        "Index size in bytes per corpus byte (lower is better)",
+        [
+            ("1.x, four held-out indexes", 1.42, None, "{:.2f}"),
+            ("Now, 3,900 files", None, 1.19, "{:.2f}"),
+            ("Now, 1M files (estimate)", None, 0.86, "at most {:.2f}"),
+        ],
+        "1M files: calibrated from slices",
+        keys=("1.x", "now"),
+    )
+    bars(
+        "perf-cold-lookup",
+        "Cold lookup of one rule in milliseconds (lower is better)",
+        [
+            ("p50", 33.8, 14.4, "{:.1f} ms"),
+            ("p95", 79.2, 36.1, "{:.1f} ms"),
+        ],
+        "6.4 GB segment, signator rules",
+        keys=("default read-ahead", "random-access advice"),
+    )
+    bars(
+        "perf-query-latency",
+        "Warm time for a whole rule set in seconds (lower is better)",
+        [
+            ("Signator, 1,687 rules", 9.21, 6.77, "{:.2f} s"),
+            ("Signature-base", 25.7, 22.0, "{:.1f} s"),
+            ("Elastic", 5.48, 4.49, "{:.2f} s"),
+        ],
+        "Malpedia",
+        keys=("without probe", "with probe"),
+    )
+    bars(
+        "perf-fast-copy",
+        "Slow-disk requests per cold rule (lower is better)",
+        [
+            ("Signator", 150.5, 40.5, "{:.1f}"),
+            ("Signature-base", 129.8, 26.7, "{:.1f}"),
+            ("Elastic", 66.0, 16.5, "{:.1f}"),
+        ],
+        keys=("segment only", "with fast copy"),
+    )
 
 
 if __name__ == "__main__":
+    for stale in ("deep-dive-build", "deep-dive-query", "perf-build-speed"):
+        (OUT / f"{stale}.svg").unlink(missing_ok=True)
     overview()
+    system_pair()
     segment_layout()
-    before_after()
     build_flow()
-    query_flow()
     compaction_flow()
+    query_flow()
     fast_copy_layout()
-    deep_dive_regen()
     charts()
-    print(f"generated {len(list(OUT.glob('*.svg')))} SVGs in {OUT}")

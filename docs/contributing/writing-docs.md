@@ -28,13 +28,14 @@ page answers one question.
 Every internals page follows the same eight sections:
 
 1. What it does, and where it sits in the architecture picture.
-2. Before and now, as a diagram pair with identical layout and legend, plus a
-   short table of what changed, why it matters and the evidence.
+2. Before and now: a short table of what changed, and a diagram pair with
+   the same layout when it helps. If something is new within the current
+   design, compare without and with it instead of inventing a "before".
 3. How it works, as a numbered flow and one diagram.
 4. Why it is faster or safer: the mechanism, then a number with its method.
 5. Configuration: the flags or keys that change behaviour, with defaults.
-6. Design decisions and the trade-offs, including rejected options.
-7. Edge cases: crash, full disk, timeout and bad input, and how they surface.
+6. Design decisions and the trade-offs.
+7. Edge cases the code handles, and how they surface.
 8. Related links.
 
 Short components may merge sections four to six. Do not pad a page to reach a
@@ -46,11 +47,17 @@ line count.
   the default theme, `flowchart LR` or `sequenceDiagram`, and at most about
   twelve nodes per diagram.
 - SVG for architecture pictures, on-disk layouts and before/after pairs.
-  Generate them from `tools/docs/generate_diagrams.py` with data kept in the
-  script. One violet hue, Excalifont, solid boxes for compute, hatched boxes
-  for data, dashed boxes for optional parts or gates. Arrows say what flows.
+  Change `tools/docs/generate_diagrams.py`, not the SVG, and run
+  `python3 tools/docs/generate_diagrams.py` from the repository root; it
+  needs only the standard library. One violet hue, Excalifont, solid boxes
+  for compute, hatched boxes for data, dashed boxes for optional parts or
+  gates, a legend on every picture. Arrows say what flows. A before/after
+  pair is one picture, before above now, drawn from one layout: replaced
+  parts grey and dashed, new parts with a thick border. Open each changed
+  SVG in a browser: no text may overlap a box or another label.
 - Charts are generated the same way. Horizontal bars, violet now and grey
-  before, a value on each bar and the unit in the title. Call a cloud-derived
+  before, a value on each bar and the unit in the title. Put two numbers side
+  by side only when they measure the same thing. Call a cloud-derived
   number "measured in a cloud container (estimate)" in the caption or text.
 - One idea per diagram, a one-line caption saying what to notice, the same
   name, shape and position for a component across diagrams, and alt text that
@@ -69,9 +76,12 @@ use. No emoji, no em-dashes, no marketing words and no filler intros.
 Build with Zensical, then render every page in Playwright:
 
 ```sh
-uvx zensical build --strict
+uv run --locked --no-config --only-group docs zensical build --strict
 uv run --with playwright python tools/docs/check_render.py
 ```
+
+The first line is the build CI runs, with the Zensical version pinned in
+`uv.lock`.
 
 The render check starts a local server over the built site and fails on a
 Mermaid syntax error, a broken image, a console error or a missing alt text.
