@@ -6,17 +6,33 @@ with immutable segments rather than a long-running index server.
 
 ![Files become runs, a merged segment and a published file; compaction merges old segments into a new one](../img/deep-dive-build.svg)
 
-The pages are:
+*Notice that builds and compactions write a new file and publish it with a hard link; a published segment never changes.*
 
-- [Why the Rust rewrite](why-rust.md): what the previous design cost, and
-  what the current format and build pipeline do instead.
-- [How a query runs](query.md): from a query tree to candidate ids.
-- [Segment layout](segment-layout.md): the bytes in a segment file.
-- [Build and compaction](compaction.md): runs, merges, publish and the I/O
-  hints used on the way.
+The component pages are:
 
-Numbers marked "measured in a cloud container, estimate" come from small
-cloud runs. Numbers about the removed index server are labelled as a
-baseline, not as behaviour of the current tool. The reference pages on
-[the CLI](../reference/cli.md) and [the segment format](../reference/segment-format.md)
-are the short versions.
+- [Why Rust replaced the C++ daemon](why-rust.md): what the previous design
+  cost, and what the current tool does instead.
+- [Segment format](segment-format.md): the header, sections, gram encodings
+  and directory that make a lookup touch little of the file.
+- [Builder and indexer](builder-and-indexer.md): manifests, runs, merge
+  passes and a publish that can resume after interruption.
+- [Query engine](query-engine.md): IR nodes, gram plans, posting
+  intersections, deadlines and page-cache hints.
+- [Compaction and generations](compaction-and-generations.md): merging
+  immutable segments into one, and the successive segment sets callers see.
+- [Fast copy and I/O](fast-copy-and-io.md): moving directory reads to a
+  faster disk while postings stay in the segment.
+- [CLI and Python binding](cli-and-python.md): the commands and the
+  in-process API, including the streamed select functions.
+
+Numbers marked "measured in a cloud container (estimate)" come from small
+cloud runs. Numbers about the removed index server are labelled "before",
+not as behaviour of the current tool. The reference pages on the right hold
+the exact flags, IR nodes, byte layout and hard limits.
+
+## Related
+
+- [Architecture overview](../concepts/architecture.md)
+- [How the index narrows a search](../concepts/narrowing.md)
+- [Performance](../concepts/performance.md)
+- [Write docs](../contributing/writing-docs.md)
