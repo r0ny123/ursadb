@@ -6,7 +6,7 @@ files that may match it. A YARA search then scans only those candidates instead
 of every file. [mquery](https://github.com/r0ny123/mquery) uses it through the
 `ursadb` Python binding.
 
-![ursadb build turns files into segments; ursadb select evaluates a query IR over segments and returns candidate ids for a YARA scan](img/overview.svg)
+![A manifest lists the files; ursadb build reads them and writes immutable segments, which ursadb compact can optionally merge. A query in JSON goes to ursadb select, which reads the segments and returns candidate ids; the caller scans those files with YARA-X](img/overview.svg)
 
 For a complete query on a full segment, the index never drops a file that
 matches: the candidate list is a superset of the true matches. It does return

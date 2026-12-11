@@ -2,11 +2,10 @@
 
 Compaction merges several immutable segments into one. This page explains why callers see successive immutable segment sets and follows one merge from inputs to a published output.
 
-**In short**
-
-- There is no type, flag or field called generation in ursadb. A caller such as mquery can pin a set of segment ids as a generation; ursadb itself only has segments.
-- Compaction appends inputs with shifted file ids and merges gram partitions in parallel, each worker with a 128 MiB buffer.
-- Output goes to a temporary file, is checked and hard linked into place; a killed merge starts over.
+!!! info "In short"
+    - ursadb has no generations; it only has segments. A caller such as mquery pins a list of segments and calls it a generation.
+    - Compaction puts its inputs end to end with shifted file ids, merging gram partitions in parallel, each worker with about 128 MiB of buffer.
+    - The output is written to a temporary file, checked and hard-linked into place; a killed compaction starts over.
 
 ## What it does and where it sits
 
@@ -14,41 +13,21 @@ The builder writes segments and compaction rewrites several of them as one; both
 
 ## Before and now
 
-Before, the 1.x merge walked millions of 128 MiB footer slots and peaked near 10 GB RSS. Now workers merge gram partitions in parallel from scratch space and publish one checked file.
-
-```mermaid
-flowchart TB
-    A[Old datasets] --> B[Walk 2^24 footer slots]
-    B --> C[Merge per gram slot and dataset]
-    C --> D[Write new database, keep inputs]
-```
-
-```mermaid
-flowchart TB
-    A[Input segments] --> B[Shift file ids]
-    B --> C[Merge by partition in parallel]
-    C --> D[Write temp and check CRCs]
-    D --> E[Hard link and publish]
-```
-
-*Caption: both diagrams end at a merged store. The before half pays per footer slot; the now half pays per posting byte.*
-
-Legend: solid boxes are compute, hatched boxes are stored data, dashed boxes are gates. The before half shows the removed server.
-
-| What changed | Why it matters | Evidence |
+| | 1.x daemon | Now |
 | --- | --- | --- |
-| Footer walk replaced by partition merges | Merge cost tracks postings, not slots | The old 20 to 1 merge over 14k files took 47.6 s and shrank 11.35 to 1.18 GB; the 56k case peaked at 9.97 GB RSS (daemon task timing, before) |
-| Parallel per partition workers | Merge scales with cores up to 8 | Default `--workers` is one per core, at most 8, each with about 128 MiB |
-| Full verify replaced by checks before publish | Publish is short | Header, layout and CRC check cut pre publish verify from 8.5 s to 0.18 s (cloud container estimate) |
-| Mutable database replaced by immutable segment sets | Old segments stay readable until a merge replaces them | An 8M file merge of one real segment and seven id shifted copies took 79 s wall, 76 CPU s and 505 MiB RSS (cloud container estimate) |
+| What a merge walks | every slot of the 2^24-entry offset table, per dataset | the posting lists that exist, one partition at a time |
+| 20 datasets into one, 14k files | 47.6 s | |
+| Merge of 56k files | 27.5 s, 9.97 GB peak memory | |
+| One segment and seven id-shifted copies, 8M files | | 79 s, 505 MiB peak memory (estimate) |
+| Inputs | changed in place | read only; the caller deletes them when it no longer needs them |
 
-Methods and raw series are in [Performance](../concepts/performance.md). Before numbers are from the removed C++ server (daemon task timing and /proc accounting). Cloud numbers are from an eight million file merge of one real segment and seven id shifted copies and from the build corpus, measured in a cloud container (estimate) on 4 shared vCPU Xeon 2.30 GHz, 15-15.7 GiB RAM, virtio/SSD-like disk.
+The two sides were measured on different data, so the table shows scale, not a ratio. See [Performance](../concepts/performance.md#build).
 
 ## How it works
 
-![Input segments becoming shifted id ranges, per partition workers and one published segment](../img/compaction-flow.svg)
+![Three immutable input segments feed their posting lists to partition workers, which shift the ids of later inputs and write one new segment that is checked and hard-linked; work files go to a scratch directory named s2-compact-NAME](../img/compaction-flow.svg)
 
-*Caption: file ids are shifted per input so each worker sees dense local ranges, then the writer publishes once.*
+*Notice that the inputs are only read; nothing changes them.*
 
 The merge steps:
 
@@ -69,11 +48,11 @@ flowchart LR
     F --> G[Hard link to final, sync dir]
 ```
 
-*Caption: the agreement gate runs first, so a bad set of inputs never reaches the writer.*
+*Notice that the agreement check runs first, so a bad set of inputs never reaches the writer.*
 
 ## Why it is faster
 
-A single thread now writes about 52 MB/s of segment output and verifies at about 72 MB/s, while SHA-256 runs at 1.5 GB/s, measured in a cloud container (estimate) on the build corpus ([Performance](../concepts/performance.md)). An eight million file merge of one real segment and seven id shifted copies took 79 s wall, 76 CPU s and 505 MiB RSS in the cloud container (estimate) ([Performance](../concepts/performance.md)). Checking CRC32C with `verify_checksums` runs at about 55 MB/s per core, and swapping a full decode for a header, layout and CRC scrub cut pre publish verify from 8.5 s to 0.18 s in the cloud container (estimate) ([Performance](../concepts/performance.md)). Against the before numbers, the 20 to 1 merge over 14k files took 47.6 s and the 56k case 27.5 s with 9.97 GB RSS (daemon task timing on the removed C++ server) ([Performance](../concepts/performance.md)).
+The 1.x merge paid for every slot of its offset table whether a gram was present or not. A compaction now reads only the posting lists that exist. One thread writes about 52 MB/s of segment and verifies at about 72 MB/s, measured in a cloud container (estimate); see [Performance](../concepts/performance.md#build).
 
 ## Configuration
 
@@ -81,14 +60,13 @@ Two flags control compaction: `--workers N` (one per core, at most 8) and `--scr
 
 ## Design decisions and trade-offs
 
-Immutable segments mean compaction reads old files and writes a new one instead of editing in place, so peak disk is roughly inputs plus output until the inputs are removed. File id offsets keep postings dense but add a mapping step. A killed compaction starts over rather than resuming, unlike a build; the work directory is cleaned on failure. Scratch must be on the segment filesystem for the hard link publish to work.
+Immutable segments mean compaction reads old files and writes a new one instead of editing in place, so peak disk is roughly inputs plus output until the inputs are removed. File id offsets keep postings dense but add a mapping step. A killed compaction starts over rather than resuming, unlike a build; the work directory is cleaned on failure. Scratch must be on the segment filesystem for the hard-link publish to work.
 
 ## Edge cases and failure modes
 
 - Mismatch: inputs that disagree on capabilities, slice or chunking are refused before any work is written.
-- Full disk: the write or spill fails and the work directory is removed; no partial segment is published.
 - Kill during merge: the temporary file and work directory are left; rerunning the command starts the merge again from the beginning.
-- Bad input CRC: a checksum that does not match is refused before publication, since inputs are taken as they are only after verification.
+- A damaged input: compaction takes its inputs as they are, so run `ursadb verify` on an input you do not trust first. The output is checked before it is published.
 
 ## Related
 

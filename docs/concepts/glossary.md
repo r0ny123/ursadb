@@ -32,7 +32,7 @@ Short definitions of the terms used across the concept and guide pages, written 
 
 **mmap advice.** Hints such as MADV_RANDOM on gram sections, MADV_WILLNEED for sequential reads and MADV_DONTNEED to release pages. Hints change which pages are read, never the result. [Fast copy and I/O](../internals/fast-copy-and-io.md).
 
-**Pack.** A stored sample compressed as a zstd frame with a checksum, referenced in a manifest and read straight from the archive. [Build an index](../guides/build-an-index.md).
+**Pack.** A file holding many zstd-compressed samples back to back. A manifest line `ID:zstd@OFFSET+LENGTH<tab>PATH` points at one sample inside it, and the build indexes the decoded bytes. [Build an index](../guides/build-an-index.md).
 
 **Checksum.** CRC32C stored per section and in the header. `verify` checks them along with the layout, while `verify_checksums` checks only the CRCs. [Verify a segment](../guides/verify-a-segment.md).
 

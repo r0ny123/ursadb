@@ -34,7 +34,9 @@ def build():
 
 
 def serve():
-    handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(SITE), **kwargs)
+    def handler(*args, **kwargs):
+        return QuietHandler(*args, directory=str(SITE), **kwargs)
+
     server = ThreadingHTTPServer(("127.0.0.1", free_port()), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -48,8 +50,11 @@ def check_page(page, base, href, failures):
     console = []
     page.on(
         "console",
-        lambda msg: console.append(f"{msg.text} [{msg.location.get('url', '')}]")
-        if msg.type == "error" else None,
+        lambda msg: (
+            console.append(f"{msg.text} [{msg.location.get('url', '')}]")
+            if msg.type == "error"
+            else None
+        ),
     )
     page.on("pageerror", lambda err: console.append(f"pageerror: {err}"))
     response = page.goto(f"{base}/{href}", wait_until="networkidle", timeout=60000)
@@ -79,7 +84,9 @@ def check_page(page, base, href, failures):
     if result["noAlt"]:
         failures.append(f"{href}: missing alt text: {', '.join(result['noAlt'])}")
     if result["mermaid"] or result["bodyError"]:
-        failures.append(f"{href}: Mermaid syntax error: {result['mermaid'] or 'error text on page'}")
+        failures.append(
+            f"{href}: Mermaid syntax error: {result['mermaid'] or 'error text on page'}"
+        )
     if result["unrendered"]:
         failures.append(f"{href}: {result['unrendered']} Mermaid block(s) did not render")
     for message in console:
@@ -94,9 +101,7 @@ def main():
     args = parser.parse_args()
     build()
     pages = sorted(
-        p.relative_to(SITE).as_posix()
-        for p in SITE.rglob("*.html")
-        if p.name != "404.html"
+        p.relative_to(SITE).as_posix() for p in SITE.rglob("*.html") if p.name != "404.html"
     )
     if not pages:
         print("No built pages found", file=sys.stderr)
@@ -106,7 +111,9 @@ def main():
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chrome)
-            context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="light")
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 900}, color_scheme="light"
+            )
             page = context.new_page()
             for href in pages:
                 check_page(page, base, href, failures)

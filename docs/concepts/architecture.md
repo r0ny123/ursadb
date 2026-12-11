@@ -2,14 +2,14 @@
 
 This page shows how a search moves through ursadb, from the manifest that describes the files to the candidate ids that a caller scans. It also names the pieces you can read about in more depth.
 
-> **In short**
-> - A build reads a manifest and writes immutable segments; nothing is updated in place.
-> - A query reads query IR and returns candidate catalog ids, which are a superset of the matches.
-> - The YARA scan runs in the caller, outside ursadb.
+!!! info "In short"
+    - A build reads a manifest and writes immutable segments; nothing is updated in place.
+    - A query reads query IR and returns candidate catalog ids, which are a superset of the matches.
+    - The YARA scan runs in the caller, outside ursadb.
 
-![The build path takes a manifest into ursadb build and out to immutable segments; the query path takes query IR into select and out to candidate catalog ids, with a dashed scan box in the caller](../img/overview.svg)
+![A manifest lists the files; ursadb build reads them and writes immutable segments, which ursadb compact can optionally merge. A query in JSON goes to ursadb select, which reads the segments and returns candidate ids; the caller scans those files with YARA-X](../img/overview.svg)
 
-Notice the dashed box: the scan sits outside ursadb, so `select` ends at candidate catalog ids.
+*Notice the dashed box: the scan sits outside ursadb, so `select` ends at candidate catalog ids.*
 
 ## The path through the system
 
@@ -24,9 +24,9 @@ Notice the dashed box: the scan sits outside ursadb, so `select` ends at candida
 | Piece | Role |
 | --- | --- |
 | Core library | Builds segments from a manifest and answers queries over a set of segments. Both front ends use it. |
-| CLI | The `ursadb` binary: `build`, `info`, `verify`, `select`, `compact`, `fast-copy` and `bench`. |
+| CLI | The `ursadb` binary: `build`, `compact`, `fast-copy`, `info`, `verify`, `dump-postings`, `select`, `dump-rules` and `bench`. |
 | Python binding | A maturin module named `ursadb` for Python 3.10 and newer. It opens and queries segments in-process with the GIL released; `select_ids` returns packed little-endian u64 bytes. |
-| mquery | Not part of ursadb. It translates YARA rules into query IR, calls `select` through the CLI or binding, and runs the YARA-X scan on the returned files itself. |
+| mquery | Not part of ursadb. It translates YARA rules into query IR, calls `select_ids` through the Python binding, and runs the YARA-X scan on the returned files itself. |
 
 ## Component internals
 
