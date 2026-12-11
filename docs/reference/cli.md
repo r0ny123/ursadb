@@ -30,9 +30,9 @@ ursadb --help | --version
 ursadb build SEGMENT MANIFEST [OPTION...]
 ```
 
-Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `ursadb verify`. See [Build and update an index](../how-to/build-an-index.md).
+Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `ursadb verify`. See [Build and update an index](../guides/build-an-index.md).
 
-`MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, or `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `ursadb: manifest line without a tab`.
+`MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold, or `CATALOG_ID:zstd@OFFSET+LENGTH<tab>PATH` for such frames at that byte range of a pack file. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `ursadb: manifest line without a tab`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if 
 | `--run-mib N` | 128 | MiB of pairs a worker sorts at once. Peak memory can reach about twice this on skewed input. |
 | `--fan-in N` | 256 | Runs merged at once, at least 2. A resumed build must use the value it started with. |
 | `--scratch DIR` | the directory of `SEGMENT` | Where the build makes its working directory, `s2-build-NAME`. Created if missing. Must be on the filesystem of `SEGMENT`. |
-| `--chunk-bytes N` | off | Index content-defined chunks of about `N` bytes, each distinct one once, so that a query can ask for grams within 256 bytes of one another. `N` is at least 1020. See [chunked segments](../how-to/chunked-segments.md). |
+| `--chunk-bytes N` | off | Index content-defined chunks of about `N` bytes, each distinct one once, so that a query can ask for grams within 256 bytes of one another. `N` is at least 1020. See [chunked segments](../guides/chunked-segments.md). |
 | `--reference` | off | Use the single-threaded in-memory reference builder. It does not resume and prints nothing. |
 
 Output, unless `--reference`:
@@ -61,7 +61,7 @@ Output, unless `--reference`:
 ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ```
 
-Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `ursadb verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../how-to/compact-segments.md).
+Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `ursadb verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../guides/compact-segments.md).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ Opens the segment, checks its header, and prints, one per line:
 ursadb verify SEGMENT
 ```
 
-Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../how-to/verify-a-segment.md).
+Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../guides/verify-a-segment.md).
 
 ## ursadb dump-postings
 

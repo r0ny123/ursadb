@@ -155,5 +155,5 @@ echo '{"and": [{"lit": "474e5520636f72657574696c73"}, {"filesize_lt": 100000}]}'
 ## Next
 
 - [Query IR](../reference/query.md) lists every node a query can use.
-- [Build and update an index](../how-to/build-an-index.md) covers manifests, compressed inputs and adding files later.
-- [How the index narrows a search](../explanation/narrowing.md) explains why candidates are never missing a match.
+- [Build and update an index](../guides/build-an-index.md) covers manifests, compressed inputs and adding files later.
+- [How the index narrows a search](../concepts/narrowing.md) explains why candidates are never missing a match.

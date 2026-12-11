@@ -2,7 +2,7 @@
 
 This page defines the JSON query language that `ursadb select`, `ursadb dump-rules`, `ursadb bench` and `ursadb.select` accept. It is the intermediate representation that mquery's YARA translator emits. ursadb does not parse YARA itself.
 
-A query is one JSON value, a node. A node matches a set of files. The result of a query is always a superset of the files that really satisfy it; see [How the index narrows a search](../explanation/narrowing.md).
+A query is one JSON value, a node. A node matches a set of files. The result of a query is always a superset of the files that really satisfy it; see [How the index narrows a search](../concepts/narrowing.md).
 
 ## Nodes
 
@@ -73,7 +73,7 @@ A file is a candidate only if it is in the posting list of every required gram. 
 
 ## How `near` is evaluated
 
-On a [chunked segment](../how-to/chunked-segments.md), if `span` and the longest literal in the node are both at most the segment's window (256 bytes), the node is evaluated on units, and the result is the files of the units that satisfy it. 3-byte literals inside it are asked of whole files.
+On a [chunked segment](../guides/chunked-segments.md), if `span` and the longest literal in the node are both at most the segment's window (256 bytes), the node is evaluated on units, and the result is the files of the units that satisfy it. 3-byte literals inside it are asked of whole files.
 
 Otherwise, and on every segment that is not chunked, `{"near": NODE, "span": N}` matches what `NODE` matches.
 
