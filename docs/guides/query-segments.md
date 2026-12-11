@@ -1,6 +1,6 @@
 # Query segments
 
-This page shows how to run queries from the shell: one query, a batch of rules, and a timing run. Queries are written in the JSON [query IR](../reference/query.md). In mquery a translator writes the IR from a YARA rule; from the shell you write it yourself.
+Run a query over one or more segments from the shell, as one query, a batch of rules or a timing run. The query is written in the JSON [query IR](../reference/query.md); in mquery a translator writes the IR from a YARA rule, and from the shell you write it yourself.
 
 ## Write a literal
 
@@ -14,7 +14,7 @@ printf 'GNU coreutils' | od -An -v -tx1 | tr -d ' \n'; echo
 474e5520636f72657574696c73
 ```
 
-For a UTF-16LE ("wide") string, encode it first, for example with `iconv`:
+For a UTF-16LE (wide) string, encode it first, for example with `iconv`:
 
 ```sh
 printf 'kernel32' | iconv -f ascii -t utf-16le | od -An -v -tx1 | tr -d ' \n'; echo
@@ -23,6 +23,18 @@ printf 'kernel32' | iconv -f ascii -t utf-16le | od -An -v -tx1 | tr -d ' \n'; e
 ```text
 6b00650072006e0065006c0033003200
 ```
+
+Literals can be combined with `and`, `or` and file size conditions. This asks for files under 1,000,000 bytes that may contain `GNU coreutils` and either `zstd` or `lzma`:
+
+```json
+{"and": [
+  {"lit": "474e5520636f72657574696c73"},
+  {"or": [{"lit": "7a737464"}, {"lit": "6c7a6d61"}]},
+  {"filesize_lt": 1000000}
+]}
+```
+
+Every node is defined in [Query IR](../reference/query.md). A result is a superset of the files that really match; [How the index narrows a search](../concepts/narrowing.md) explains why. The query engine turns each literal into gram lookups and combines the posting lists; see [Query engine](../internals/query-engine.md).
 
 ## Run one query
 
@@ -47,6 +59,17 @@ Pass `-` instead of a file name to read the query from standard input. Pass seve
 echo '{"lit": "474e5520636f72657574696c73"}' | ursadb select - bin.seg new.seg
 ```
 
+## Use a fast copy
+
+Commands that read segments take `--fast-dir DIR`. Make the copy once, then point each command at the directory:
+
+```sh
+ursadb fast-copy bin.seg fast/
+ursadb select --fast-dir fast/ query.json bin.seg
+```
+
+The copy holds the header and every section except the posting lists, so it can live on a small, fast disk while the segments stay elsewhere. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment. Run `ursadb fast-copy` again after a segment is replaced. `info`, `verify`, `dump-postings`, `dump-rules` and `bench` take the same option. `build`, `compact` and `fast-copy` do not.
+
 ## Set a deadline
 
 `--deadline-ms MS` stops the query after `MS` milliseconds:
@@ -63,14 +86,14 @@ When the first line says `complete` and `false`, the ids that follow are not the
 
 ## Run many rules at once
 
-`ursadb dump-rules` takes a JSON Lines file, one `{"rule": ANY, "ir": IR}` object per line, and prints one `{"ids":[...],"rule":...}` line per rule. `rule` can be any JSON value; it is copied to the output.
+`ursadb dump-rules` takes a JSON Lines file, one `{"rule": ANY, "ir": IR}` object per line, and prints one `{"ids":[...],"rule":...}` line per rule. `rule` can be any JSON value; it is copied to the output. A file name of `-` reads the rules from standard input.
 
 ```sh
 cat > rules.jsonl <<'EOF'
 {"rule": "zstd", "ir": {"lit": "7a737464"}}
 {"rule": "sqlite", "ir": {"lit": "73716c6974655f6d6173746572"}}
 EOF
-ursadb dump-rules rules.jsonl bin.seg
+ursadb dump-rules --fast-dir fast/ rules.jsonl bin.seg
 ```
 
 ```text
@@ -78,20 +101,29 @@ ursadb dump-rules rules.jsonl bin.seg
 {"ids":[219,361],"rule":"sqlite"}
 ```
 
+```sh
+cat rules.jsonl | ursadb dump-rules --fast-dir fast/ - bin.seg
+```
+
 With `--deadline-ms`, each rule gets its own deadline. A rule that runs out of time stops the command with `ursadb: rule "zstd" exceeded deadline` and status 1.
 
 ## Time queries
 
-`ursadb bench` runs every rule of a JSON Lines file `--iters` times (default 10) after `--warmup` rounds (default 1) and prints latency percentiles over all runs:
+`ursadb bench` runs every rule of a JSON Lines file `--iters` times (default 10) after `--warmup` rounds (default 1) and prints latency percentiles over all runs. It takes `--deadline-ms`, `--fast-dir` and `-` for standard input just as `dump-rules` does:
 
 ```sh
-ursadb bench --warmup 1 --iters 10 rules.jsonl bin.seg
+ursadb bench --warmup 1 --iters 10 --fast-dir fast/ rules.jsonl bin.seg
 ```
 
 ```text
 rules=2	iters=10	samples=20	p50_ms=0.003	p95_ms=0.016	p99_ms=0.016	max_ms=0.018	incomplete=0
 ```
 
-`incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads.
+`samples` is rules times iterations. `incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads. The [Limits](../reference/limits.md#costs-to-plan-for) page has measurements for a large ruleset.
 
-To map ids back to paths, use the manifest as [Your first index](../getting-started/first-index.md#5-run-a-query) shows.
+## Related
+
+- [Query engine](../internals/query-engine.md)
+- [Query IR](../reference/query.md)
+- [Chunked segments](chunked-segments.md)
+- [ursadb command line](../reference/cli.md)

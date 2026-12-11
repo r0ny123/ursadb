@@ -1,6 +1,6 @@
 # Compact segments
 
-This page shows how to merge several segments into one with `ursadb compact`. Fewer, larger segments mean fewer directory lookups per query.
+Merge several segments into one with `ursadb compact`. The result is a single immutable segment you can query in place of the inputs, and merging cuts the directory lookups a query has to make.
 
 ## Merge segments
 
@@ -13,9 +13,7 @@ files	844
 segment bytes	415106168
 ```
 
-The first argument is the new segment; the rest are the inputs. The inputs are not changed or removed. When the result is in place, query it instead of the inputs, then delete the inputs yourself.
-
-Each input's files are appended after those of the inputs before it, so a file's id inside the result is its old id plus the file counts of the earlier inputs. Catalog ids do not change. For the example above:
+The first argument is the new segment; the rest are the inputs. The inputs are not changed or removed. Each input's files are appended after those of the inputs before it, so a file's id inside the result is its old id plus the file counts of the earlier inputs. Catalog ids do not change. For the example above:
 
 ```mermaid
 flowchart LR
@@ -29,6 +27,12 @@ What you get:
 - For whole-file inputs, the result is byte for byte the segment that one build over all the files, in that order, would write.
 - For chunked inputs, the result keeps each input's chunks and seams, including chunks that also appear in another input.
 - Queries return the same catalog ids from the result as from the inputs together.
+
+The merge reads the inputs as they are and writes each gram partition again, which is why the inputs need matching layouts. [Compaction and generations](../internals/compaction-and-generations.md) explains the mechanism and the file-id shifting.
+
+## After the merge
+
+Query the result instead of the inputs, then delete the inputs yourself. ursadb has no generation flag or field: it only holds segments. Callers that need a stable set of segments, such as mquery, pin the ids of the segments they query. Each compaction leaves the next immutable segment set for the caller to adopt.
 
 ## Requirements
 
@@ -48,4 +52,11 @@ A killed compaction leaves the working directory behind. Run the same command ag
 
 ## Memory
 
-A compaction merges gram partitions in parallel, one per worker (`--workers`, by default one per core, at most 8). Each worker buffers about 128 MiB of output, and holds one cursor per input and the longest posting list, 4 bytes per file in it. The inputs are read through memory maps, and pages are given back as the merge moves on. Lower `--workers` to use less memory; the result is the same byte for byte.
+A compaction merges gram partitions in parallel, one per worker (`--workers`, by default one per core, at most 8). Each worker buffers about 128 MiB of output, and holds one cursor per input and the longest posting list, 4 bytes per file in it. The inputs are read through memory maps, and pages are given back as the merge moves on. Lower `--workers` to use less memory; the result is the same byte for byte. See [Limits](../reference/limits.md#costs-to-plan-for) for the measured figures.
+
+## Related
+
+- [Compaction and generations](../internals/compaction-and-generations.md)
+- [Build and update an index](build-an-index.md)
+- [Verify a segment](verify-a-segment.md)
+- [ursadb command line](../reference/cli.md)
