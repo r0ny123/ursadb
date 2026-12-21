@@ -108,3 +108,9 @@ Node and block offsets are relative to the directory section; posting offsets ar
 ## Compatibility
 
 There is one format version, 1. The fixture `crates/ursadb-core/tests/fixtures/v1.seg` pins version 1 byte for byte: the tests build the same input again and compare. A change to the format fails them and needs a new major version. ursadb cannot read the index files of ursadb 1.x.
+
+## Related
+
+- [Segment format internals](../internals/segment-format.md)
+- [Verify a segment](../guides/verify-a-segment.md)
+- [Limits](limits.md)

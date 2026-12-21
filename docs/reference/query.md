@@ -102,3 +102,9 @@ Files between 4 KiB and 64 KiB, or exactly 0 bytes:
 ```json
 {"size": [[4096, 65536], [0, 0]]}
 ```
+
+## Related
+
+- [Query engine](../internals/query-engine.md)
+- [How the index narrows a search](../concepts/narrowing.md)
+- [Command line](cli.md)

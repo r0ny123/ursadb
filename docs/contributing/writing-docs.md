@@ -18,6 +18,9 @@ reference/        commands, formats, IR and limits, as tables checked against so
 contributing/     develop, test and write docs
 ```
 
+When you move or rename a page, add its old path to the redirects in
+`zensical.toml`, so old links keep working.
+
 Start a page with one or two sentences saying what it is for. Long pages get
 an "In short" box with three bullets. Use plain headings, end with two to four
 Related links, and leave out an outro. Keep sections at about eight pages; a
@@ -27,7 +30,8 @@ page answers one question.
 
 Every internals page follows the same eight sections:
 
-1. What it does, and where it sits in the architecture picture.
+1. What it does, and where it sits: the overview picture with this page's
+   part drawn with a thick border (`WHERE` in the diagram generator).
 2. Before and now: a short table of what changed, and a diagram pair with
    the same layout when it helps. If something is new within the current
    design, compare without and with it instead of inventing a "before".
@@ -44,8 +48,9 @@ line count.
 ## Diagrams
 
 - Mermaid for sequences, flows and state machines. Use plain `mermaid` fences,
-  the default theme, `flowchart LR` or `sequenceDiagram`, and at most about
-  twelve nodes per diagram.
+  the default theme, `flowchart LR`, `flowchart TB`, `sequenceDiagram` or
+  `stateDiagram-v2`, and at most about twelve nodes per diagram. The theme
+  draws them with the Mermaid build pinned in `zensical.toml`.
 - SVG for architecture pictures, on-disk layouts and before/after pairs.
   Change `tools/docs/generate_diagrams.py`, not the SVG, and run
   `python3 tools/docs/generate_diagrams.py` from the repository root; it
@@ -83,8 +88,11 @@ uv run --with playwright python tools/docs/check_render.py
 The first line is the build CI runs, with the Zensical version pinned in
 `uv.lock`.
 
-The render check starts a local server over the built site and fails on a
-Mermaid syntax error, a broken image, a console error or a missing alt text.
+The render check builds the site with that same pinned version, starts a
+local server over it and fails on a Mermaid syntax error, a diagram that did
+not render, a broken image, a console error, a missing alt text or a redirect
+that lands nowhere. Pages with diagrams are opened twice: once directly and
+once by an in-site click, because the theme swaps pages without a full load.
 Fix the cause and run it again until it is clean.
 
 ## Related

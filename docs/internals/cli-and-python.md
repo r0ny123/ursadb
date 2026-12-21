@@ -1,17 +1,25 @@
 # CLI and Python binding
 
-The command line tool and the Python binding are two front ends over the same query engine and segment writer. This page lists every command with its flags and defaults, then the streamed Python API and the errors each front end reports.
+The command line tool and the Python binding are two front ends over the same query engine and segment writer. This page lists every command with its flags and defaults, then the Python API and the errors each front end reports.
 
 !!! info "In short"
     - Nine subcommands cover build, compact, fast copy, info, verify, dump postings, select, dump rules and bench.
     - Python exposes `open`, `select`, `select_ids`, `select_count` and a `Segment` with `verify` and `verify_checksums`, on Python 3.10 or newer.
-    - The binding releases the GIL while opening and querying; its errors are `OSError` and `ValueError`.
+    - The binding releases the GIL while it queries, verifies, and opens paths passed to a select call; `open()` itself holds it. Its errors are `OSError` and `ValueError`.
 
 ## What it does and where it sits
 
 The two front ends are the surface of [Architecture](../concepts/architecture.md): they call the same engine described in [Query engine](query-engine.md). Command syntax is normative in [CLI reference](../reference/cli.md).
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: the build, compact and select steps, which are the commands and Python calls](../img/where-cli-and-python.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
+
+![Two panels with the same layout. Before: a client sent text commands over ZMQ to the always-running C++ daemon, which read the 1.x database and kept an iterator of results that the client popped. Now: the CLI or the Python binding calls the Rust library in-process, which memory-maps segment files and returns the candidate ids](../img/before-after-system.svg)
+
+*Notice that the socket and the daemon are gone: both front ends call the library directly.*
 
 | | 1.x | Now |
 | --- | --- | --- |
@@ -34,7 +42,7 @@ Every subcommand follows the same conventions: success exits 0, an error prints 
 | `dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--deadline-ms` none per rule, `--fast-dir DIR` | JSON Lines of `{"ids": [...], "rule": ANY}` |
 | `bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--warmup N` 1, `--iters N` 10, `--deadline-ms` none, `--fast-dir DIR` | one line with `rules`, `iters`, `samples`, p50, p95, p99, max in ms and `incomplete` |
 
-`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The module and binary are both named `ursadb` and need Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment with the GIL released. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` decodes the whole file and `Segment.verify_checksums` checks CRC32C only. Mapping errors become `OSError` and bad IR or arguments become `ValueError`.
+`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The Python module is also named `ursadb` and needs Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment and checks its header; it holds the GIL. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` decodes the whole file and `Segment.verify_checksums` checks CRC32C only. A file that cannot be opened or read raises `OSError`. A damaged or unknown segment and a bad query raise `ValueError`.
 
 ```mermaid
 sequenceDiagram
@@ -52,7 +60,7 @@ sequenceDiagram
     B-->>P: Rows or packed ids
 ```
 
-*Notice that the binding holds no state between calls; the GIL is released for the engine call.*
+*Notice that a query leaves nothing behind in the binding; the GIL is released for the engine call.*
 
 ## Why it is faster
 

@@ -119,7 +119,7 @@ ursadb bench --warmup 1 --iters 10 --fast-dir fast/ rules.jsonl bin.seg
 rules=2	iters=10	samples=20	p50_ms=0.003	p95_ms=0.016	p99_ms=0.016	max_ms=0.018	incomplete=0
 ```
 
-`samples` is rules times iterations. `incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads. The [Limits](../reference/limits.md#costs-to-plan-for) page has measurements for a large ruleset.
+`samples` is rules times iterations. `incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads. [Performance](../concepts/performance.md#warm-queries) has measurements for large rulesets.
 
 ## Related
 

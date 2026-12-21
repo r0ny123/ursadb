@@ -4,7 +4,7 @@ Query index segments from Python with the `ursadb` binding. mquery uses this bin
 
 ## Install
 
-The `ursadb` package on PyPI is a different project. Install from a checkout; this compiles the Rust code, so you need the same toolchain as for [building `ursadb`](../getting-started/install.md#build-from-source). The binding needs Python 3.10 or later.
+The `ursadb` package on PyPI is a different project. Install from a checkout; this compiles the Rust code, so you need the same toolchain as for [building `ursadb`](../get-started/install.md#build-from-source). The binding needs Python 3.10 or later.
 
 ```sh
 pip install ./crates/ursadb-py

@@ -53,6 +53,8 @@ To run the test suite of the whole workspace:
 cargo test --locked
 ```
 
-## Next
+## Related
 
-[Build your first index](first-index.md).
+- [Your first index](first-index.md)
+- [Develop](../contributing/develop.md)
+- [Architecture overview](../concepts/architecture.md)

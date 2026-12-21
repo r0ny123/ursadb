@@ -12,13 +12,13 @@ ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX] [--fast-dir FAST_DIR]
 ursadb select [--deadline-ms MS] [--fast-dir FAST_DIR] IR_JSON SEGMENT...
 ursadb dump-rules [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
 ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
-ursadb --help | --version
+ursadb help | --help | --version
 ```
 
 ## Conventions
 
 - On success `ursadb` exits with status 0. On any error it prints `ursadb: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
-- `ursadb --help` (or `-h`) prints the usage text and `ursadb --version` (or `-V`) prints the tool and segment format versions, both with status 0. `ursadb` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
+- `ursadb --help` (or `-h`, or `ursadb help`) prints the usage text and `ursadb --version` (or `-V`) prints the tool and segment format versions, both with status 0. `ursadb` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
 - Every subcommand takes its options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
 - `--fast-dir FAST_DIR` makes a command that reads segments take everything but the posting lists from each segment's [fast copy](#ursadb-fast-copy) in `FAST_DIR`. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment.
 - An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
@@ -85,7 +85,7 @@ Output: `fast copy`, the path of the copy and its size in bytes.
 ## ursadb info
 
 ```text
-ursadb info SEGMENT
+ursadb info SEGMENT [--fast-dir FAST_DIR]
 ```
 
 Opens the segment, checks its header, and prints, one per line:
@@ -105,7 +105,7 @@ Opens the segment, checks its header, and prints, one per line:
 ## ursadb verify
 
 ```text
-ursadb verify SEGMENT
+ursadb verify SEGMENT [--fast-dir FAST_DIR]
 ```
 
 Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../guides/verify-a-segment.md).
@@ -113,7 +113,7 @@ Reads the whole segment and accepts it only if it is, byte for byte, what a writ
 ## ursadb dump-postings
 
 ```text
-ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
+ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX] [--fast-dir FAST_DIR]
 ```
 
 Prints the posting list of the gram `GRAM_HEX`, or of every gram of that kind in ascending order. Each line is the gram key as 8 hex digits, a tab, and the ids separated by spaces. The ids are the segment's own file ids, from 0 in manifest order, not catalog ids. In a chunked segment, g4 and w4 lists hold unit ids. A gram with no list prints nothing. `KIND` is `g4`, `w4` or `g3`; a g3 key is 3 bytes, so ask for `7f454c`, not `7f454c46`.
@@ -129,7 +129,7 @@ ursadb dump-postings bin.seg g4 7f454c46 | cut -c1-60
 ## ursadb select
 
 ```text
-ursadb select [--deadline-ms MS] IR_JSON SEGMENT...
+ursadb select [--deadline-ms MS] [--fast-dir FAST_DIR] IR_JSON SEGMENT...
 ```
 
 Evaluates the query in the file `IR_JSON` (see [Query IR](query.md)) over the segments and prints:
@@ -150,7 +150,7 @@ The first line is `complete`, a tab, and `true`, or `false` if the deadline ran 
 ## ursadb dump-rules
 
 ```text
-ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
+ursadb dump-rules [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
 ```
 
 `RULES_JSONL` has one JSON object per line, `{"rule": ANY, "ir": IR}`; blank lines are skipped. For each line, prints `{"ids": [...], "rule": ANY}`, with the candidate catalog ids of `IR` and `rule` copied unchanged.
@@ -162,8 +162,7 @@ ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
 ## ursadb bench
 
 ```text
-ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
-ursadb --help | --version
+ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
 ```
 
 Runs every rule of `RULES_JSONL` (same format as `dump-rules`) `--warmup` times untimed, then `--iters` times timed, and prints one line:
@@ -179,3 +178,9 @@ rules=2	iters=10	samples=20	p50_ms=0.003	p95_ms=0.016	p99_ms=0.016	max_ms=0.018	
 | `--warmup N` | 1 | Untimed rounds over all rules. |
 | `--iters N` | 10 | Timed rounds over all rules, at least 1. |
 | `--deadline-ms MS` | none | Deadline for each query. |
+
+## Related
+
+- [CLI and Python binding](../internals/cli-and-python.md)
+- [Query IR](query.md)
+- [Limits](limits.md)

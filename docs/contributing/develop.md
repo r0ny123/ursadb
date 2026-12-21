@@ -56,9 +56,11 @@ query parser. See the fuzz workflow for the build command.
 The site is built with Zensical from `docs/` and `zensical.toml`:
 
 ```sh
-uvx zensical build --strict
-uvx zensical serve
+uv run --locked --no-config --only-group docs zensical build --strict
+uv run --locked --no-config --only-group docs zensical serve
 ```
+
+This uses the Zensical version pinned in `uv.lock`, the same one CI uses.
 
 [Write docs](writing-docs.md) describes the page structure, the diagram
 standards and the render check.

@@ -18,6 +18,20 @@ This page lists the hard limits in the code and the costs to plan for.
 | Literal length for any narrowing | 3 bytes | Shorter literals match every file. |
 | Segment format versions read | 1 | Any other major version is refused. |
 
+## Fixed engine constants
+
+These are constants in the code, not settings. Changing one needs a new build of ursadb, and for the format bounds a new segment version.
+
+| Constant | Value | Where it applies |
+| --- | --- | --- |
+| Probe limit | 32 ids | On a plain segment, a candidate set of up to 32 ids is looked up in an Elias-Fano list instead of decoding the list. |
+| Unit list skip | 64 units per candidate file | On a chunked segment, a unit list with more than 64 units for each file still in hand is skipped, because mapping it would cost more than it removes. |
+| Deadline check | every 4,096 ids | How often the query engine looks at `--deadline-ms` while it maps ids. |
+| Overlap groups | at most 4 | With more than one segment and cold reads, the segments are split into up to 4 groups evaluated in parallel. |
+| Varint length | at most 5 bytes, 35 bits | Ids, gaps and tags are below 2^33. A longer varint is a corrupt segment. |
+| Grams per directory block | 1 to 4,096 | A block covers the last 12 bits of a gram key. |
+| Required capability mask | `0xffff` | An unknown bit in the low 16 capability bits is refused; the high 16 bits are optional. |
+
 ## Platform
 
 ursadb runs on Linux. It uses Unix file APIs, memory-maps segments, and on Linux frees the space of finished runs during a build by punching holes in them. The CI and the Docker image are Linux only.
@@ -38,3 +52,9 @@ These figures come from indexing the 708 files (661 MB) of `/usr/bin` on one Lin
 Memory during a build is about `workers x run-mib x 2` plus one 4 MiB read buffer per worker. A merge holds one 128 KiB frame per run it reads and the longest posting list, 4 bytes per file. `ursadb compact` needs about 128 MiB per worker. The reference builder (`--reference`) keeps about 8 bytes per (gram, file) pair in memory and suits only small inputs.
 
 A query maps the segments and reads only the directory pages and posting lists it needs. `ursadb.select(..., with_bytes=True)` reports how many bytes that was.
+
+## Related
+
+- [Command line](cli.md)
+- [Query engine](../internals/query-engine.md)
+- [Performance](../concepts/performance.md)

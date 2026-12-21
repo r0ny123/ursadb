@@ -57,3 +57,9 @@ The parallel builder writes the same bytes as the in-memory reference builder, w
 ## How compaction works
 
 `ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../guides/compact-segments.md) says what the result guarantees.
+
+## Related
+
+- [Segment format internals](../internals/segment-format.md)
+- [Segment file format reference](../reference/segment-format.md)
+- [Compact segments](../guides/compact-segments.md)

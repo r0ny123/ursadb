@@ -1,4 +1,4 @@
-# Compaction and successive segment sets
+# Compaction and generations
 
 Compaction merges several immutable segments into one. This page explains why callers see successive immutable segment sets and follows one merge from inputs to a published output.
 
@@ -11,17 +11,22 @@ Compaction merges several immutable segments into one. This page explains why ca
 
 The builder writes segments and compaction rewrites several of them as one; both use the same writer and publish path. The format they share is in [Segment format](segment-format.md), and the component sits under [Architecture](../concepts/architecture.md).
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb compact, which merges segments into one](../img/where-compaction.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
+
+![Two panels with the same layout. Before: the C++ daemon merged datasets inside the 1.x database, walking every slot of their offset tables, and changed the database in place. Now: ursadb compact reads immutable segments, merges only the posting lists that exist, and writes one new checked and hard-linked segment](../img/compaction-before-after.svg)
+
+*Notice that the inputs are only read now; before, the merge changed the database that readers used.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
 | What a merge walks | every slot of the 2^24-entry offset table, per dataset | the posting lists that exist, one partition at a time |
-| 20 datasets into one, 14k files | 47.6 s | |
-| Merge of 56k files | 27.5 s, 9.97 GB peak memory | |
-| One segment and seven id-shifted copies, 8M files | | 79 s, 505 MiB peak memory (estimate) |
 | Inputs | changed in place | read only; the caller deletes them when it no longer needs them |
 
-The two sides were measured on different data, so the table shows scale, not a ratio. See [Performance](../concepts/performance.md#build).
+On 1.x, merging 20 datasets of 14k files into one took 47.6 s, and a merge of 56k files took 27.5 s with 9.97 GB peak memory. Now, compacting one segment and seven id-shifted copies, 8M files in all, took 79 s with 505 MiB peak memory (estimate). The two sides were measured on different data, so these show scale, not a ratio. See [Performance](../concepts/performance.md#build).
 
 ## How it works
 
@@ -34,7 +39,7 @@ The merge steps:
 1. `ursadb compact SEGMENT INPUT...` takes segments in the order given. They must agree on capabilities and partitions; if chunked, they must also agree on chunk lengths and proximity window.
 2. File ids are shifted by an offset per input so local ids stay dense in the result. Sizes, file id rows and gram postings follow the same offset.
 3. Workers merge gram partitions in parallel, each with about 128 MiB of buffer. A worker that exceeds that for one partition spills its lists to a scratch file under a `s2-compact-*` work directory.
-4. Before publishing, the writer checks the section checksums of what it produced, writes a temporary file, hard links it to the final path and syncs the directory. The work directory is removed even on failure.
+4. The writer writes a temporary file, checks its section checksums, hard links it to the final path and syncs the directory. The work directory is removed even on failure.
 5. For chunked inputs the result keeps units and seams and sets `CAP_UNIT_GROUPS`, with pairs of u32 values giving the end of each original file and unit range.
 
 ```mermaid

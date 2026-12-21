@@ -11,7 +11,15 @@ A segment is one immutable file that maps grams to the files that contain them. 
 
 The segment format is the storage contract between the builder, the query engine and the verifier. It sits below every other component; see [Architecture](../concepts/architecture.md) for the picture.
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: the segment files that ursadb build writes, ursadb compact merges and ursadb select reads](../img/where-segment-format.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
+
+![Two panels with the same layout. Before: a gram key was looked up in a fixed 128 MiB offset table with a slot for every possible key, inside a dataset of the 1.x database that was changed in place. Now: a sparse three-level directory holds only the grams present and gives the offset of a varint or Elias-Fano posting list, in one immutable segment file](../img/segment-before-after.svg)
+
+*Notice that the fixed table is gone: the directory grows with the grams a segment holds, not with every possible key.*
 
 | | 1.x | Now |
 | --- | --- | --- |
@@ -41,11 +49,13 @@ Capabilities are bits: `CAP_G4` 1, `CAP_W4` 2, `CAP_G3` 4, `CAP_SIZE` 8, `CAP_SL
 flowchart TB
     A[Map segment] --> B{Magic and version ok?}
     B -->|bad version| X[Refuse: unsupported segment version]
-    B -->|ok| C{Required capabilities known?}
-    C -->|unknown bit| Y[Refuse: unknown capability bits]
-    C -->|ok| D{Header CRC, trailer and tiling ok?}
-    D -->|gap or overlap| Z[Refuse: layout error]
-    D -->|ok| E{Open or verify?}
+    B -->|ok| C{Header CRC ok?}
+    C -->|mismatch| W[Refuse: checksum mismatch in header]
+    C -->|ok| D{Required capabilities known?}
+    D -->|unknown bit| Y[Refuse: unknown capability bits]
+    D -->|ok| T{Length, trailer and tiling ok?}
+    T -->|gap or overlap| Z[Refuse: sections do not tile the file]
+    T -->|ok| E{Open or verify?}
     E -->|open| F[Fast path: ready]
     E -->|verify| G[Check every section CRC and decode]
 ```
@@ -58,7 +68,7 @@ The sparse directory and compact codecs cut index size: 1.19 bytes per corpus by
 
 ## Configuration
 
-The byte layout is fixed by version 1; no flag changes field order. Two build flags add sections: `--partitions A..B[/STEP]` sets `CAP_SLICE` and section 8, and `--chunk-bytes N` sets `CAP_UNITS` and section 9. See [CLI reference](../reference/cli.md). Hard limits are in [Limits](../reference/limits.md): 2^32 - 1 files per segment, u64 catalog ids and file sizes, u32 unit counts, at most 5 bytes or 35 bits per varint, 1 to 4,096 grams per block and a required capability mask of 0xffff.
+The byte layout is fixed by version 1; no flag changes field order. Two build flags add sections: `--partitions A..B[/STEP]` sets `CAP_SLICE` and section 8, and `--chunk-bytes N` sets `CAP_UNITS` and section 9. See [CLI reference](../reference/cli.md). Hard limits are in [Limits](../reference/limits.md): 2^32 - 1 files per segment, u64 catalog ids and file sizes and u32 unit ids. The fixed format bounds are in [Fixed engine constants](../reference/limits.md#fixed-engine-constants): at most 5 bytes or 35 bits per varint, 1 to 4,096 grams per block and a required capability mask of 0xffff.
 
 ## Design decisions and trade-offs
 
@@ -69,7 +79,7 @@ Everything is little-endian and the version is 1, pinned by a golden fixture so 
 - Bad version: a major version other than 1 is refused with `unsupported segment version`.
 - Unknown required capability: an unknown bit in the low 16 bits is refused with `unknown capability bits`.
 - Bad CRC: `ursadb verify` reports it; the open path checks only the header CRC, so a section CRC is caught on verify.
-- Gap between sections: sections must tile from header to trailer with no gaps or overlaps, and a layout error is refused at open.
+- Gap between sections: sections must tile from header to trailer with no gaps or overlaps; otherwise open fails with `corrupt segment: sections do not tile the file`.
 
 ## Related
 

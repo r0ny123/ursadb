@@ -31,7 +31,7 @@ Other messages include:
 | `unsupported segment version N` | The major version is not 1. |
 | `unknown capability bits 0x...` | A required capability bit is not known to this reader. |
 | `checksum mismatch in SECTION` | A section's CRC32C does not match the table. |
-| `corrupt segment: grams not ascending or out of range` | A posting list is out of order or its key is too wide. |
+| `corrupt segment: grams not ascending or out of range` | Gram keys are not in ascending order, or a key is too wide for its kind. |
 | `corrupt segment: posting list is not what a writer produces` | The encoding is not the one a writer would choose. |
 | `corrupt segment: directory is not what a writer produces` | The directory does not match the postings. |
 

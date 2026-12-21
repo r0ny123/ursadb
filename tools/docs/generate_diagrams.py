@@ -91,8 +91,10 @@ class Node:
         stroke = GREY if grey else VIOLET
         if grey:
             fill = GREY_TINT
+        elif self.state == "focus" and self.kind != "data":
+            fill = HATCH
         dash = ' stroke-dasharray="7 5"' if grey or self.kind == "gate" else ""
-        width = 4 if self.state == "new" else 2
+        width = 4 if self.state in ("new", "focus") else 2
         return (
             f'<rect x="{self.x:.0f}" y="{self.y:.0f}" width="{self.w:.0f}" '
             f'height="{self.h:.0f}" rx="{rx}" fill="{fill}" stroke="{stroke}" '
@@ -223,13 +225,14 @@ LEGEND = {
     "gate": "optional or gate",
     "removed": "replaced or removed",
     "new": "new or changed",
+    "focus": "the part this page is about",
 }
 
 
 def legend(x, y, kinds):
     out = []
     for kind in kinds:
-        plain = kind in ("new", "removed")
+        plain = kind in ("new", "removed", "focus")
         swatch = Node(0, 0, "", kind="compute" if plain else kind)
         swatch.state = kind if plain else ""
         swatch.x, swatch.y, swatch.w, swatch.h = x, y, 26, 16
@@ -315,10 +318,8 @@ def bars(name, title, rows, note="", keys=("before", "now"), width=760):
 
 # The pictures. One idea each; the page caption says what to notice.
 
-# The pictures. One idea each; the page caption says what to notice.
 
-
-def overview():
+def overview(name="overview", focus=()):
     manifest = Node(100, 70, "Manifest", "catalog id, path", "data")
     build = Node(330, 70, "ursadb build")
     segments = Node(560, 70, "Segments", "immutable files", "data", w=180)
@@ -336,19 +337,32 @@ def overview():
         arrow(select, ids, "ids"),
         arrow(ids, scan, "files to scan"),
     ]
-    picture(
-        "overview",
-        "How ursadb fits into a YARA search",
+    nodes = [manifest, build, segments, compact, ir, select, ids, scan]
+    desc = (
         "A build reads the files a manifest lists and writes immutable "
         "segments, which compact can merge. A query in JSON goes to select, "
         "which reads the segments and returns candidate catalog ids. The "
-        "caller scans only those files with YARA-X.",
-        960,
-        320,
-        [manifest, build, segments, compact, ir, select, ids, scan],
-        edges,
-        ["compute", "data", "gate"],
+        "caller scans only those files with YARA-X."
     )
+    kinds = ["compute", "data", "gate"]
+    if focus:
+        for node in nodes:
+            if node.title in focus:
+                node.state = "focus"
+        desc += " Drawn with a thick border: " + ", ".join(focus) + "."
+        kinds.append("focus")
+    picture(name, "How ursadb fits into a YARA search", desc, 960, 320, nodes, edges, kinds)
+
+
+# Where each internals page sits in the overview picture.
+WHERE = {
+    "segment-format": ("Segments",),
+    "builder": ("ursadb build",),
+    "query-engine": ("ursadb select",),
+    "compaction": ("ursadb compact",),
+    "fast-copy": ("Segments", "ursadb select"),
+    "cli-and-python": ("ursadb build", "ursadb compact", "ursadb select"),
+}
 
 
 def system_pair():
@@ -419,17 +433,185 @@ def system_pair():
     )
 
 
+def row_pair(name, title, desc, rows):
+    """A before/after pair of one row of boxes. rows: (title, sub, kind,
+    before title, before sub, changed) for each box, then the arrow labels
+    as (before, now) pairs."""
+    boxes, labels = rows
+
+    def build(old):
+        nodes = []
+        for i, (now_t, now_s, kind, old_t, old_s, changed) in enumerate(boxes):
+            state = ("removed" if old else "new") if changed else ""
+            nodes.append(
+                Node(
+                    120 + i * 250,
+                    75,
+                    old_t if old else now_t,
+                    old_s if old else now_s,
+                    kind,
+                    state=state,
+                    w=220,
+                )
+            )
+        edges = [
+            arrow(a, b, pick[0] if old else pick[1], grey=old)
+            for a, b, pick in zip(nodes[:-1], nodes[1:], labels, strict=True)
+        ]
+        return nodes, edges
+
+    width = 120 + (len(boxes) - 1) * 250 + 150
+    pair(name, title, desc, width, 130, build)
+
+
+def internals_pairs():
+    row_pair(
+        "segment-before-after",
+        "Gram lookup before and now",
+        "Before: a gram was looked up in a fixed 128 MiB offset table with a "
+        "slot for every possible key, per index type, inside a dataset of the "
+        "mutable 1.x database. Now: a sparse three-level directory holds only "
+        "the grams present and points at varint or Elias-Fano posting lists, "
+        "all in one immutable segment file.",
+        (
+            [
+                ("Gram key", "from the query", "data", "Gram key", "from the query", False),
+                (
+                    "Sparse directory",
+                    "grams present only",
+                    "data",
+                    "Offset table",
+                    "128 MiB, every slot",
+                    True,
+                ),
+                (
+                    "Posting lists",
+                    "varint or Elias-Fano",
+                    "data",
+                    "Posting lists",
+                    "in the dataset",
+                    False,
+                ),
+                (
+                    "Segment file",
+                    "immutable, CRC32C",
+                    "data",
+                    "db.ursa dataset",
+                    "changed in place",
+                    True,
+                ),
+            ],
+            [("slot", "3 levels"), ("offset", "offset"), ("stored in", "stored in")],
+        ),
+    )
+    row_pair(
+        "build-before-after",
+        "Building an index before and now",
+        "Before: the daemon read the files of an index command and radix "
+        "sorted every gram occurrence in memory before writing a dataset into "
+        "the 1.x database. Now: workers read a manifest's files and spill "
+        "sorted runs of at most --run-mib to scratch, and merges write one "
+        "immutable segment a partition at a time.",
+        (
+            [
+                ("Manifest", "catalog id, path", "data", "Files", "index command", False),
+                ("Workers", "read, collect grams", "compute", "C++ daemon", "reads files", True),
+                (
+                    "Runs and merges",
+                    "sorted, on scratch",
+                    "compute",
+                    "Radix sort",
+                    "all grams, in memory",
+                    True,
+                ),
+                ("Segment", "one new file", "data", "db.ursa dataset", "changed in place", True),
+            ],
+            [("paths", "files"), ("grams", "grams"), ("write", "write")],
+        ),
+    )
+    row_pair(
+        "query-before-after",
+        "Answering a query before and now",
+        "Before: each command to the daemon copied its state, planned the query "
+        "for each dataset and kept the results in an iterator in the daemon, "
+        "which the client drained with pop. Now: the query is parsed once in the "
+        "caller's process, each segment compiles a small plan from its "
+        "capabilities, and the candidate ids are returned to the caller.",
+        (
+            [
+                ("Query IR", "JSON, parsed once", "data", "Query text", "over ZMQ", False),
+                (
+                    "Plan per segment",
+                    "from its capabilities",
+                    "compute",
+                    "Copy and plan",
+                    "state copied per request",
+                    True,
+                ),
+                (
+                    "Directory lookups",
+                    "and posting lists",
+                    "compute",
+                    "Offset table lookups",
+                    "per dataset",
+                    True,
+                ),
+                (
+                    "Candidate ids",
+                    "returned to the caller",
+                    "data",
+                    "Iterator",
+                    "kept in the daemon",
+                    True,
+                ),
+            ],
+            [("command", "call"), ("grams", "grams"), ("select into", "ids")],
+        ),
+    )
+    row_pair(
+        "compaction-before-after",
+        "Merging before and now",
+        "Before: the daemon merged datasets inside the 1.x database, walking "
+        "every slot of their offset tables, and changed the database in place. "
+        "Now: ursadb compact reads immutable segments, merges only the posting "
+        "lists that exist, one partition at a time, and writes one new segment; "
+        "the inputs are left as they were.",
+        (
+            [
+                ("Segments", "read only", "data", "Datasets", "in db.ursa", True),
+                (
+                    "ursadb compact",
+                    "lists that exist",
+                    "compute",
+                    "C++ daemon",
+                    "walks every slot",
+                    True,
+                ),
+                (
+                    "New segment",
+                    "checked, hard-linked",
+                    "data",
+                    "Merged dataset",
+                    "changed in place",
+                    True,
+                ),
+            ],
+            [("lists", "lists"), ("write", "write")],
+        ),
+    )
+
+
 def segment_layout():
     sections = [
-        Node(150, 70, "Header", "232 bytes, CRC32C per section", w=260),
+        Node(150, 70, "Header", "232 bytes, CRC32C per section", "data", w=260),
         Node(150, 160, "Posting lists", "g4, w4, g3, in gram order", "data", w=260),
         Node(150, 250, "Directories", "one per gram kind", "data", w=260),
         Node(150, 340, "File ids and sizes", "catalog id, sha256, size", "data", w=260),
         Node(150, 430, "Slice, units", "only in some segments", "gate", w=260),
     ]
-    root = Node(560, 250, "Root node", "top 10 bits of the gram")
-    mid = Node(560, 340, "Mid node", "next 10 bits")
-    block = Node(560, 430, "Block", "last 12 bits, 4,096 grams")
+    root = Node(560, 250, "Root node", "top 10 bits of the gram", "data")
+    mid = Node(560, 340, "Mid node", "next 10 bits", "data")
+    block = Node(560, 430, "Block", "last 12 bits, 4,096 grams", "data")
     edges = [
         arrow(sections[2], root, "root offset", route="rl"),
         arrow(root, mid, "child"),
@@ -450,7 +632,7 @@ def segment_layout():
         520,
         sections + [root, mid, block],
         edges,
-        ["compute", "data", "gate"],
+        ["data", "gate"],
     )
 
 
@@ -636,7 +818,10 @@ if __name__ == "__main__":
     for stale in ("deep-dive-build", "deep-dive-query", "perf-build-speed"):
         (OUT / f"{stale}.svg").unlink(missing_ok=True)
     overview()
+    for page, focus in WHERE.items():
+        overview(f"where-{page}", focus)
     system_pair()
+    internals_pairs()
     segment_layout()
     build_flow()
     compaction_flow()

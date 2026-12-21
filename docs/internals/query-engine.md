@@ -11,12 +11,20 @@ The query engine evaluates a query tree against one or more immutable segments a
 
 The query engine reads the segment format written by the builder; together they are the two sides of [Architecture](../concepts/architecture.md). The query language itself is defined in [Query IR reference](../reference/query.md).
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb select, which reads segments and returns candidate ids](../img/where-query-engine.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
+
+![Two panels with the same layout. Before: a query went over ZMQ to the daemon, which copied its state, planned per dataset, looked grams up in offset tables and kept the results in an iterator. Now: the query is parsed once in the caller, each segment compiles a plan from its capabilities, directory lookups read the posting lists, and the candidate ids are returned to the caller](../img/query-before-after.svg)
+
+*Notice that nothing is copied per request and nothing is kept after it: the ids go straight back to the caller.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
 | Per request | a copy of the daemon's state, 45.6% of request time | nothing to copy; the query runs in the caller |
-| Planning | once per dataset, up to 48% of slow-query time on 7 datasets | once per query |
+| Planning | once per dataset, up to 48% of slow-query time on 7 datasets | the query is parsed once; a small plan is compiled per segment from its capabilities |
 | Results | an iterator kept in the daemon, drained with `pop` | ids returned to the caller |
 
 The 1.x figures are from profiles of the removed daemon; see [Performance](../concepts/performance.md#warm-queries).
@@ -32,7 +40,7 @@ The path:
 1. Parse the IR. Nodes are `"all"`, `{"lit": HEX}`, `{"filesize_lt": N}`, `{"filesize_le": N}`, `{"size": [[LO, HI], ...]}`, `{"and": [...]}`, `{"or": [...]}`, `{"min": K, "of": [...]}` and `{"near": NODE, "span": N}`. `near` accepts only lit, and and or children. Unknown nodes are errors, truncated to 200 characters.
 2. Build a gram plan. A literal of 4 bytes or more becomes an AND of exact g4 grams plus w4 windows; 3 bytes use g3; sizes use the size column. With no usable gram the node is `all`, and a deadline that expires returns `complete=false`.
 3. Resolve directory entries first, walking the three levels of 10 + 10 + 12 bits, then read posting tags. In an AND, a missing gram gives an empty result without reading any tags.
-4. Sort AND lists by count and decode shortest first. When one list is at least 16 times smaller, intersect in place with binary searches. For a short candidate set, probe an Elias-Fano list directly, up to 32 ids. OR unions lists, `min K of` keeps ids seen in at least K children, and `near` narrows only on chunked segments when the span and longest literal fit the 256-byte window.
+4. Sort AND lists by count and decode shortest first. When one list is more than 16 times shorter than the other, intersect in place with binary searches. On a plain segment, a candidate set of up to 32 ids probes an Elias-Fano list directly instead of decoding it. On a chunked segment, a g4 or w4 list holds unit ids; outside `near` each list is mapped to its files before it is combined, so the result is the same as on a plain segment. OR unions lists, `min K of` keeps ids seen in at least K children, and `near` narrows only on chunked segments when the span and longest literal fit the 256-byte window.
 5. Skip a unit list when there are more units than 64 times the remaining candidates, since mapping it would cost more than it could remove.
 6. Check the deadline every 4,096 ids. With more than one segment and cold reads, evaluate up to 4 overlap groups in parallel. Catalog ids are mapped and prefetched in batches of 4,096.
 7. Return ids through `select`, `select_ids` (packed little-endian u64 bytes) or `select_count`, which never maps catalog ids.
@@ -62,11 +70,11 @@ All measured in a cloud container (estimate); see [Performance](../concepts/perf
 
 ## Configuration
 
-Deadlines come from `--deadline-ms` on `select`, `dump-rules` and `bench`; `--fast-dir` chooses a fast copy. See [CLI reference](../reference/cli.md). The fixed bounds are in [Limits](../reference/limits.md): a 256-byte `near` window, a 3-byte minimum literal for any narrowing, the 32-id probe limit, the 64-units-per-file skip, a deadline check every 4,096 ids and at most 4 overlap groups. The IR vocabulary is in [Query IR reference](../reference/query.md).
+Deadlines come from `--deadline-ms` on `select`, `dump-rules` and `bench`; `--fast-dir` chooses a fast copy. See [CLI reference](../reference/cli.md). The fixed bounds are in [Limits](../reference/limits.md#fixed-engine-constants): a 256-byte `near` window, a 3-byte minimum literal for any narrowing, the 32-id probe limit, the 64-units-per-file skip, a deadline check every 4,096 ids and at most 4 overlap groups. The IR vocabulary is in [Query IR reference](../reference/query.md).
 
 ## Design decisions and trade-offs
 
-Results are a superset, so the caller's YARA-X scan makes the final decision. Random-access advice helps cold lookups but slowed a cold pass of 23,429 rules over a segment that fits in memory from 11.4 s to 18.0 s (estimate). Planning is done once per query rather than once per segment, and a 32-id probe is preferred to a full decode only when the candidate set is small, since probing a long list would cost more.
+Results are a superset, so the caller's YARA-X scan makes the final decision. Random-access advice helps cold lookups but slowed a cold pass of 23,429 rules over a segment that fits in memory from 11.4 s to 18.0 s (estimate). The query is parsed once. Each segment compiles its own plan, because a segment's capabilities and chunk window decide which grams it can answer. A 32-id probe is preferred to a full decode only when the candidate set is small, since probing a long list would cost more.
 
 ## Edge cases and failure modes
 

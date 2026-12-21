@@ -26,14 +26,14 @@ echo '{"lit": "474e5520636f72657574696c73"}' > query.json
 ursadb select query.json bin.seg
 ```
 
-[Your first index](getting-started/first-index.md) walks through these steps
+[Your first index](get-started/first-index.md) walks through these steps
 and what they print.
 
 ## Where next
 
 | If you want to... | Start here |
 | --- | --- |
-| Build and query a segment | [Your first index](getting-started/first-index.md), [Build an index](guides/build-an-index.md) and [Query segments](guides/query-segments.md) |
+| Build and query a segment | [Your first index](get-started/first-index.md), [Build an index](guides/build-an-index.md) and [Query segments](guides/query-segments.md) |
 | Maintain an index | [Compact segments](guides/compact-segments.md), [Verify a segment](guides/verify-a-segment.md) and [chunked segments](guides/chunked-segments.md) |
 | Call ursadb from code | [Use segments from Python](guides/python.md) |
 | Understand the design | [Architecture](concepts/architecture.md), [How the index narrows a search](concepts/narrowing.md) and [What changed](concepts/what-changed.md) |
@@ -46,3 +46,9 @@ and what they print.
 The C++ daemon of ursadb 1.x, its command language and its `db.ursa` databases
 are gone. `ursadb` cannot read 1.x indexes; build new segments from the
 original files.
+
+## Related
+
+- [Architecture overview](concepts/architecture.md)
+- [Your first index](get-started/first-index.md)
+- [What changed from 1.x](concepts/what-changed.md)

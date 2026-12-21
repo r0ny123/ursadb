@@ -25,12 +25,11 @@ This page shows how a search moves through ursadb, from the manifest that descri
 | --- | --- |
 | Core library | Builds segments from a manifest and answers queries over a set of segments. Both front ends use it. |
 | CLI | The `ursadb` binary: `build`, `compact`, `fast-copy`, `info`, `verify`, `dump-postings`, `select`, `dump-rules` and `bench`. |
-| Python binding | A maturin module named `ursadb` for Python 3.10 and newer. It opens and queries segments in-process with the GIL released; `select_ids` returns packed little-endian u64 bytes. |
+| Python binding | A maturin module named `ursadb` for Python 3.10 and newer. It opens segments and queries them in-process, and queries run with the GIL released. `select_ids` returns packed little-endian u64 bytes. |
 | mquery | Not part of ursadb. It translates YARA rules into query IR, calls `select_ids` through the Python binding, and runs the YARA-X scan on the returned files itself. |
 
 ## Component internals
 
-- [Why Rust replaced the C++ daemon](../internals/why-rust.md)
 - [Segment format](../internals/segment-format.md)
 - [Builder and indexer](../internals/builder-and-indexer.md)
 - [Query engine](../internals/query-engine.md)
@@ -43,4 +42,5 @@ This page shows how a search moves through ursadb, from the manifest that descri
 
 - [How the index narrows a search](narrowing.md)
 - [What changed from 1.x](what-changed.md)
-- [Your first index](../getting-started/first-index.md)
+- [Why Rust replaced the C++ daemon](why-rust.md)
+- [Your first index](../get-started/first-index.md)

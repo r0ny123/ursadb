@@ -6,19 +6,19 @@ This page explains how a query over a segment turns into a list of candidate fil
 
 A YARA scan reads every byte of every file it is given, so its cost grows with the whole collection. Many rules contain literals that a file must hold to match. A segment records, for each 4-byte sequence (a g4 gram), the list of files that contain it: its posting list. It does the same for 3-byte sequences (g3) and 4-character UTF-16LE strings (w4). To find files that may contain a literal, the query looks up the posting list of each gram and intersects them.
 
-A file that contains `Copyright` contains each of its 4-byte windows, so it appears in all six lists and in the intersection. The reverse does not hold: a file can hold all six windows in different places without the whole word. In [Your first index](../getting-started/first-index.md), `Copyright` gave 333 candidates for 330 real matches. The scan that follows removes the extra three. That is the contract: a candidate list may contain extra files, but it never misses a true match.
+A file that contains `Copyright` contains each of its 4-byte windows, so it appears in all six lists and in the intersection. The reverse does not hold: a file can hold all six windows in different places without the whole word. In [Your first index](../get-started/first-index.md), `Copyright` gave 333 candidates for 330 real matches. The scan that follows removes the extra three. That is the contract: a candidate list may contain extra files, but it never misses a true match.
 
 ```mermaid
 flowchart LR
     Q["query IR"] --> N{"can the index narrow?"}
     N -->|yes| G["read gram postings and sizes"]
     G --> I["combine: intersect, union, min-of"]
-    I --> C["candidate catalog ids"]
+    I --> D{"deadline hit?"}
+    D -->|no| C["candidate catalog ids"]
+    D -->|yes| F["complete false, discard the result"]
     N -->|no gram or size| A["widen to all files"]
     A --> C
     C --> Y["YARA scan outside ursadb"]
-    C --> D{"deadline hit?"}
-    D -->|yes| F["complete: false, discard the result"]
 ```
 
 *Notice that both paths end at candidate ids; only the deadline branch produces a result you must throw away.*

@@ -103,7 +103,7 @@ Then either query both segments together:
 ursadb select query.json samples.seg new.seg
 ```
 
-or merge them into one with [`ursadb compact`](compact-segments.md). A query over several segments returns the union of their candidates, sorted, each catalog id once. To map ids back to paths, use the manifest as [Your first index](../getting-started/first-index.md#5-run-a-query) shows.
+or merge them into one with [`ursadb compact`](compact-segments.md). A query over several segments returns the union of their candidates, sorted, each catalog id once. To map ids back to paths, use the manifest as [Your first index](../get-started/first-index.md#5-run-a-query) shows.
 
 ursadb cannot remove a file from a segment. To drop files, build a new segment without them.
 

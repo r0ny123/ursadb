@@ -8,8 +8,8 @@ repo_name = "r0ny123/ursadb"
 nav = [
   { "Overview" = "index.md" },
   { "Get started" = [
-    "getting-started/install.md",
-    "getting-started/first-index.md",
+    "get-started/install.md",
+    "get-started/first-index.md",
   ] },
   { "Guides" = [
     "guides/build-an-index.md",
@@ -24,12 +24,12 @@ nav = [
     "concepts/narrowing.md",
     "concepts/segments.md",
     "concepts/what-changed.md",
+    "concepts/why-rust.md",
     "concepts/performance.md",
     "concepts/glossary.md",
   ] },
   { "Internals" = [
     "internals/index.md",
-    "internals/why-rust.md",
     "internals/segment-format.md",
     "internals/builder-and-indexer.md",
     "internals/query-engine.md",
@@ -49,10 +49,25 @@ nav = [
   ] },
 ]
 
+# The theme renders Mermaid on every page load, including in-site
+# navigation; it uses this pinned build instead of fetching its own.
 extra_javascript = [
-  "https://cdn.jsdelivr.net/npm/mermaid@12/dist/mermaid.min.js",
-  "javascripts/mermaid-init.js",
+  "https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js",
 ]
+
+# Pages that moved keep their old address.
+[project.plugins.redirects.redirect_maps]
+"getting-started/install.md" = "get-started/install.md"
+"getting-started/first-index.md" = "get-started/first-index.md"
+"explanation/narrowing.md" = "concepts/narrowing.md"
+"explanation/segments.md" = "concepts/segments.md"
+"how-to/build-an-index.md" = "guides/build-an-index.md"
+"how-to/chunked-segments.md" = "guides/chunked-segments.md"
+"how-to/compact-segments.md" = "guides/compact-segments.md"
+"how-to/python.md" = "guides/python.md"
+"how-to/query-segments.md" = "guides/query-segments.md"
+"how-to/verify-a-segment.md" = "guides/verify-a-segment.md"
+"internals/why-rust.md" = "concepts/why-rust.md"
 
 [project.theme]
 language = "en"

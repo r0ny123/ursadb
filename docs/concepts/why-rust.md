@@ -3,13 +3,13 @@
 This page records why the C++ index server of ursadb 1.x was removed and what the current tool does in its place. Read it before you propose bringing back a server.
 
 !!! info "In short"
-    - The daemon, its ZMQ command language and its mutable database are gone. Queries run in the calling process, with the GIL released when called from Python.
+    - The daemon, its ZMQ command language and its mutable database are gone. Queries run in the calling process; from Python they run with the GIL released.
     - A sparse directory per gram kind replaced a fixed 128 MiB offset table per index type.
     - Segments are immutable files: adding files writes a new segment, and compaction merges old ones.
 
 ## What it does and where it sits
 
-`ursadb` is a Rust library with a command line tool and a Python binding over one segment format. It builds, queries and merges segments in the process that calls it. See [Architecture](../concepts/architecture.md) for the whole path.
+`ursadb` is a Rust library with a command line tool and a Python binding over one segment format. It builds, queries and merges segments in the process that calls it. See [Architecture](architecture.md) for the whole path.
 
 ## Before and now
 
@@ -22,9 +22,9 @@ This page records why the C++ index server of ursadb 1.x was removed and what th
 | Requests | text commands over ZMQ; each copied the daemon's state | a function call in the caller's process |
 | Results | an iterator kept in the daemon, drained with `pop` | candidate ids returned to the caller |
 | Offset table | 128 MiB per index type, 49% of a 7.26 GiB database | a sparse directory, sized by the grams present |
-| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | bounded by `--run-mib`; writes about 2 to 3 times its input |
+| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | bounded by `--run-mib`; writes about 2.8 times its input on an 800-file build (estimate) |
 
-The 1.x numbers were measured on the removed daemon over 56,355 benign files; see [Performance](../concepts/performance.md).
+The 1.x numbers were measured on the removed daemon over 56,355 benign files; see [Performance](performance.md).
 
 ## Why the daemon went
 
@@ -44,7 +44,7 @@ The current tool removes those steps instead of making them faster: there is no 
 4. The lists are combined and the local ids mapped to catalog ids.
 5. The caller scans those files. ursadb never runs YARA, before or now.
 
-The details are in [Query engine](query-engine.md).
+The details are in [Query engine](../internals/query-engine.md).
 
 ## Design decisions and trade-offs
 
@@ -54,7 +54,7 @@ The details are in [Query engine](query-engine.md).
 
 ## Related
 
-- [What changed from 1.x](../concepts/what-changed.md)
-- [Segment format](segment-format.md)
-- [Query engine](query-engine.md)
-- [Performance](../concepts/performance.md)
+- [What changed from 1.x](what-changed.md)
+- [Segment format](../internals/segment-format.md)
+- [Query engine](../internals/query-engine.md)
+- [Performance](performance.md)

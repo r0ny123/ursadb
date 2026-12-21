@@ -40,8 +40,8 @@ ursadb select query.json bin.seg
 ## Documentation
 
 - [Documentation index](docs/index.md)
-- [Install](docs/getting-started/install.md)
-- [Your first index](docs/getting-started/first-index.md)
+- [Install](docs/get-started/install.md)
+- [Your first index](docs/get-started/first-index.md)
 - [`ursadb` command line](docs/reference/cli.md)
 
 ## License

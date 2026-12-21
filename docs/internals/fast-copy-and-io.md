@@ -11,6 +11,10 @@ A fast copy is the segment header plus every section except the posting lists. T
 
 The fast copy is a storage side path for the query engine; the I/O hints are applied where the engine maps sections. It sits beside [Segment format](segment-format.md) under [Architecture](../concepts/architecture.md).
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: the segments and the select step that reads them](../img/where-fast-copy.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
 
 Both are changes within the current design; 1.x had neither.
@@ -55,7 +59,7 @@ The copy is 0.68 GB per GB of files for a 600-file segment and about 0.15 GB per
 
 ## Configuration
 
-Make a copy with `ursadb fast-copy SEGMENT FAST_DIR`, then pass `--fast-dir FAST_DIR` on read commands or `fast_dir=` in Python. See [CLI reference](../reference/cli.md). Copy size depends on the gram directory, not on postings; limits on segment parts are in [Limits](../reference/limits.md).
+Make a copy with `ursadb fast-copy SEGMENT FAST_DIR`, then pass `--fast-dir FAST_DIR` on read commands or `fast_dir=` in Python. See [CLI reference](../reference/cli.md). Copy size depends on the gram directory, not on postings. There are no other settings.
 
 ## Design decisions and trade-offs
 

@@ -11,13 +11,21 @@ The builder turns a manifest of files into one immutable segment. This page foll
 
 The builder is the writer side of the segment format; the query engine is the reader side. It sits below the build guide and above the scratch filesystem; see [Architecture](../concepts/architecture.md).
 
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb build, which reads the manifest and writes segments](../img/where-builder.svg)
+
+*Notice the thick border: that is the part this page covers.*
+
 ## Before and now
+
+![Two panels with the same layout. Before: the C++ daemon read the files of an index command and radix sorted every gram occurrence in memory before writing a dataset into the 1.x database. Now: workers read a manifest's files, spill sorted runs to scratch, and merges write one new segment](../img/build-before-after.svg)
+
+*Notice that the in-memory sort became runs on disk, which is why memory no longer grows with the number of files.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
 | Sorting | a radix sort of every gram occurrence in memory, 60.76% of build CPU | workers spill sorted runs of at most `--run-mib`, merged later |
 | Peak memory | 5,276 MiB on 56,355 benign files | about `workers x run-mib x 2`, whatever the number of files |
-| Bytes written | 38.4 GiB for 3.83 GiB of input | 1.94 times the segment for an 800-file build (estimate) |
+| Bytes written | 38.4 GiB for 3.83 GiB of input | 2.79 times the input, 1.94 times the segment, on an 800-file build (estimate) |
 
 The 1.x figures are from the removed daemon; "estimate" marks numbers measured in a cloud container. Before publishing, the builder now checks the header, the layout and every CRC32C instead of decoding the whole segment, which took 0.18 s instead of 8.5 s (estimate). See [Performance](../concepts/performance.md#build).
 
@@ -32,8 +40,8 @@ The build steps:
 1. Each manifest line is `CATALOG_ID<TAB>PATH`, `CATALOG_ID:zstd<TAB>PATH` or `CATALOG_ID:zstd@OFFSET+LENGTH<TAB>PATH`. Stored samples must be checksummed zstd frames, indexed as the bytes they hold.
 2. Workers take files in id order and read 4 MiB scan chunks, buffering (gram, file) pairs for each gram kind. A full buffer is sorted and spilled as a run at `--run-mib` bytes (128 MiB by default).
 3. A run is a sequence of frames of up to 128 KiB, compressed with zstd's fast level -8, each with a 16 byte header of partition key, raw length, compressed length and CRC32C. An END frame and a trailer with one offset per partition close the run.
-4. While runs outnumber the fan-in (256 by default, minimum 2), merge passes combine them with a direct entry loser tree over one frame per run. Small g3 merges take a bitmap path.
-5. The final merge seeks each run to its partition offsets and encodes the whole partition in gram order, with at most two partitions per worker under a byte budget. Checkpoints every 16 MiB are CRC-protected and carry writer state and run offsets, so a killed merge resumes from the last fingerprint.
+4. While runs outnumber the fan-in (256 by default, minimum 2), merge passes combine them with a direct entry loser tree over one frame per run. g3 partitions take a bitmap path when a merge reads 8 to 256 runs.
+5. The final merge seeks each run to its partition offsets and encodes the whole partition in gram order, with at most two partitions per worker under a byte budget. Checkpoints every 16 MiB are CRC-protected and carry writer state and run offsets, so a killed merge resumes from the last checkpoint. A fingerprint of the inputs and options makes sure it is the same build.
 6. The writer writes the header last, calls `sync_all`, checks header, layout and CRCs, hard links the temporary file to the final path and syncs the parent directory.
 
 ```mermaid
@@ -64,7 +72,7 @@ The one-shot build of 800 files (1.31 GB) ran at 6.3 MB per CPU second; later ch
 | `--run-mib N` | 128 | Trade peak memory, about twice this on skewed input, against run count. |
 | `--fan-in N` | 256, minimum 2 | Change merge width; a resumed build must reuse its original value. |
 | `--scratch DIR` | directory of the segment | Move scratch space; it must be on the segment filesystem. |
-| `--chunk-bytes N` | off; range 1020 to 536,870,911, average 4096, window 256 | Build chunked segments for proximity queries. |
+| `--chunk-bytes N` | off; `N` from 1020 to 536,870,911 is the average chunk length; window 256 | Build chunked segments for proximity queries. |
 | `--reference` | off | Use the single-threaded in-memory builder for small inputs; it does not resume. |
 
 Full flag text is in [CLI reference](../reference/cli.md) and hard limits are in [Limits](../reference/limits.md).
@@ -75,7 +83,7 @@ Scratch must share the filesystem with the segment because publication uses a ha
 
 ## Edge cases and failure modes
 
-- Interrupted build: rerunning the same command resumes from the last CRC-protected checkpoint and fingerprint.
+- Interrupted build: rerunning the same command resumes from the last CRC-protected checkpoint.
 - Scratch on the wrong filesystem: publication by hard link cannot work, so the build fails; put scratch beside the segment.
 - Segment path already taken: `ursadb build` fails, unless the file there is the finished result of this same build, which a rerun accepts.
 - Malformed manifest: a line without a tab, including a blank line, gives `ursadb: manifest line without a tab`; a full disk leaves scratch files, never a published segment.

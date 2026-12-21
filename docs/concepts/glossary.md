@@ -10,7 +10,7 @@ Short definitions of the terms used across the concept and guide pages, written 
 
 **Directory.** The three-level lookup inside a segment that maps a gram key to its posting list, with a 10+10+12 bit key split, 128-byte node bitmaps and blocks of 4,096 grams.
 
-**Capability.** A bit that says which sections a segment has: G4=1, W4=2, G3=4, SIZE=8, ALL=15, SLICE=16, UNITS=32, UNIT_GROUPS=64. Known low bits are required; unknown high bits are ignored. [Limits](../reference/limits.md).
+**Capability.** A bit that says which sections a segment has: G4=1, W4=2, G3=4, SIZE=8, ALL=15, SLICE=16, UNITS=32, UNIT_GROUPS=64. Known low bits are required; unknown high bits are ignored. [Limits](../reference/limits.md#fixed-engine-constants).
 
 **Partition.** One of 4,096 slices of a gram kind's key space, taken from the top 12 bits of the key. Builds and merges work a partition at a time.
 
@@ -28,13 +28,13 @@ Short definitions of the terms used across the concept and guide pages, written 
 
 **Chunk and near.** A chunked segment records which few-kilobyte chunk a gram appears in. A `near` node with a `span` requires its child strings to occur close together in the same file. [Chunked segments](../guides/chunked-segments.md).
 
-**Deadline.** A limit on how long a query may run. If it is reached, `select` reports `complete: false` and the ids may miss matches, so you discard the result. [How the index narrows a search](narrowing.md).
+**Deadline.** A limit on how long a query may run. If it is reached, `select` reports `complete false` and the ids may miss matches, so you discard the result. [How the index narrows a search](narrowing.md).
 
 **mmap advice.** Hints such as MADV_RANDOM on gram sections, MADV_WILLNEED for sequential reads and MADV_DONTNEED to release pages. Hints change which pages are read, never the result. [Fast copy and I/O](../internals/fast-copy-and-io.md).
 
 **Pack.** A file holding many zstd-compressed samples back to back. A manifest line `ID:zstd@OFFSET+LENGTH<tab>PATH` points at one sample inside it, and the build indexes the decoded bytes. [Build an index](../guides/build-an-index.md).
 
-**Checksum.** CRC32C stored per section and in the header. `verify` checks them along with the layout, while `verify_checksums` checks only the CRCs. [Verify a segment](../guides/verify-a-segment.md).
+**Checksum.** CRC32C stored per section and in the header. `verify` checks them and then decodes every list and directory, while `verify_checksums` checks only the CRCs. [Verify a segment](../guides/verify-a-segment.md).
 
 ## Related
 
