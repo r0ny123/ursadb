@@ -14,7 +14,7 @@
 use super::{write_atomic, CHUNK};
 use crate::{input_name, open_input, Chunking, Error, Form, Result, UnitTable};
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
@@ -99,6 +99,8 @@ impl Stretches<'_> {
             return self.open.as_ref().unwrap().1.read_exact_at(out, offset).map_err(named());
         }
         if self.stored.as_ref().is_none_or(|open| open.0 != file || open.1 > offset) {
+            #[cfg(test)]
+            super::tests::STORED_OPENS.set(super::tests::STORED_OPENS.get() + 1);
             self.stored = Some((file, 0, open_input(path, *form).map_err(named())?));
         }
         let (_, at, input) = self.stored.as_mut().unwrap();
@@ -112,7 +114,13 @@ impl Stretches<'_> {
 
 impl Plan {
     /// Reads the inputs with `workers` threads and plans their units.
-    pub fn make(inputs: &Inputs, chunking: Chunking, workers: usize) -> Result<Self> {
+    /// Keeps up to one worker's `run_bytes` of decoded chunks for comparisons.
+    pub fn make(
+        inputs: &Inputs,
+        chunking: Chunking,
+        workers: usize,
+        run_bytes: usize,
+    ) -> Result<Self> {
         let seed = RandomState::new().build_hasher().finish();
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let scan_all = || {
@@ -156,6 +164,19 @@ impl Plan {
         // compare a later one with: file, offset, length and unit.
         let mut by_hash = HashMap::<u64, usize>::new();
         let mut firsts = Vec::<(u32, u64, u32, u32)>::new();
+        // Only repeated hashes need a comparison. Save their first copies
+        // while reading forwards, so we needn't decode a stored sample again.
+        let mut repeated = HashSet::new();
+        if inputs.iter().any(|input| input.2 != Form::Raw) {
+            for &(hash, _) in scanned.iter().flatten() {
+                if by_hash.insert(hash, 0).is_some() {
+                    repeated.insert(hash);
+                }
+            }
+            by_hash.clear();
+        }
+        let mut saved = HashMap::new();
+        let mut left = run_bytes;
         let mut seams = HashMap::<[u32; 2], u32>::new();
         let stretches = || Stretches { inputs, open: None, stored: None };
         let (mut here, mut there) = (stretches(), stretches());
@@ -170,11 +191,26 @@ impl Plan {
             plan.first_units.push(units);
             let (mut offset, mut before) = (0u64, None);
             for (hash, len) in chunks {
+                let fetch = |reader: &mut Stretches, file, offset, data: &mut Vec<u8>| {
+                    data.resize(len as usize, 0);
+                    reader.read(file, offset, data)?;
+                    plan.check(&inputs[file as usize].1, hash, data)
+                };
                 // Chunks with one hash and different bytes are found under
                 // keys that follow from the hash, in the order they came.
                 let (mut key, mut read) = (hash, false);
                 let unit = loop {
                     let Some(&first) = by_hash.get(&key) else {
+                        if inputs[file].2 != Form::Raw
+                            && len as usize <= left
+                            && repeated.contains(&hash)
+                        {
+                            if !read {
+                                fetch(&mut here, file as u32, offset, &mut ours)?;
+                            }
+                            saved.insert(firsts.len(), ours.clone());
+                            left -= len as usize;
+                        }
                         by_hash.insert(key, firsts.len());
                         firsts.push((file as u32, offset, len, next(&mut units)?));
                         plan.unique_bytes += u64::from(len);
@@ -183,15 +219,16 @@ impl Plan {
                     let (first_file, first_offset, first_len, unit) = firsts[first];
                     if first_len == len {
                         if !read {
-                            ours.resize(len as usize, 0);
-                            here.read(file as u32, offset, &mut ours)?;
-                            plan.check(&inputs[file].1, hash, &ours)?;
+                            fetch(&mut here, file as u32, offset, &mut ours)?;
                             read = true;
                         }
-                        theirs.resize(len as usize, 0);
-                        there.read(first_file, first_offset, &mut theirs)?;
-                        plan.check(&inputs[first_file as usize].1, hash, &theirs)?;
-                        if ours == theirs {
+                        let earlier = if let Some(bytes) = saved.get(&first) {
+                            bytes
+                        } else {
+                            fetch(&mut there, first_file, first_offset, &mut theirs)?;
+                            &theirs
+                        };
+                        if &ours == earlier {
                             break unit;
                         }
                     }
@@ -354,7 +391,7 @@ mod tests {
         let path = dir.path().join("file");
         std::fs::write(&path, b"same bytes").unwrap();
         let inputs = [(0, path.clone(), Form::Raw), (1, path.clone(), Form::Raw)];
-        let plan = Plan::make(&inputs, Chunking::default(), 1).unwrap();
+        let plan = Plan::make(&inputs, Chunking::default(), 1, 0).unwrap();
         let chunk = plan.chunks[0];
         plan.check_chunk(&path, &chunk, b"same bytes").unwrap();
         let error = plan.check_chunk(&path, &chunk, b"other data").unwrap_err();
