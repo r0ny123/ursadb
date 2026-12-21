@@ -22,7 +22,7 @@ This page records why the C++ index server of ursadb 1.x was removed and what th
 | Requests | text commands over ZMQ; each copied the daemon's state | a function call in the caller's process |
 | Results | an iterator kept in the daemon, drained with `pop` | candidate ids returned to the caller |
 | Offset table | 128 MiB per index type, 49% of a 7.26 GiB database | a sparse directory, sized by the grams present |
-| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | bounded by `--run-mib`; writes about 2.8 times its input on an 800-file build (estimate) |
+| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | gram buffers sized by `--run-mib`; writes about 2.8 times its input on an 800-file build (estimate) |
 
 The 1.x numbers were measured on the removed daemon over 56,355 benign files; see [Performance](performance.md).
 

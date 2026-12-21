@@ -603,7 +603,7 @@ def internals_pairs():
 
 def segment_layout():
     sections = [
-        Node(150, 70, "Header", "232 bytes, CRC32C per section", "data", w=260),
+        Node(150, 70, "Header", "232 bytes for 8 sections, CRCs", "data", w=260),
         Node(150, 160, "Posting lists", "g4, w4, g3, in gram order", "data", w=260),
         Node(150, 250, "Directories", "one per gram kind", "data", w=260),
         Node(150, 340, "File ids and sizes", "catalog id, sha256, size", "data", w=260),
@@ -621,7 +621,7 @@ def segment_layout():
     picture(
         "segment-layout",
         "Segment layout and a gram lookup",
-        "A segment is one file: a 232-byte header with a CRC32C for every "
+        "A segment is one file: a header (232 bytes for the usual 8 sections) with a CRC32C for every "
         "section, the posting lists of g4, w4 and g3 grams in gram order, a "
         "directory per gram kind, the file ids with their sha256 and sizes, "
         "and optional slice and unit sections. A lookup goes from the "

@@ -124,6 +124,8 @@ Same parameters and return shape as `select`, except that `ids` is a `bytes` obj
 
 Same `segments`, `ir` and `deadline_ms` parameters. Returns `(count, complete)`. It does not read catalog ids, and requires that each catalog id occurs in at most one of the segments.
 
+<a id="exceptions"></a>
+
 ### GIL and errors
 
 `select`, `select_ids` and `select_count` release the GIL while they open paths and run the query. `verify()` and `verify_checksums()` release it while they read. `open()` does not. Other Python threads keep running during the released stretches.

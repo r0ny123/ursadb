@@ -21,6 +21,8 @@ flowchart LR
     sbin["sbin.seg<br/>136 files, ids 0..135"] -->|"ids + 708"| all
 ```
 
+*Notice that each input's ids move up by the file counts of the inputs before it.*
+
 What you get:
 
 - The files keep their order: those of the first input first, then those of the second, and so on.

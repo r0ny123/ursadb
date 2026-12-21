@@ -47,6 +47,13 @@ The C++ daemon of ursadb 1.x, its command language and its `db.ursa` databases
 are gone. `ursadb` cannot read 1.x indexes; build new segments from the
 original files.
 
+## What is in this repository
+
+- `crates/ursadb`: the `ursadb` command-line tool.
+- `crates/ursadb-core`: the Rust library: the segment format, the builders and the query engine.
+- `crates/ursadb-py`: the Python binding, which opens segments and runs queries.
+- `Dockerfile`: an image with only the `ursadb` binary.
+
 ## Related
 
 - [Architecture overview](concepts/architecture.md)

@@ -34,9 +34,11 @@ flowchart LR
     C1["chunk 1"] --- S12["seam 1|2"] --- C2["chunk 2"] --- S23["seam 2|3"] --- C3["chunk 3"]
 ```
 
+*Notice that a seam sits between each pair of chunks, so a string cut in two is still indexed whole.*
+
 In a chunked segment, the g4 and w4 lists hold unit ids instead of file ids, and a units section maps each unit to the files it is in. The g3 lists still hold file ids: a 3-byte string says little on its own, and listing units for every one would cost more than everything else.
 
-Outside `near`, a query takes each g4 or w4 list to the files of its units before combining anything, so every node means what it means on a plain segment. Inside a `near` whose span is at most the window, the node is evaluated on units: its literals must be found in the same unit. Any `span` bytes of a file lie in one unit, so a file where the literals really are that close is always found. [Query engine](../internals/query-engine.md) explains why the two paths give the same candidates outside `near`.
+Outside `near`, a query takes each g4 or w4 list to the files of its units before combining anything, so every node means what it means on a plain segment. A unit list much longer than the files still in hand is left out instead; that can only add candidates, never drop a true match. Inside a `near` whose span is at most the window, the node is evaluated on units: its literals must be found in the same unit. Any `span` bytes of a file lie in one unit, so a file where the literals really are that close is always found. [Query engine](../internals/query-engine.md) explains when a unit list is left out.
 
 ## Ask for strings near each other
 

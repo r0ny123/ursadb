@@ -39,13 +39,15 @@ Each node yields a set of candidate files, and its parent combines them. This qu
 ```
 
 ```mermaid
-flowchart TD
+flowchart TB
     and["and: intersect"] --> lit1["lit GNU coreutils:<br/>intersect the lists of its grams"]
     and --> or["or: union"]
     and --> size["filesize_lt 1000000:<br/>size column"]
     or --> lit2["lit zstd"]
     or --> lit3["lit lzma"]
 ```
+
+*Notice that each node combines the candidate sets of its children: `and` intersects, `or` unions.*
 
 `min K of` keeps the files found in at least `K` of its children.
 

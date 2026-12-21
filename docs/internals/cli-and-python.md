@@ -1,17 +1,17 @@
 # CLI and Python binding
 
-The command line tool and the Python binding are two front ends over the same query engine and segment writer. This page lists every command with its flags and defaults, then the Python API and the errors each front end reports.
+The command line tool and the Python binding are two front ends over the same engine. The command builds, compacts, copies, checks and queries segments; the Python binding only opens, verifies and queries them. This page lists every command with its flags and defaults, then the Python API and the errors each front end reports.
 
 !!! info "In short"
     - Nine subcommands cover build, compact, fast copy, info, verify, dump postings, select, dump rules and bench.
     - Python exposes `open`, `select`, `select_ids`, `select_count` and a `Segment` with `verify` and `verify_checksums`, on Python 3.10 or newer.
-    - The binding releases the GIL while it queries, verifies, and opens paths passed to a select call; `open()` itself holds it. Its errors are `OSError` and `ValueError`.
+    - The binding releases the GIL while it queries, verifies, and opens paths passed to a select call; `open()` itself holds it. Engine errors become `OSError` or `ValueError`; a wrong argument type is a `TypeError`.
 
 ## What it does and where it sits
 
 The two front ends are the surface of [Architecture](../concepts/architecture.md): they call the same engine described in [Query engine](query-engine.md). Command syntax is normative in [CLI reference](../reference/cli.md).
 
-![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: the build, compact and select steps, which are the commands and Python calls](../img/where-cli-and-python.svg)
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: the build, compact and select steps; build and compact are commands only, select is a command and a Python call](../img/where-cli-and-python.svg)
 
 *Notice the thick border: that is the part this page covers.*
 
@@ -42,7 +42,7 @@ Every subcommand follows the same conventions: success exits 0, an error prints 
 | `dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--deadline-ms` none per rule, `--fast-dir DIR` | JSON Lines of `{"ids": [...], "rule": ANY}` |
 | `bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--warmup N` 1, `--iters N` 10, `--deadline-ms` none, `--fast-dir DIR` | one line with `rules`, `iters`, `samples`, p50, p95, p99, max in ms and `incomplete` |
 
-`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The Python module is also named `ursadb` and needs Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment and checks its header; it holds the GIL. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` decodes the whole file and `Segment.verify_checksums` checks CRC32C only. A file that cannot be opened or read raises `OSError`. A damaged or unknown segment and a bad query raise `ValueError`.
+`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The Python module is also named `ursadb` and needs Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment and checks its header; it holds the GIL. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` decodes the whole file and `Segment.verify_checksums` checks CRC32C only. A file that cannot be opened or read raises `OSError`. A damaged or unknown segment and a bad query raise `ValueError`. An argument of the wrong type, such as a segment list item that is neither a `Segment` nor a path, raises `TypeError`.
 
 ```mermaid
 sequenceDiagram
@@ -52,12 +52,12 @@ sequenceDiagram
     participant S as Mapped segment
     P->>B: open(path, fast_dir=...)
     B->>S: Map and check header
-    P->>B: select(ir, deadline_ms=...)
+    P->>B: select_ids([segment], ir, deadline_ms=...)
     B->>E: Plan and run with GIL released
     E->>S: Read directory and postings
     S-->>E: Candidate ids
     E-->>B: ids and complete flag
-    B-->>P: Rows or packed ids
+    B-->>P: packed ids and complete flag
 ```
 
 *Notice that a query leaves nothing behind in the binding; the GIL is released for the engine call.*
@@ -72,7 +72,7 @@ Flags and defaults are in the command table above; the normative list is [CLI re
 
 ## Design decisions and trade-offs
 
-CLI output is tab-separated text except `dump-rules`, which is JSON Lines, so commands compose with shell tools. One error shape, `ursadb: MESSAGE` on standard error with status 1, keeps scripting simple. Python keeps the same engine but maps failures to `OSError` and `ValueError` so callers can handle them without parsing text. `select_ids` returns packed bytes to keep memory low; `select_count` drops the ids entirely when only a count is needed.
+CLI output is tab-separated text except `dump-rules`, which is JSON Lines, so commands compose with shell tools. One error shape, `ursadb: MESSAGE` on standard error with status 1, keeps scripting simple. Python keeps the same engine but maps engine failures to `OSError` and `ValueError` so callers can handle them without parsing text. `select_ids` returns packed bytes to keep memory low; `select_count` drops the ids entirely when only a count is needed.
 
 ## Edge cases and failure modes
 

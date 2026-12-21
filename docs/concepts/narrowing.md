@@ -2,6 +2,9 @@
 
 This page explains how a query over a segment turns into a list of candidate files, why that list never leaves out a match, and what happens when the index has nothing useful to say.
 
+<a id="the-problem"></a>
+<a id="grams-and-posting-lists"></a>
+
 ## Why candidates are a superset
 
 A YARA scan reads every byte of every file it is given, so its cost grows with the whole collection. Many rules contain literals that a file must hold to match. A segment records, for each 4-byte sequence (a g4 gram), the list of files that contain it: its posting list. It does the same for 3-byte sequences (g3) and 4-character UTF-16LE strings (w4). To find files that may contain a literal, the query looks up the posting list of each gram and intersects them.
@@ -17,11 +20,13 @@ flowchart LR
     D -->|no| C["candidate catalog ids"]
     D -->|yes| F["complete false, discard the result"]
     N -->|no gram or size| A["widen to all files"]
-    A --> C
+    A --> D
     C --> Y["YARA scan outside ursadb"]
 ```
 
 *Notice that both paths end at candidate ids; only the deadline branch produces a result you must throw away.*
+
+<a id="conditions"></a>
 
 ## What the index can and cannot narrow
 
@@ -36,6 +41,8 @@ A gram that occurs in no file has no posting list. A literal that needs such a g
 ## Filesize and size nodes
 
 Every file has a u64 size stored in the segment. `filesize_lt` and `filesize_le` test one limit; `size` takes a list of `[LO, HI]` ranges. These conditions read the size column directly, so they narrow exactly and never need a gram. See [Query IR](../reference/query.md) for the node syntax and [Query engine](../internals/query-engine.md) for how nodes are evaluated.
+
+<a id="proximity"></a>
 
 ## Near queries and chunked segments
 

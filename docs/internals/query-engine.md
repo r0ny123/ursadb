@@ -19,11 +19,11 @@ The query engine reads the segment format written by the builder; together they 
 
 ![Two panels with the same layout. Before: a query went over ZMQ to the daemon, which copied its state, planned per dataset, looked grams up in offset tables and kept the results in an iterator. Now: the query is parsed once in the caller, each segment compiles a plan from its capabilities, directory lookups read the posting lists, and the candidate ids are returned to the caller](../img/query-before-after.svg)
 
-*Notice that nothing is copied per request and nothing is kept after it: the ids go straight back to the caller.*
+*Notice that the daemon's per-request state copy and its iterator are gone: the ids go straight back to the caller.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
-| Per request | a copy of the daemon's state, 45.6% of request time | nothing to copy; the query runs in the caller |
+| Per request | a copy of the daemon's state, 45.6% of request time | no state snapshot; the query runs in the caller |
 | Planning | once per dataset, up to 48% of slow-query time on 7 datasets | the query is parsed once; a small plan is compiled per segment from its capabilities |
 | Results | an iterator kept in the daemon, drained with `pop` | ids returned to the caller |
 
@@ -40,22 +40,24 @@ The path:
 1. Parse the IR. Nodes are `"all"`, `{"lit": HEX}`, `{"filesize_lt": N}`, `{"filesize_le": N}`, `{"size": [[LO, HI], ...]}`, `{"and": [...]}`, `{"or": [...]}`, `{"min": K, "of": [...]}` and `{"near": NODE, "span": N}`. `near` accepts only lit, and and or children. Unknown nodes are errors, truncated to 200 characters.
 2. Build a gram plan. A literal of 4 bytes or more becomes an AND of exact g4 grams plus w4 windows; 3 bytes use g3; sizes use the size column. With no usable gram the node is `all`, and a deadline that expires returns `complete=false`.
 3. Resolve directory entries first, walking the three levels of 10 + 10 + 12 bits, then read posting tags. In an AND, a missing gram gives an empty result without reading any tags.
-4. Sort AND lists by count and decode shortest first. When one list is more than 16 times shorter than the other, intersect in place with binary searches. On a plain segment, a candidate set of up to 32 ids probes an Elias-Fano list directly instead of decoding it. On a chunked segment, a g4 or w4 list holds unit ids; outside `near` each list is mapped to its files before it is combined, so the result is the same as on a plain segment. OR unions lists, `min K of` keeps ids seen in at least K children, and `near` narrows only on chunked segments when the span and longest literal fit the 256-byte window.
-5. Skip a unit list when there are more units than 64 times the remaining candidates, since mapping it would cost more than it could remove.
+4. Sort AND lists by count and decode shortest first. When one list is more than 16 times shorter than the other, intersect in place with binary searches. On a plain segment, a candidate set of up to 32 ids probes a whole Elias-Fano list directly instead of decoding it; a varint list or a partial range is decoded. On a chunked segment, a g4 or w4 list holds unit ids; outside `near` each list is normally mapped to its files before it is combined. OR unions lists, `min K of` keeps ids seen in at least K children, and `near` narrows only on chunked segments when the span and longest literal fit the 256-byte window.
+5. Skip a unit list when its unit count divided by 64, rounded down, is more than the number of files still in hand, since mapping it would cost more than it could remove. Leaving a list out only keeps more files, so a chunked segment can return extra candidates where a plain one would not, but never fewer true matches.
 6. Check the deadline every 4,096 ids. With more than one segment and cold reads, evaluate up to 4 overlap groups in parallel. Catalog ids are mapped and prefetched in batches of 4,096.
-7. Return ids through `select`, `select_ids` (packed little-endian u64 bytes) or `select_count`, which never maps catalog ids.
+7. Return ids through `select`, `select_ids` (packed little-endian u64 bytes) or `select_count`, which counts the local ids and never maps them to catalog ids.
 
 ```mermaid
 flowchart TB
     A[IR JSON] --> B[Plan gram keys and size checks]
     B --> C[Resolve directory entries]
     C --> D[Sort AND lists by count]
-    D --> E{Short candidate set?}
-    E -->|yes| F[Probe Elias-Fano up to 32 ids]
+    D --> E{"Plain segment, whole Elias-Fano list, 32 ids or fewer?"}
+    E -->|yes| F[Probe the list]
     E -->|no| G[Decode lists and intersect]
-    F --> H[Map to catalog ids]
-    G --> H
-    H --> I[select / select_ids / select_count]
+    F --> K{Count only?}
+    G --> K
+    K -->|yes| J[select_count]
+    K -->|no| H[Map to catalog ids]
+    H --> I[select / select_ids]
 ```
 
 *Notice that the probe branch avoids decoding a long list when the current candidate set is small.*

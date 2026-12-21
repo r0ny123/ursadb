@@ -4,6 +4,11 @@ This tutorial builds a segment over the programs in `/usr/bin`, checks it, and r
 
 The output below comes from a Linux machine with 708 files in `/usr/bin`. Your counts and sizes will differ.
 
+!!! info "In short"
+    - Write a manifest of catalog ids and paths, then run `ursadb build` on it.
+    - `ursadb select` takes a JSON query and prints the catalog ids of candidate files.
+    - Candidates may include a few files without the string, never fewer than the files with it. A YARA scan removes the extras.
+
 ## 1. List the files
 
 `ursadb build` reads a manifest: one line per file, a catalog id, a tab, and the path. The catalog id is your number for the file. Queries return catalog ids, so pick ids you can map back to files.
@@ -151,6 +156,8 @@ echo '{"and": [{"lit": "474e5520636f72657574696c73"}, {"filesize_lt": 100000}]}'
 ```text
 94
 ```
+
+<a id="next"></a>
 
 ## Related
 

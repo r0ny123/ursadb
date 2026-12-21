@@ -2,6 +2,11 @@
 
 This page lists every `ursadb` subcommand, its arguments and options, and what it prints.
 
+!!! info "In short"
+    - `build` and `compact` write segments; `fast-copy` writes a fast copy; `info`, `verify` and `dump-postings` inspect one.
+    - `select`, `dump-rules` and `bench` run queries. `select` prints whether the query finished, then the candidate catalog ids.
+    - Exit status is 0 on success and 1 on any error, with the message on standard error.
+
 ```text
 ursadb build SEGMENT MANIFEST [OPTION...]
 ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]

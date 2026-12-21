@@ -21,6 +21,8 @@ This makes a manifest of a directory tree, numbering from 1. `-readable` leaves 
 find /srv/samples -type f -readable | sort | awk '{ printf "%d\t%s\n", NR, $0 }' > files.tsv
 ```
 
+<a id="compressed-samples"></a>
+
 ### Samples stored as zstd frames
 
 Mark an id with `:zstd` when the sample is kept as zstd. ursadb then indexes the bytes the frames decompress to, not the compressed bytes:
@@ -60,7 +62,7 @@ A build reads each file while it runs. Do not change the files until it ends. Th
 What one run of the command does, including a rerun after an interruption:
 
 ```mermaid
-flowchart TD
+flowchart TB
     start["ursadb build SEGMENT MANIFEST"] --> exists{"SEGMENT exists?"}
     exists -->|"yes, no unfinished work"| check
     exists -->|"no, or unfinished work left"| scratch["open s2-build-NAME"]
@@ -75,6 +77,8 @@ flowchart TD
     publish --> tidy["remove s2-build-NAME, print stats"]
     killed["killed at any step"] -.->|"run the same command"| start
 ```
+
+*Notice that every path ends by running the same command again: a rerun picks up where the scratch directory left off.*
 
 ## Resume an interrupted build
 

@@ -46,6 +46,8 @@ flowchart LR
     S --> V["checksums checked, hard link published"]
 ```
 
+*Notice that only the merge loop repeats; the final merge writes the segment once, in gram order.*
+
 Workers take files in id order, read them 4 MiB at a time, and buffer (gram, file) pairs. When a buffer reaches `--run-mib`, the worker sorts it and writes it to the scratch directory as a run. Each run covers a contiguous range of file ids, so the list of a gram over several runs is their lists put end to end.
 
 While there are more runs than `--fan-in`, the cheapest group of neighbouring runs is merged into one. In the final merge, each worker merges and encodes whole partitions (the 4096 slices of each kind's key space), and one thread appends them to the segment in gram order. As the final merge passes a partition, it frees the space that partition took in the runs.
