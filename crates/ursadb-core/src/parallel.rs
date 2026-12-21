@@ -1536,7 +1536,7 @@ pub fn build(
             Some(chunking) => match Plan::load(&plan_path, inputs.len(), *chunking)? {
                 Some(plan) => Some(plan),
                 None => {
-                    let plan = Plan::make(inputs, *chunking, options.workers)?;
+                    let plan = Plan::make(inputs, *chunking, options.workers, options.run_bytes)?;
                     // Units and files share the ids of the runs.
                     if plan.units().checked_add(inputs.len() as u32).is_none() {
                         return Err(Error::Invalid("too many units for one segment"));
@@ -1622,6 +1622,41 @@ mod tests {
         }
         builder.finish(&path).unwrap();
         fs::read(path).unwrap()
+    }
+
+    thread_local! {
+        pub(super) static STORED_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Comparing chunks in other files and in reverse order takes one pass per sample.
+    #[test]
+    fn stored_comparisons_read_each_sample_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunking = Chunking::new(8, 8, 8, 8).unwrap();
+        let files = [
+            b"aaaaaaaaBBBBBBBB".to_vec(),
+            b"ccccccccDDDDDDDD".to_vec(),
+            b"BBBBBBBBDDDDDDDDaaaaaaaacccccccc".to_vec(),
+        ];
+        let mut inputs = write_inputs(dir.path(), &files);
+        for ((_, path, form), data) in inputs.iter_mut().zip(&files) {
+            let mut encoder = zstd::Encoder::new(File::create(path).unwrap(), 1).unwrap();
+            encoder.include_checksum(true).unwrap();
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap();
+            *form = Form::Zstd;
+        }
+        let expected = reference(dir.path(), &files, chunking);
+        // With room for only the first file, the second is opened twice.
+        for (run_bytes, opens) in [(32, 3), (16, 4)] {
+            let path = dir.path().join(format!("segment-{run_bytes}"));
+            let options =
+                BuildOptions { chunking: Some(chunking), run_bytes, ..Default::default() };
+            STORED_OPENS.set(0);
+            build(&path, dir.path(), &inputs, &options).unwrap();
+            assert!(fs::read(&path).unwrap() == expected);
+            assert_eq!(STORED_OPENS.get(), opens);
+        }
     }
 
     /// Chunks whose hashes are equal are the same unit only if their bytes are.
