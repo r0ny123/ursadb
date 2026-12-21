@@ -89,9 +89,9 @@ The first line is the build CI runs, with the Zensical version pinned in
 `uv.lock`.
 
 The render check builds the site with that same pinned version, starts a
-local server over it and fails on a Mermaid syntax error, fewer drawn
-diagrams than Mermaid blocks in a page, a broken image, a console error, a
-missing alt text or a redirect that lands nowhere. Pages with diagrams are
+local server over it and fails on a Mermaid syntax error, a page whose built
+or drawn diagrams differ from the Mermaid fences in its Markdown, a broken
+image, a console error, a missing alt text or a redirect that lands nowhere. Pages with diagrams are
 opened twice: once directly and once by an in-site click, because the theme
 swaps pages without a full load. Fix the cause and run it again until it is
 clean.

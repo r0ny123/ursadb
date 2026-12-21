@@ -49,7 +49,7 @@ These figures come from indexing the 708 files (661 MB) of `/usr/bin` on one Lin
 | Peak scratch disk, segment included | 1.30 x segment | 1.17 x segment |
 | `ursadb verify` time, warm cache | 5.4 s | 7.5 s |
 
-The gram buffers during a build take about `workers x run-mib x 2`, plus one 4 MiB read buffer per worker. `--run-mib` is a spill threshold checked after each 4 MiB read, not a hard cap. The manifest, about 40 bytes per input file in the scratch table plus its paths, is also held in memory, so a very large manifest adds to that. A merge holds one 128 KiB frame per run it reads and the longest posting list, 4 bytes per file. `ursadb compact` needs about 128 MiB per worker. The reference builder (`--reference`) keeps about 8 bytes per (gram, file) pair in memory and suits only small inputs.
+The gram buffers during a build take about `workers x run-mib x 2`, plus one 4 MiB read buffer per worker. `--run-mib` is a spill threshold checked after each 4 MiB read (after each chunk in a chunked build), not a hard cap. The manifest, about 40 bytes per input file in the scratch table plus its paths, is also held in memory, so a very large manifest adds to that. A merge holds one 128 KiB frame per run it reads and the longest posting list, 4 bytes per file. `ursadb compact` needs about 128 MiB per worker. The reference builder (`--reference`) keeps about 8 bytes per (gram, file) pair in memory and suits only small inputs.
 
 A query maps the segments and reads only the directory pages and posting lists it needs. `ursadb.select(..., with_bytes=True)` reports how many bytes that was.
 

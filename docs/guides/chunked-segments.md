@@ -34,7 +34,7 @@ flowchart LR
     C1["chunk 1"] --- S12["seam 1|2"] --- C2["chunk 2"] --- S23["seam 2|3"] --- C3["chunk 3"]
 ```
 
-*Notice that a seam sits between each pair of chunks, so a string cut in two is still indexed whole.*
+*Notice that a seam sits on each cut, so any string of up to 256 bytes that crosses a cut lies whole in one seam.*
 
 In a chunked segment, the g4 and w4 lists hold unit ids instead of file ids, and a units section maps each unit to the files it is in. The g3 lists still hold file ids: a 3-byte string says little on its own, and listing units for every one would cost more than everything else.
 

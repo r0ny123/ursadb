@@ -79,7 +79,7 @@ Full flag text is in [CLI reference](../reference/cli.md) and hard limits are in
 
 ## Design decisions and trade-offs
 
-Scratch must share the filesystem with the segment because publication uses a hard link. The gram buffers take about `workers x run-mib x 2` plus a 4 MiB read buffer per worker, so they grow with concurrency, not with the number of files. `--run-mib` is a spill threshold checked after each 4 MiB read, not a hard cap, and the manifest is also held in memory. A fan-in change breaks resume, and the reference builder trades resume and parallelism for a simple single threaded path. Chunked builds index each distinct content-defined chunk once. On `/usr/bin` that made the segment 1.9 times larger, in exchange for `near` queries within a 256-byte window (see [Limits](../reference/limits.md#costs-to-plan-for)).
+Scratch must share the filesystem with the segment because publication uses a hard link. The gram buffers take about `workers x run-mib x 2` plus a 4 MiB read buffer per worker, so they grow with concurrency, not with the number of files. `--run-mib` is a spill threshold checked after each 4 MiB read (after each chunk in a chunked build), not a hard cap, and the manifest is also held in memory. A fan-in change breaks resume, and the reference builder trades resume and parallelism for a simple single threaded path. Chunked builds index each distinct content-defined chunk once. On `/usr/bin` that made the segment 1.9 times larger, in exchange for `near` queries within a 256-byte window (see [Limits](../reference/limits.md#costs-to-plan-for)).
 
 ## Edge cases and failure modes
 

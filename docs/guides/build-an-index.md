@@ -78,7 +78,7 @@ flowchart TB
     killed["killed at any step"] -.->|"run the same command"| start
 ```
 
-*Notice that every path ends by running the same command again: a rerun picks up where the scratch directory left off.*
+*Notice that running the same command again after an interruption resumes from the saved work.*
 
 ## Resume an interrupted build
 
