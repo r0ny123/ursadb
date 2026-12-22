@@ -14,7 +14,9 @@ Inside a segment, files have dense local ids, `0` to `files - 1`. The posting li
 
 ## Layout
 
-![The segment file from top to bottom: header, g4 w4 g3 postings, g4 w4 g3 directories, file ids, sizes, optional slice and units sections, trailer; and a lookup that splits the gram key into 10, 10 and 12 bits to walk from the root node to a mid node to a block, which points at the posting list](../img/segment-layout.svg)
+![The sections of a segment from top to bottom: header, posting lists, directories, file ids and sizes, optional slice and units; and a lookup that goes from the directory's root node by the top 10 bits of the gram to a mid node by the next 10 bits and a block by the last 12, which points at the posting list](../img/segment-layout.svg)
+
+*Notice that a lookup reads three small directory pieces before it touches a posting list.*
 
 The header holds a section table with the offset, length and CRC32C of every section. Posting lists of each gram kind are stored together, in gram order, followed by a directory per kind.
 
@@ -44,6 +46,8 @@ flowchart LR
     S --> V["checksums checked, hard link published"]
 ```
 
+*Notice that only the merge loop repeats; the final merge writes the segment once, in gram order.*
+
 Workers take files in id order, read them 4 MiB at a time, and buffer (gram, file) pairs. When a buffer reaches `--run-mib`, the worker sorts it and writes it to the scratch directory as a run. Each run covers a contiguous range of file ids, so the list of a gram over several runs is their lists put end to end.
 
 While there are more runs than `--fan-in`, the cheapest group of neighbouring runs is merged into one. In the final merge, each worker merges and encodes whole partitions (the 4096 slices of each kind's key space), and one thread appends them to the segment in gram order. As the final merge passes a partition, it frees the space that partition took in the runs.
@@ -54,4 +58,10 @@ The parallel builder writes the same bytes as the in-memory reference builder, w
 
 ## How compaction works
 
-`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../how-to/compact-segments.md) says what the result guarantees.
+`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../guides/compact-segments.md) says what the result guarantees.
+
+## Related
+
+- [Segment format internals](../internals/segment-format.md)
+- [Segment file format reference](../reference/segment-format.md)
+- [Compact segments](../guides/compact-segments.md)
