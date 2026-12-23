@@ -1,10 +1,12 @@
 //! Streaming segment writer.
 
 use crate::codec::{put_list, Ef};
+use crate::grams::PACKED;
 use crate::{
     beside, entry_exists, header_len, Error, Kind, Result, Slice, UnitTable, BLOCK_BITS,
-    BLOCK_GRAMS, CAP_ALL, CAP_SIZE, CAP_SLICE, CAP_UNITS, MAGIC, PARTITION_BITS, SECTION_ENTRY_LEN,
-    SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
+    BLOCK_GRAMS, CAP_ALL, CAP_PACKED, CAP_SIZE, CAP_SLICE, CAP_UNITS, MAGIC, PARTITION_BITS,
+    SECTION_ENTRY_LEN, SECTION_FILE_IDS, SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT,
+    SECTION_UNITS, VERSION,
 };
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -551,7 +553,7 @@ impl SegmentWriter {
         1 + (self.caps & CAP_SIZE).count_ones() as usize
             + usize::from(self.slice.is_some())
             + usize::from(self.units.is_some())
-            + 2 * (self.caps & !CAP_SIZE).count_ones() as usize
+            + 2 * (self.caps & CAP_ALL & !CAP_SIZE).count_ones() as usize
     }
 
     /// Makes this a chunked segment of `units` units: the g4 and w4 lists
@@ -648,6 +650,9 @@ impl SegmentWriter {
             self.kind = Kind::ALL[self.kind as usize + 1];
         }
         self.last_gram = Some(gram);
+        if kind == Kind::W4 && gram == PACKED {
+            self.caps |= CAP_PACKED;
+        }
         Ok(())
     }
 
@@ -717,7 +722,7 @@ impl SegmentWriter {
         let spool = Sink::reopen(&spool_path, words.take()?)?;
         let [caps, files, kind, units, start, end, step, last_gram] = words.take()?;
         let limit = u64::from(u32::MAX);
-        if caps & !u64::from(CAP_ALL) != 0 || files > limit || units > limit + 1 {
+        if caps & !u64::from(CAP_ALL | CAP_PACKED) != 0 || files > limit || units > limit + 1 {
             return Err(Error::Invalid("checkpoint of another kind of segment"));
         }
         let slice = match end {

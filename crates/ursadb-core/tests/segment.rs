@@ -1,8 +1,9 @@
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use ursadb_core::{
-    Builder, Chunking, Error, FileEntry, Kind, Segment, SegmentWriter, CAP_ALL, CAP_G4, CAP_SIZE,
-    PARTITION_BITS, SECTION_NAMES,
+    grams, Builder, Chunking, Error, FileEntry, Kind, Segment, SegmentWriter, CAP_ALL, CAP_G4,
+    CAP_PACKED, CAP_SIZE, PARTITION_BITS, SECTION_NAMES,
 };
 
 /// The gram sets of one file, straight from the definitions: sorted, distinct.
@@ -14,11 +15,20 @@ fn model(data: &[u8]) -> [Vec<u32>; 3] {
         .map(|w| u32::from_be_bytes([w[0], w[2], w[4], w[6]]))
         .collect();
     let g3 = data.windows(3).map(|w| u32::from_be_bytes([0, w[0], w[1], w[2]])).collect();
-    [g4, w4, g3].map(|mut grams: Vec<u32>| {
+    let sorted = |mut grams: Vec<u32>| {
         grams.sort_unstable();
         grams.dedup();
         grams
-    })
+    };
+    let [mut g4, mut w4, g3] = [g4, w4, g3].map(sorted);
+    // A packed file: its id is under w4 key 0, and in one g4 list in eight.
+    let head = &data[..data.len().min(4 << 20)];
+    let distinct = head.windows(4).collect::<HashSet<_>>().len();
+    if head.len() >= 1 << 20 && distinct >= head.len() / 2 {
+        g4.retain(|gram| gram.wrapping_mul(0x9e37_79b9) < 1 << 29);
+        w4.insert(0, 0);
+    }
+    [g4, w4, g3]
 }
 
 fn build(files: &[Vec<u8>], caps: u32) -> (tempfile::TempDir, PathBuf) {
@@ -124,6 +134,15 @@ fn postings_equal_direct_enumeration() {
     let digest = Sha256::digest(std::fs::read(&path).unwrap());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(hex, "bbf9c82978de294942a1950491134a982b51063de81c4e2750b1b00e0548cadb");
+}
+
+#[test]
+fn packed_postings_equal_direct_enumeration() {
+    let any: Vec<u8> = (0..=255).collect();
+    let packed = Rng(0x9e37_79b9_7f4a_7c15).bytes(1 << 20, &any);
+    let files = vec![b"not packed".to_vec(), packed];
+    let (_dir, path) = build(&files, CAP_ALL);
+    assert_matches(&Segment::open(&path).unwrap(), &files);
 }
 
 /// How many pages of the file are in memory.
@@ -299,6 +318,20 @@ fn verify_refuses_a_block_that_points_at_another_list() {
     assert!(matches!(open(&bytes).unwrap().verify(), Err(Error::Corrupt(_))));
 }
 
+#[test]
+fn verify_refuses_packed_files_without_their_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    let mut writer = SegmentWriter::create(&path, CAP_ALL, None, 1).unwrap();
+    writer.push(Kind::W4, grams::PACKED, &[0]).unwrap();
+    writer.finish([FileEntry { catalog_id: 7, size: 1, sha256: [0; 32] }]).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    open(&bytes).unwrap().verify().unwrap();
+    bytes[12] &= !(CAP_PACKED as u8);
+    reseal(&mut bytes);
+    assert!(matches!(open(&bytes).unwrap().verify(), Err(Error::Corrupt(_))));
+}
+
 /// Random damage with all checksums recomputed: whatever still verifies must
 /// answer lookups exactly as the cursor walk does, and nothing may panic.
 #[test]
@@ -469,9 +502,9 @@ fn damaged_segments_are_refused() {
     assert!(matches!(open(&bytes), Err(Error::UnsupportedVersion(2))));
 
     let mut bytes = good.clone();
-    bytes[12] |= 0x80; // 0x40 is the unit-groups bit
+    bytes[13] |= 1; // the first bit without a meaning
     reseal(&mut bytes);
-    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x80))));
+    assert!(matches!(open(&bytes), Err(Error::UnknownCapabilities(0x100))));
 
     // Any header byte, including the reserved word and the checksum itself.
     let header_len = header_len(&good);

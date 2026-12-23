@@ -18,7 +18,8 @@
 //! (each 8-byte window that is 4 printable UTF-16LE characters, at any
 //! offset). A 3-byte literal needs its g3 gram; a shorter one matches every
 //! file. A gram kind or size column the segment lacks is skipped, which only
-//! widens the result.
+//! widens the result. Packed files are asked for the g4 grams they are
+//! listed under and for g3 grams (see [`crate::grams`]).
 //!
 //! A chunked segment lists the units a g4 or w4 gram is in, not the files
 //! (see [`crate::units`]). Outside `near`, every gram is taken to the files
@@ -32,10 +33,10 @@
 //! segment that is not chunked.
 
 use crate::codec::{PostingCursor, PostingRange};
-use crate::grams::wide4;
+use crate::grams::{is_sampled, wide4, PACKED};
 use crate::reader::{self, Touched};
 use crate::units::group_ends;
-use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_SIZE, CAP_W4};
+use crate::{Error, Kind, Postings, Result, Segment, CAP_G3, CAP_G4, CAP_PACKED, CAP_SIZE, CAP_W4};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -340,7 +341,15 @@ fn select_segment(
         return Ok(());
     }
     let window = segment.units().map(|units| u64::from(units.chunking.window));
-    let plan = compile(query, segment.capabilities(), window);
+    let caps = segment.capabilities() & !OF_PACKED;
+    let mut plan = compile(query, caps, window);
+    if caps & CAP_PACKED != 0 {
+        let of_packed = compile(query, caps | OF_PACKED, window);
+        if of_packed != plan {
+            let packed = Plan::Grams(vec![(Kind::W4, PACKED)]);
+            plan = compile_or([plan, compile_and([packed, of_packed])]);
+        }
+    }
     let mut scratch = Scratch::default();
     let Matches { ids: out, count, touched, .. } = found;
     let mut select = |group, touched: &mut Touched| {
@@ -420,7 +429,7 @@ impl View<'_> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Plan {
     All,
     Empty,
@@ -437,13 +446,19 @@ enum Plan {
     Near(Box<Plan>),
 }
 
+/// Set in the capabilities a plan is compiled for if it is for the packed
+/// files only. No segment has this one.
+const OF_PACKED: u32 = 1 << 31;
+
 fn literal_grams(lit: &[u8], caps: u32) -> Vec<(Kind, u32)> {
     let mut grams = Vec::new();
-    if lit.len() == 3 && caps & CAP_G3 != 0 {
-        grams.push((Kind::G3, u32::from_be_bytes([0, lit[0], lit[1], lit[2]])));
-    }
     if caps & CAP_G4 != 0 {
-        grams.extend(lit.windows(4).map(|w| (Kind::G4, u32::from_be_bytes(w.try_into().unwrap()))));
+        let g4 = lit.windows(4).map(|w| u32::from_be_bytes(w.try_into().unwrap()));
+        let g4 = g4.filter(|&gram| caps & OF_PACKED == 0 || is_sampled(gram));
+        grams.extend(g4.map(|gram| (Kind::G4, gram)));
+    }
+    if caps & CAP_G3 != 0 && (lit.len() == 3 || caps & OF_PACKED != 0) {
+        grams.extend(lit.windows(3).map(|w| (Kind::G3, u32::from_be_bytes([0, w[0], w[1], w[2]]))));
     }
     if caps & CAP_W4 != 0 {
         grams.extend(

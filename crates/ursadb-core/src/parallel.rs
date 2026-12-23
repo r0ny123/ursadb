@@ -48,7 +48,7 @@ use crate::run::{self, key, key_of, RunReader, RunWriter, Unpacker};
 use crate::writer::Partition;
 use crate::{
     beside, entry_exists, grams, Chunking, Error, FileEntry, Form, Kind, Result, Segment,
-    SegmentWriter, Slice, CAP_ALL, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
+    SegmentWriter, Slice, CAP_ALL, CAP_SIZE, PARTITIONS, PARTITION_BITS, SECTION_SIZES,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -112,7 +112,7 @@ const CHECKPOINT_BYTES: u64 = 16 << 20;
 /// A file table row: size, then sha256.
 const ENTRY_LEN: usize = 40;
 /// Files are scanned this many bytes at a time.
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = grams::HEAD;
 // A g4 or w4 pair stores the 20 gram bits below the partition and a 12-bit relative id.
 const RUN_FILE_LIMIT: u32 = 1 << PARTITION_BITS;
 
@@ -273,7 +273,7 @@ impl Scratch {
         sync_dir(dir.parent().unwrap())?;
         let lock = lock_dir(dir)?;
         let path = dir.join("manifest");
-        let header = format!("s2-build 4 {fingerprint}\n");
+        let header = format!("s2-build 5 {fingerprint}\n");
         if !path.try_exists()? {
             // Everything else in the directory is deleted below and at the
             // end, so it must be ours: new, or left before the manifest was.
@@ -431,6 +431,8 @@ struct Worker<'a> {
     /// The kinds of gram to buffer per file.
     caps: u32,
     options: &'a BuildOptions,
+    /// Whether packed files get only some of their g4 grams.
+    samples: bool,
     table: &'a File,
     plan: Option<&'a Plan>,
     shared: &'a Mutex<Shared<'a>>,
@@ -500,6 +502,7 @@ impl Worker<'_> {
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut data = std::mem::take(&mut self.data);
         data.clear();
+        let mut packed = None;
         loop {
             // Keep the last 7 bytes, so that grams across the cut are seen.
             // The grams within them come up twice, as does every gram that
@@ -520,6 +523,9 @@ impl Worker<'_> {
                 unchecked.drain(..at);
             }
             self.collect_pairs(id, &data);
+            if self.samples {
+                self.sample_g4(id, &mut packed, read);
+            }
             self.input += read as u64;
             let last = read < CHUNK;
             if last {
@@ -716,6 +722,39 @@ impl Worker<'_> {
         }
     }
 
+    /// Keeps only the sampled of the g4 grams just collected if the file is
+    /// packed, which its first chunk decides.
+    fn sample_g4(&mut self, id: u32, packed: &mut Option<bool>, read: usize) {
+        let lens = &self.lens[Kind::G4 as usize];
+        let buckets = &mut self.pairs[Kind::G4 as usize];
+        let new = buckets.iter().zip(lens).map(|(bucket, len)| bucket.len() - len).sum();
+        let first = packed.is_none();
+        if !*packed.get_or_insert_with(|| grams::is_packed(read, || new)) {
+            return;
+        }
+        let mut kept = 0;
+        for (partition, (bucket, &from)) in (0..).zip(buckets.iter_mut().zip(lens)) {
+            let mut end = from;
+            for at in from..bucket.len() {
+                let pair = bucket[at];
+                if grams::is_sampled(
+                    partition << (u32::BITS - PARTITION_BITS) | pair >> PARTITION_BITS,
+                ) {
+                    bucket[end] = pair;
+                    end += 1;
+                }
+            }
+            bucket.truncate(end);
+            kept += end - from;
+        }
+        self.buffered -= std::mem::size_of::<u32>() * (new - kept);
+        if first {
+            let pair = pair(Kind::W4, grams::PACKED, id - self.first);
+            self.pairs[Kind::W4 as usize][Kind::W4.partition(grams::PACKED) as usize].push(pair);
+            self.buffered += std::mem::size_of::<u32>();
+        }
+    }
+
     /// Writes the buffered pairs as a run that completes the files `first..end`.
     fn spill(&mut self) -> Result<()> {
         if self.first == self.end && self.buffered == 0 {
@@ -839,6 +878,9 @@ fn shingle(
                 unit_wanted,
                 caps,
                 options,
+                samples: plan.is_none()
+                    && options.slice.is_none()
+                    && options.caps | CAP_SIZE == CAP_ALL,
                 table,
                 plan,
                 shared,

@@ -26,6 +26,7 @@ fn corpus() -> Vec<Vec<u8>> {
         files.push(bytes(3000, b"abcd"));
         files.push(bytes(200, b"wide text").iter().flat_map(|&c| [c, 0]).collect());
     }
+    files.push(bytes(1 << 20, &any)); // packed
     files
 }
 
@@ -71,7 +72,7 @@ fn compaction_equals_one_build() {
         fs::write(scratch.join("notes"), "keep me").unwrap();
 
         // Uneven segments, one without files, one alone, and many small ones.
-        for counts in [&[25, 0, 1, 35][..], &[61], &[1; 61]] {
+        for counts in [&[25, 0, 1, 36][..], &[62], &[1; 62]] {
             let paths = parts(dir.path(), slice, &files, counts);
             let before: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
             let output = dir.path().join("output");
@@ -99,14 +100,14 @@ fn compaction_equals_one_build() {
 fn files_follow_the_order_of_the_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let files = corpus();
-    let paths = parts(dir.path(), None, &files, &[40, 21]);
+    let paths = parts(dir.path(), None, &files, &[40, 22]);
     let output = dir.path().join("output");
     compact(&output, dir.path(), &open(&[paths[1].clone(), paths[0].clone()])).unwrap();
     let swapped = Segment::open(&output).unwrap();
     swapped.verify().unwrap();
-    assert_eq!(swapped.file_count(), 61);
-    assert_eq!((swapped.file_id(0).unwrap().0, swapped.file_id(21).unwrap().0), (40, 0));
-    assert_eq!(swapped.size(21 + 1).unwrap(), files[1].len() as u64);
+    assert_eq!(swapped.file_count(), 62);
+    assert_eq!((swapped.file_id(0).unwrap().0, swapped.file_id(22).unwrap().0), (40, 0));
+    assert_eq!(swapped.size(22 + 1).unwrap(), files[1].len() as u64);
 }
 
 #[test]
@@ -155,7 +156,7 @@ fn interrupted_compaction_starts_over() {
     let whole = dir.path().join("whole");
     segment(&whole, CAP_ALL, None, 0, &files);
     let whole = fs::read(whole).unwrap();
-    let paths = parts(dir.path(), None, &files, &[30, 31]);
+    let paths = parts(dir.path(), None, &files, &[30, 32]);
     let inputs = open(&paths);
     let output = dir.path().join("output");
     let own = dir.path().join("s2-compact-output");
@@ -251,7 +252,7 @@ fn foreign_or_busy_scratch_directory_is_refused() {
 fn spilled_partitions_equal_the_serial_merge() {
     let dir = tempfile::tempdir().unwrap();
     let files = corpus();
-    let paths = parts(dir.path(), None, &files, &[25, 0, 1, 35]);
+    let paths = parts(dir.path(), None, &files, &[25, 0, 1, 36]);
     let inputs = open(&paths);
     let scratch = dir.path().join("scratch");
     fs::create_dir(&scratch).unwrap();
@@ -275,7 +276,7 @@ fn spilled_partitions_equal_the_serial_merge() {
 #[test]
 fn spill_files_are_cleaned_up() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = parts(dir.path(), None, &corpus(), &[30, 31]);
+    let paths = parts(dir.path(), None, &corpus(), &[30, 32]);
     let scratch = dir.path().join("scratch");
     fs::create_dir(&scratch).unwrap();
     let output = dir.path().join("output");

@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use ursadb_core::{
@@ -212,6 +212,67 @@ fn literal_grams_follow_segment_capabilities() {
     // Without the size column, size bounds widen.
     let (_d, seg) = open(&files, CAP_ALL & !CAP_SIZE);
     assert_eq!(ids(&[&seg], r#"{"filesize_lt":1}"#), [10, 20, 30]);
+}
+
+/// A packed file is listed under one g4 gram in eight, and must be found by
+/// those and its g3 and w4 grams.
+#[test]
+fn a_packed_file_is_asked_for_the_grams_it_has() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let any: Vec<u8> = (0..=255).collect();
+    let mut packed = rng.bytes(1 << 20, &any);
+    packed.extend(b"needle__h\0e\0l\0l\0o\0");
+    let small = b"a needle and a noodle".to_vec();
+    let mut files = vec![(10, small), (20, packed), (30, b"needles".to_vec())];
+    let sampled = |lit: &[u8; 4]| u32::from_be_bytes(*lit).wrapping_mul(0x9e37_79b9) >> 29 == 0;
+    // 4 bytes the file has not, with both of their g3 grams in it.
+    let bytes = files[1].1.clone();
+    let (mut g3, mut g4) = (HashSet::new(), HashSet::new());
+    g3.extend(bytes.windows(3));
+    g4.extend(bytes.windows(4));
+    let split = |wanted: bool| {
+        bytes
+            .windows(3)
+            .flat_map(|w| (0..=255).map(move |last| [w[0], w[1], w[2], last]))
+            .find(|lit| !g4.contains(&lit[..]) && g3.contains(&lit[1..]) && sampled(lit) == wanted)
+            .unwrap()
+    };
+    let absent = bytes
+        .windows(3)
+        .flat_map(|w| (0..=255).map(move |last| [w[0], w[1], w[2], last]))
+        .find(|lit| !g3.contains(&lit[1..]))
+        .unwrap();
+    let hex = |lit: &[u8]| {
+        let digits: String = lit.iter().map(|b| format!("{b:02x}")).collect();
+        format!(r#"{{"lit":"{digits}"}}"#)
+    };
+    let (needle, needles) = (hex(b"needle"), hex(b"needles"));
+    let (_dir, path) = build_segment(&files, CAP_ALL);
+    let seg = Segment::open(&path).unwrap();
+    for (query, expected) in [
+        (needle.clone(), &[10, 20, 30][..]),
+        (needles.clone(), &[30]),
+        (hex(&absent[1..]), &[]),
+        (hex(b"edl"), &[10, 20, 30]),
+        (hex(b"h\0e\0l\0l\0o\0"), &[20]),
+        (hex(b"h\0e\0l\0l\0q\0"), &[]),
+        (hex(&split(false)), &[20]),
+        (hex(&split(true)), &[]),
+        (hex(&absent), &[]),
+        // One file by its g4 grams and the other by its g3 grams.
+        (format!(r#"{{"and":[{needle},{{"size":[[10,9999999]]}}]}}"#), &[10, 20]),
+        (format!(r#"{{"or":[{needles},{}]}}"#, hex(b"noodle")), &[10, 30]),
+        (format!(r#"{{"min":2,"of":[{needle},{needles},{}]}}"#, hex(b"noodle")), &[10, 30]),
+    ] {
+        assert_eq!(ids(&[&seg], &query), expected, "{query}");
+        let count = select_count(&[&seg], &q(&query), None).unwrap().0;
+        assert_eq!(count, expected.len() as u64, "{query}");
+    }
+    // Without packed files, the others are found the same.
+    files.remove(1);
+    let (_dir, path) = build_segment(&files, CAP_ALL);
+    let seg = Segment::open(&path).unwrap();
+    assert_eq!(ids(&[&seg], &needle), [10, 30]);
 }
 
 #[test]

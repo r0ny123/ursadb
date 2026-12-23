@@ -1,8 +1,11 @@
 //! Reference builder: everything in memory, one thread.
 
-use crate::{grams, Chunking, Error, FileEntry, Kind, Result, SegmentWriter, Slice, UnitTable};
+use crate::{
+    grams, Chunking, Error, FileEntry, Kind, Result, SegmentWriter, Slice, UnitTable, CAP_ALL,
+    CAP_SIZE,
+};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Builds a segment from whole files held in memory.
@@ -61,10 +64,22 @@ impl Builder {
             sha256: Sha256::digest(data).into(),
         });
         let Some(mut units) = self.units.take() else {
-            self.index(id, data, |_| true);
+            let head = &data[..data.len().min(grams::HEAD)];
+            let g4 = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+            let packed = self.caps | CAP_SIZE == CAP_ALL
+                && self.slice.is_none()
+                && grams::is_packed(head.len(), || {
+                    head.windows(4).map(g4).collect::<HashSet<_>>().len()
+                });
+            self.index(id, data, |kind, gram| {
+                !packed || kind != Kind::G4 || grams::is_sampled(gram)
+            });
+            if packed {
+                self.pairs[Kind::W4 as usize].push(u64::from(grams::PACKED) << 32 | u64::from(id));
+            }
             return Ok(());
         };
-        self.index(id, data, |kind| !kind.lists_units());
+        self.index(id, data, |kind, _| !kind.lists_units());
         let mut next = || {
             units.count = units.count.checked_add(1).ok_or(Error::Invalid("too many units"))?;
             Ok::<u32, Error>(units.count - 1)
@@ -79,7 +94,7 @@ impl Builder {
                     let unit = next()?;
                     units.chunks.insert(chunk.into(), unit);
                     units.unique_bytes += len as u64;
-                    self.index(unit, chunk, Kind::lists_units);
+                    self.index(unit, chunk, |kind, _| kind.lists_units());
                     unit
                 }
             };
@@ -91,7 +106,7 @@ impl Builder {
                         let seam = next()?;
                         units.seams.insert([before, unit], seam);
                         let seam_bytes = units.chunking.seam(&data[..at + len], before_len, at);
-                        self.index(seam, seam_bytes, Kind::lists_units);
+                        self.index(seam, seam_bytes, |kind, _| kind.lists_units());
                         seam
                     }
                 };
@@ -105,10 +120,10 @@ impl Builder {
     }
 
     /// Lists `data`'s grams of the kinds `wanted` under `id`.
-    fn index(&mut self, id: u32, data: &[u8], wanted: impl Fn(Kind) -> bool) {
+    fn index(&mut self, id: u32, data: &[u8], wanted: impl Fn(Kind, u32) -> bool) {
         let mut found: [Vec<u32>; 3] = Default::default();
         grams::scan(data, |kind, gram| {
-            if wanted(kind) && self.slice.is_none_or(|slice| slice.contains(kind, gram)) {
+            if wanted(kind, gram) && self.slice.is_none_or(|slice| slice.contains(kind, gram)) {
                 found[kind as usize].push(gram);
             }
         });

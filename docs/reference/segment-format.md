@@ -33,6 +33,7 @@ The file ends with the magic again, as a trailer.
 | 16 | `CAP_SLICE` | Partial segment: holds only a slice of gram space |
 | 32 | `CAP_UNITS` | Chunked segment: g4 and w4 lists hold unit ids |
 | 64 | `CAP_UNIT_GROUPS` | Original file and unit ranges in a compacted chunked segment |
+| 128 | `CAP_PACKED` | Some files are packed, and only some of their g4 grams list them |
 
 The low 16 bits are required: a reader refuses a segment with a bit there that it does not know (`unknown capability bits`), because skipping an index it cannot read could return fewer files than it should. The high 16 bits are optional: they mark additions that do not change what the known sections mean, and a reader ignores the ones it does not know. A reader also ignores sections with ids it does not know. So version 1 can grow new sections without a new major version. Any other major version is refused (`unsupported segment version`).
 
@@ -81,7 +82,7 @@ Lists of one kind are stored in ascending gram order. Every list has at least on
 
 ## Gram keys and partitions
 
-A g4 or w4 key is a u32 and a g3 key a 24-bit number, built as [Query IR](query.md#gram-kinds) defines. `ursadb dump-postings` prints keys as 8 hex digits, so the g3 key of `ELF` prints as `00454c46`. Each kind's keys are split into 4096 partitions by their top 12 bits, in key order; a partial segment holds only some of them.
+A g4 or w4 key is a u32 and a g3 key a 24-bit number, built as [Query IR](query.md#gram-kinds) defines. `ursadb dump-postings` prints keys as 8 hex digits, so the g3 key of `ELF` prints as `00454c46`. Each kind's keys are split into 4096 partitions by their top 12 bits, in key order; a partial segment holds only some of them. The w4 key 0 is not a gram: its list holds the [packed files](query.md#gram-kinds).
 
 ## Directories
 

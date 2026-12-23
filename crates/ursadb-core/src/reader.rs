@@ -1,14 +1,15 @@
 //! Memory-mapped segment reader.
 
 use crate::codec::{bitmap_rank, put_list, read_low, select, set_bits, Ef, Postings};
+use crate::grams::PACKED;
 use crate::parallel::sync_dir;
 use crate::units::{group_ends, UNITS_HEADER_LEN};
 use crate::writer::{temp_path, Directory, Out};
 use crate::{
     header_len, Chunking, Error, Kind, Result, Slice, BLOCK_BITS, BLOCK_GRAMS, BLOCK_HEADER_LEN,
-    CAP_ALL, CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, CAP_UNITS, CAP_UNIT_GROUPS, FILE_ID_LEN,
-    MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN, SECTION_FILE_IDS, SECTION_NAMES, SECTION_SIZES,
-    SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
+    CAP_ALL, CAP_PACKED, CAP_REQUIRED_MASK, CAP_SIZE, CAP_SLICE, CAP_UNITS, CAP_UNIT_GROUPS,
+    FILE_ID_LEN, MAGIC, NODE_BITMAP_LEN, SECTION_ENTRY_LEN, SECTION_FILE_IDS, SECTION_NAMES,
+    SECTION_SIZES, SECTION_SLICE, SECTION_TABLE_AT, SECTION_UNITS, VERSION,
 };
 use memmap2::{Advice, Mmap};
 use std::fs::File;
@@ -452,8 +453,8 @@ impl Segment {
             return Err(Error::Checksum("header"));
         }
         let caps = u32::from_le_bytes(map[12..16].try_into().unwrap());
-        let unknown =
-            caps & CAP_REQUIRED_MASK & !(CAP_ALL | CAP_SLICE | CAP_UNITS | CAP_UNIT_GROUPS);
+        let known = CAP_ALL | CAP_SLICE | CAP_UNITS | CAP_UNIT_GROUPS | CAP_PACKED;
+        let unknown = caps & CAP_REQUIRED_MASK & !known;
         if unknown != 0 {
             return Err(Error::UnknownCapabilities(unknown));
         }
@@ -663,6 +664,9 @@ impl Segment {
                 if self.slice.is_some_and(|slice| !slice.contains(kind, gram)) {
                     return Err(Error::Corrupt("gram outside the slice"));
                 }
+                if (kind, gram) == (Kind::W4, PACKED) && self.caps & CAP_PACKED == 0 {
+                    return Err(Error::Corrupt("packed files without their capability"));
+                }
                 previous = Some(gram);
                 list.decode(&mut ids)?;
                 encoded.clear();
@@ -849,8 +853,9 @@ impl Segment {
         Ok((self.section(kind.directory_section()), self.section(kind.postings_section())))
     }
 
-    /// The posting list of `gram`, or `None` if no file contains it. A gram
-    /// outside the segment's slice is an error: its files are not known.
+    /// The posting list of `gram`, or `None` if it has none. Most g4 lists
+    /// leave out the packed files (see [`crate::grams`]). A gram outside the
+    /// segment's slice is an error: its files are not known.
     pub fn postings(&self, kind: Kind, gram: u32) -> Result<Option<Postings<'_>>> {
         let mut touched = Touched::off();
         self.posting_bytes(kind, gram, &mut touched)?
