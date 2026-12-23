@@ -58,6 +58,10 @@
 //! strictly, and unit ends may repeat where files have no units. Queries
 //! use these ranges for the file-level posting-list shortcut.
 //!
+//! A segment with `CAP_PACKED` has packed files, which only some of their g4
+//! grams list; see [`grams`]. The bit is a required one: a reader that asked
+//! for all of a literal's grams would miss them.
+//!
 //! A fast copy is a separate file with the header and every section but the
 //! posting lists, back to back in id order; see [`Segment::write_fast_copy`].
 //! A lookup reads mostly those sections, so the copy can live on a faster
@@ -116,6 +120,8 @@ pub const CAP_SLICE: u32 = 16;
 /// Set by the writer when the posting lists hold units, not files; see [`units`].
 pub const CAP_UNITS: u32 = 32;
 pub(crate) const CAP_UNIT_GROUPS: u32 = 64;
+/// Set by the writer when a file is listed as packed; see [`grams`].
+pub const CAP_PACKED: u32 = 128;
 
 /// Capability bits a reader must know to open a segment; the rest are optional.
 pub const CAP_REQUIRED_MASK: u32 = 0xffff;

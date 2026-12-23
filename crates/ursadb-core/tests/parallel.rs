@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use ursadb_core::{
     build, BuildOptions, Builder, Error, FileEntry, Form, Kind, Segment, SegmentWriter, Slice,
-    CAP_ALL, CAP_G3, CAP_G4, CAP_SLICE, CAP_W4,
+    CAP_ALL, CAP_G3, CAP_G4, CAP_PACKED, CAP_SIZE, CAP_SLICE, CAP_W4,
 };
 
 struct Rng(u64);
@@ -124,6 +124,47 @@ fn large_file_spans_runs() {
     let options = BuildOptions { workers: 2, run_bytes: 1 << 16, fan_in: 2, ..Default::default() };
     build(&segment, dir.path(), &inputs, &options).unwrap();
     assert!(std::fs::read(&segment).unwrap() == reference(dir.path(), &files, CAP_ALL, None));
+}
+
+/// The first 4 MiB decide whether a file is packed.
+#[test]
+fn packed_files_equal_reference() {
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let any: Vec<u8> = (0..=255).collect();
+    let packed_tail = [vec![7; 4 * MIB], rng.bytes(200_000, &any)].concat();
+    let plain_tail = [rng.bytes(4 * MIB, &any), vec![7; 200_000]].concat();
+    let files = vec![
+        rng.bytes(5000, &any),
+        rng.bytes(MIB, &any),
+        packed_tail,
+        rng.bytes(MIB - 1, &any),
+        plain_tail,
+        // Just over and just under half of the windows are distinct.
+        [rng.bytes(MIB / 2 + 2000, &any), vec![7; MIB / 2 - 2000]].concat(),
+        [rng.bytes(MIB / 2 - 2000, &any), vec![7; MIB / 2 + 2000]].concat(),
+    ];
+    let inputs = inputs(dir.path(), &files);
+    let segment = dir.path().join("segment");
+    for (caps, slice, run_bytes, packed) in [
+        (CAP_ALL, None, 128 << 20, &[1, 4, 5][..]),
+        (CAP_ALL & !CAP_SIZE, None, 1 << 16, &[1, 4, 5]),
+        (CAP_G4 | CAP_W4, None, 128 << 20, &[]),
+        (CAP_ALL, Some("0..512"), 128 << 20, &[]),
+    ] {
+        let slice = slice.map(|text| text.parse::<Slice>().unwrap());
+        let reference = reference(dir.path(), &files, caps, slice);
+        let options = BuildOptions { caps, slice, workers: 2, run_bytes, ..Default::default() };
+        build(&segment, dir.path(), &inputs, &options).unwrap();
+        assert!(std::fs::read(&segment).unwrap() == reference, "{caps} {slice:?}");
+        let built = Segment::open(&segment).unwrap();
+        built.verify().unwrap();
+        let listed = built.postings(Kind::W4, 0).unwrap();
+        assert_eq!(listed.map_or(vec![], |list| list.to_vec().unwrap()), packed);
+        assert_eq!(built.capabilities() & CAP_PACKED != 0, !packed.is_empty());
+        std::fs::remove_file(&segment).unwrap();
+    }
 }
 
 #[test]

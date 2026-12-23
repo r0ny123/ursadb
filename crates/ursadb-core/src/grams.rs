@@ -15,8 +15,33 @@
 //!
 //! A file belongs to a gram's posting list if and only if the gram occurs in
 //! it at least once. Files shorter than a gram have none of that kind.
+//!
+//! The exception is g4 in a packed or encrypted file, where nearly every 4
+//! bytes are new: its g4 lists would take more space than the file. A build
+//! that has all the kinds, whole files and all of gram space gives such a
+//! file (see `is_packed`) only one g4 gram in eight (`is_sampled`), and
+//! lists it under [`PACKED`]. Queries ask it for the sampled g4 grams of a
+//! literal and for its g3 grams.
 
 use crate::Kind;
+
+/// The w4 key whose list holds the packed files. No w4 gram has it.
+pub const PACKED: u32 = 0;
+
+/// How much of a file decides whether it is packed.
+pub(crate) const HEAD: usize = 4 << 20;
+
+/// Whether a file is packed: the first `HEAD` bytes of it, `len` of them, hold
+/// at least half as many `distinct` 4-byte windows. Smaller files are not worth
+/// it: they are most of the files and little of the index.
+pub(crate) fn is_packed(len: usize, distinct: impl FnOnce() -> usize) -> bool {
+    len >= 1 << 20 && distinct() >= len / 2
+}
+
+/// Whether packed files are listed under this g4 gram.
+pub(crate) fn is_sampled(gram: u32) -> bool {
+    gram.wrapping_mul(0x9e37_79b9) >> 29 == 0
+}
 
 /// Calls `emit` for every gram occurrence in `data`, in offset order.
 pub fn scan(data: &[u8], emit: impl FnMut(Kind, u32)) {
