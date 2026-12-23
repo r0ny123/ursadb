@@ -4,7 +4,7 @@ The builder turns a manifest of files into one immutable segment. This page foll
 
 !!! info "In short"
     - Workers read files 4 MiB at a time, buffer gram and file pairs, and spill sorted runs when the buffer reaches `--run-mib`.
-    - Merge passes use a loser tree; the final merge writes a checkpoint every 16 MiB so an interrupted build carries on.
+    - Merge passes use a loser tree; the final merge writes a checkpoint every 64 MiB so an interrupted build carries on.
     - The segment is written to a temporary path, checked, hard-linked into place and synced.
 
 ## What it does and where it sits
@@ -41,7 +41,7 @@ The build steps:
 2. Workers take files in id order and read 4 MiB scan chunks, buffering (gram, file) pairs for each gram kind. A full buffer is sorted and spilled as a run at `--run-mib` bytes (128 MiB by default).
 3. A run is a sequence of frames of up to 128 KiB, compressed with zstd's fast level -8, each with a 16 byte header of partition key, raw length, compressed length and CRC32C. An END frame and a trailer with one offset per partition close the run.
 4. While runs outnumber the fan-in (256 by default, minimum 2), merge passes combine them with a direct entry loser tree over one frame per run. g3 partitions take a bitmap path when 8 to 256 runs are active for that partition.
-5. The final merge seeks each run to its partition offsets and encodes the whole partition in gram order, with at most two partitions per worker under a byte budget. Checkpoints every 16 MiB are CRC-protected and carry writer state and run offsets, so a killed merge resumes from the last checkpoint. A fingerprint of the inputs and options makes sure it is the same build.
+5. The final merge seeks each run to its partition offsets and encodes the whole partition in gram order, with at most 16 partitions per worker under a byte budget. Checkpoints every 64 MiB are CRC-protected and carry writer state and run offsets, so a killed merge resumes from the last checkpoint. A fingerprint of the inputs and options makes sure it is the same build.
 6. The writer writes the header last, calls `sync_all`, checks header, layout and CRCs, hard links the temporary file to the final path and syncs the parent directory.
 
 ```mermaid
@@ -53,7 +53,7 @@ flowchart TB
     E -->|yes| F[Loser tree merge pass]
     F --> D
     E -->|no| G[Final merge by partition]
-    G --> H[Checkpoint every 16 MiB]
+    G --> H[Checkpoint every 64 MiB]
     H --> I[Write header, check CRCs, hard link, sync dir]
 ```
 

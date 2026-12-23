@@ -108,7 +108,9 @@ pub struct BuildStats {
 }
 
 /// The final merge saves a checkpoint each time it has written this much.
-const CHECKPOINT_BYTES: u64 = 16 << 20;
+const CHECKPOINT_BYTES: u64 = 64 << 20;
+/// The least of a merged run worth a call to free its disk space.
+const FREE_BYTES: u64 = 2 << 20;
 /// A file table row: size, then sha256.
 const ENTRY_LEN: usize = 40;
 /// Files are scanned this many bytes at a time.
@@ -1266,7 +1268,7 @@ const ENCODED_PER_RUN_BYTE: u64 = 4;
 /// Merges all runs into the segment and publishes it.
 ///
 /// Workers merge and encode whole partitions; this thread hands them out
-/// and appends what comes back in partition order. At most two partitions
+/// and appends what comes back in partition order. At most 16 partitions
 /// per worker are in flight, and beyond the one appended next only as many
 /// as are thought to fit in half of what the workers' buffers took while
 /// scanning. Checkpoints fall between partitions.
@@ -1329,7 +1331,7 @@ fn final_merge(
     let mut free = |scratch: &mut Scratch, offsets: &[u64]| {
         for (at, &offset) in offsets.iter().enumerate() {
             let path = scratch.run_path(scratch.runs[at].id);
-            if free_prefix(&path, freed[at], offset) {
+            if offset - freed[at] >= FREE_BYTES && free_prefix(&path, freed[at], offset) {
                 scratch.disk -= offset - freed[at];
                 freed[at] = offset;
             }
@@ -1352,7 +1354,7 @@ fn final_merge(
         ENCODED_PER_RUN_BYTE
             * starts(at + 1).iter().zip(starts(at)).map(|(end, start)| end - start).sum::<u64>()
     };
-    let (window, budget) = (2 * options.workers, (options.workers * options.run_bytes / 2) as u64);
+    let (window, budget) = (16 * options.workers, (options.workers * options.run_bytes / 2) as u64);
     let (jobs, queue) = mpsc::sync_channel::<Job>(window);
     let pool = &Mutex::new((0..window).map(|_| Partition::new(file_count)).collect::<Vec<_>>());
     let queue = &Mutex::new(queue);
@@ -1421,7 +1423,10 @@ fn final_merge(
                 };
                 in_flight -= cost;
                 writer.push_partition(kind, &mut encoded)?;
-                pool.lock().unwrap().push(encoded);
+                // Large buffers are not kept: together they would outgrow the budget.
+                if cost <= budget / window as u64 {
+                    pool.lock().unwrap().push(encoded);
+                }
             }
             Ok(())
         };
