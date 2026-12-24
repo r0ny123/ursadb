@@ -31,8 +31,8 @@ impl PySegment {
         Self::open(path, fast_dir)
     }
 
-    /// Reads every section but the posting lists from the segment's fast
-    /// copy in `fast_dir`, if it has a matching one there.
+    /// Reads all but the segment's rows and tiles from its fast copy in
+    /// `fast_dir`, if it has a matching one there.
     #[staticmethod]
     #[pyo3(signature = (path, fast_dir=None))]
     fn open(path: PathBuf, fast_dir: Option<PathBuf>) -> PyResult<Self> {
@@ -58,15 +58,29 @@ impl PySegment {
         self.inner.byte_len()
     }
 
+    /// SHA-256 that stands for the whole content of the segment.
+    #[getter]
+    fn digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.digest())
+    }
+
+    /// The window and the shortest, average and longest chunk of a chunked
+    /// segment, in bytes; None for any other.
+    #[getter]
+    fn chunking(&self) -> Option<(u32, u32, u32, u32)> {
+        let chunking = self.inner.units()?.chunking;
+        Some((chunking.window, chunking.min, chunking.avg, chunking.max))
+    }
+
     fn verify(&self, py: Python<'_>) -> PyResult<()> {
         let seg = Arc::clone(&self.inner);
         py.detach(move || seg.verify()).map_err(to_py_err)
     }
 
-    /// Checks the CRC32C of every section (media integrity: bit rot, truncation).
+    /// Checks the CRC32C of every page (media integrity: bit rot, truncation).
     ///
-    /// It does not check posting-list encoding, gram order or directories, so
-    /// it is not a substitute for a full ``verify()``.
+    /// It does not check that what the pages say makes sense, so it is not a
+    /// substitute for a full ``verify()``.
     fn verify_checksums(&self, py: Python<'_>) -> PyResult<()> {
         let seg = Arc::clone(&self.inner);
         py.detach(move || seg.verify_checksums()).map_err(to_py_err)

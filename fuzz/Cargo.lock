@@ -377,7 +377,9 @@ name = "ursadb-core-fuzz"
 version = "0.0.0"
 dependencies = [
  "crc32c",
+ "libc",
  "libfuzzer-sys",
+ "sha2",
  "tempfile",
  "ursadb-core",
 ]
