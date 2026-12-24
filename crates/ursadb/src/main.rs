@@ -4,13 +4,11 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use ursadb_core::{
-    select, BuildOptions, Builder, Chunking, Form, Kind, Query, Segment, CAP_SIZE, SECTION_NAMES,
-};
+use ursadb_core::{select, BuildOptions, Chunking, Form, Query, Segment, SECTION_NAMES};
 
 const USAGE: &str = "usage:
   ursadb build SEGMENT MANIFEST [OPTION...]
@@ -19,35 +17,28 @@ const USAGE: &str = "usage:
       they hold, or CATALOG_ID:zstd@OFFSET+LENGTH<tab>PATH for such frames
       at that range of a pack file. An interrupted build carries on when the
       same command is run again.
-      --partitions A..B[/STEP]  index only these of the 4096 gram partitions
-      --workers N               scanning and merging threads (default: one per
-                                core, at most 8)
-      --run-mib N               pairs a worker sorts at once; peak memory can
-                                reach about 2x on skewed input (default 128)
-      --fan-in N                runs merged at once (default 256); a resumed
-                                build must use the value it started with
+      --workers N               threads (default: one per core, at most 8)
+      --memory-mib N            memory to work in (default 4096). What does not
+                                fit is built in pieces that are then merged
       --scratch DIR             where the build makes its working directory;
                                 same filesystem as SEGMENT (default: beside it)
       --chunk-bytes N           index chunks of file content of about N bytes,
                                 each distinct one once, so that a query can ask
-                                for grams within 256 bytes of one another
-      --reference               use the in-memory reference builder
+                                for bytes within 256 bytes of one another
   ursadb compact SEGMENT INPUT... [OPTION...]
       Merges the INPUT segments into SEGMENT, their files in the order given.
       An interrupted compaction starts over when the command is run again.
       The INPUTs are taken as they are; `ursadb verify` checks one in full.
-      --workers N               partition workers (default: one per core,
-                                at most 8)
+      --workers N               threads (default: one per core, at most 8)
       --scratch DIR             an existing directory on the filesystem of
                                 SEGMENT to work in (default: beside it)
   ursadb fast-copy SEGMENT FAST_DIR
-      Copies every section of SEGMENT but its posting lists into FAST_DIR,
-      as SEGMENT's file name plus .fast. Lookups read mostly those sections,
-      so FAST_DIR can be a small, faster disk. Run it again after replacing
+      Copies all of SEGMENT but its rows and tiles into FAST_DIR, as
+      SEGMENT's file name plus .fast. Every lookup reads some of that, so
+      FAST_DIR can be a small, faster disk. Run it again after replacing
       SEGMENT; an outdated or unreadable copy is ignored.
   ursadb info SEGMENT
   ursadb verify SEGMENT
-  ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]
   ursadb select [--deadline-ms MS] IR_JSON SEGMENT...
   ursadb dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...
   ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...
@@ -65,17 +56,15 @@ struct RuleEntry {
     ir: Query,
 }
 
-/// Takes `--name value` options, and the bare `--reference`, out of `args`.
+/// Takes `--name value` options out of `args`.
 fn take_options<'a>(args: &mut Vec<&'a str>) -> Result<HashMap<&'a str, &'a str>> {
     let mut options = HashMap::new();
     while let Some(at) = args.iter().position(|arg| arg.starts_with("--")) {
         let name = args.remove(at);
-        let value = match name {
-            "--reference" => "",
-            _ if at < args.len() => args.remove(at),
-            _ => return Err(USAGE.into()),
-        };
-        options.insert(name, value);
+        if at == args.len() {
+            return Err(USAGE.into());
+        }
+        options.insert(name, args.remove(at));
     }
     Ok(options)
 }
@@ -86,8 +75,9 @@ fn beside(path: &Path) -> &Path {
 }
 
 fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Result<()> {
+    let text = std::fs::read_to_string(manifest).map_err(|e| format!("{manifest}: {e}"))?;
     let mut inputs = Vec::new();
-    for line in std::fs::read_to_string(manifest)?.lines() {
+    for line in text.lines() {
         let (id, path) = line.split_once('\t').ok_or("manifest line without a tab")?;
         let (id, form) = match id.split_once(":zstd") {
             None => (id, Form::Raw),
@@ -102,53 +92,22 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
         };
         inputs.push((id.parse()?, PathBuf::from(path), form));
     }
-    let slice = flags.remove("--partitions").map(str::parse).transpose()?;
-    let mut options = BuildOptions { slice, ..Default::default() };
-    for (name, option) in [("--workers", &mut options.workers), ("--fan-in", &mut options.fan_in)] {
-        *option = flags.remove(name).map_or(Ok(*option), str::parse)?;
+    let mut options = BuildOptions::default();
+    options.workers = take_number(&mut flags, "--workers")?.unwrap_or(options.workers);
+    if let Some(mib) = take_number::<usize>(&mut flags, "--memory-mib")? {
+        options.memory = mib.saturating_mul(1 << 20);
     }
-    if let Some(mib) = flags.remove("--run-mib") {
-        options.run_bytes = mib.parse::<usize>()? << 20;
+    if let Some(bytes) = take_number(&mut flags, "--chunk-bytes")? {
+        options.chunking = Some(Chunking::with_average(bytes)?);
     }
-    if let Some(bytes) = flags.remove("--chunk-bytes") {
-        options.chunking = Some(Chunking::with_average(bytes.parse()?)?);
-    }
-    let reference = flags.remove("--reference").is_some();
     let scratch = flags.remove("--scratch").map_or(beside(Path::new(segment)), Path::new);
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
-    if reference {
-        let mut builder = match options.chunking {
-            Some(chunking) => Builder::chunked(options.caps, options.slice, chunking)?,
-            None => Builder::new(options.caps, options.slice),
-        };
-        for (id, path, form) in inputs {
-            let mut data = Vec::new();
-            ursadb_core::open_input(&path, form)
-                .and_then(|mut input| input.read_to_end(&mut data))
-                .map_err(|e| format!("{}: {e}", ursadb_core::input_name(&path, form)))?;
-            builder.add(id, &data)?;
-        }
-        return Ok(builder.finish(Path::new(segment))?);
-    }
     let stats = ursadb_core::build(Path::new(segment), scratch, &inputs, &options)?;
-    let written = stats.spilled + stats.merged + stats.output;
-    let times = |bytes: u64| bytes as f64 / stats.segment as f64;
     println!("files\t{}", inputs.len());
     println!("segment bytes\t{}", stats.segment);
-    println!(
-        "written bytes\t{written}\t{:.2}x segment\tspills {} + merge passes {} + output {}",
-        times(written),
-        stats.spilled,
-        stats.merged,
-        stats.output
-    );
-    println!(
-        "peak scratch bytes\t{}\t{:.2}x segment",
-        stats.peak_scratch,
-        times(stats.peak_scratch)
-    );
+    println!("pieces\t{}\t{} bytes", stats.pieces, stats.piece_bytes);
     if let Some(units) = Segment::open(Path::new(segment))?.units() {
         print_units(&units);
     }
@@ -168,7 +127,8 @@ fn print_units(units: &ursadb_core::Units) {
 }
 
 fn compact(output: &str, inputs: &[&str], mut flags: HashMap<&str, &str>) -> Result<()> {
-    let workers = flags.remove("--workers").map(str::parse).transpose()?;
+    let workers = take_number(&mut flags, "--workers")?;
+    let workers = workers.unwrap_or(BuildOptions::default().workers);
     let output = Path::new(output);
     let scratch = flags.remove("--scratch").map_or(beside(output), Path::new);
     if !flags.is_empty() {
@@ -176,70 +136,28 @@ fn compact(output: &str, inputs: &[&str], mut flags: HashMap<&str, &str>) -> Res
     }
     let open = |path: &&str| Segment::open(Path::new(path)).map_err(|e| format!("{path}: {e}"));
     let inputs = inputs.iter().map(open).collect::<std::result::Result<Vec<_>, _>>()?;
-    match workers {
-        Some(workers) => ursadb_core::compact_with_workers(output, scratch, &inputs, workers)?,
-        None => ursadb_core::compact(output, scratch, &inputs)?,
-    }
+    ursadb_core::compact(output, scratch, &inputs, workers)?;
     println!("files\t{}", inputs.iter().map(|input| u64::from(input.file_count())).sum::<u64>());
     println!("segment bytes\t{}", std::fs::metadata(output)?.len());
     Ok(())
 }
 
-fn info(segment: &Segment) -> Result<()> {
-    let caps = segment.capabilities();
-    let names = Kind::ALL.iter().filter(|kind| caps & kind.cap() != 0).map(|kind| kind.name());
-    let names: Vec<_> = names.chain((caps & CAP_SIZE != 0).then_some("size")).collect();
+fn info(segment: &Segment) {
     println!("version\t{}", ursadb_core::VERSION);
-    println!("capabilities\t{}", names.join(","));
-    if let Some(slice) = segment.slice() {
-        println!("partitions\t{slice}");
-    }
+    let digest: String = segment.digest().iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("digest\t{digest}");
     println!("files\t{}", segment.file_count());
+    println!("packed tiles\t{}", segment.tile_count());
+    println!("entries\t{}", segment.entry_count());
     if let Some(units) = segment.units() {
         print_units(&units);
     }
     println!("bytes\t{}", segment.byte_len());
     println!("fast copy\t{}", if segment.has_fast_copy() { "in use" } else { "none" });
-    let len = |id: usize| segment.sections()[id].map_or(0, |section| section.len);
-    for kind in Kind::ALL {
-        let id = 2 * kind as usize;
-        println!("{}\tpostings {}\tdirectory {}", kind.name(), len(id), len(id + 1));
+    println!("section\toffset\tbytes");
+    for (name, section) in SECTION_NAMES.iter().zip(segment.sections()) {
+        println!("{name}\t{}\t{}", section.offset, section.len);
     }
-    println!("section\toffset\tbytes\tcrc32c");
-    for section in segment.section_table() {
-        let name = SECTION_NAMES
-            .get(section.id as usize)
-            .map_or(format!("#{}", section.id), |name| name.to_string());
-        println!("{name}\t{}\t{}\t{:08x}", section.offset, section.len, section.crc);
-    }
-    Ok(())
-}
-
-fn dump_postings(segment: &Segment, kind: &str, gram: Option<&str>) -> Result<()> {
-    let kind = Kind::ALL.into_iter().find(|k| k.name() == kind).ok_or("unknown gram kind")?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    let mut ids = Vec::new();
-    let mut print = |gram: u32, postings: ursadb_core::Postings| -> Result<()> {
-        postings.decode(&mut ids)?;
-        let ids: Vec<_> = ids.iter().map(u32::to_string).collect();
-        Ok(writeln!(out, "{gram:08x}\t{}", ids.join(" "))?)
-    };
-    if let Some(gram) = gram {
-        let gram = u32::from_str_radix(gram, 16)?;
-        if u64::from(gram) >> kind.key_bits() != 0 {
-            let digits = kind.key_bits() / 4;
-            return Err(format!("{} grams are at most {digits} hex digits", kind.name()).into());
-        }
-        if let Some(postings) = segment.postings(kind, gram)? {
-            print(gram, postings)?;
-        }
-    } else {
-        let mut cursor = segment.cursor(kind)?;
-        while let Some((gram, postings)) = cursor.next()? {
-            print(gram, postings)?;
-        }
-    }
-    Ok(())
 }
 
 fn read_text(path: &str) -> Result<String> {
@@ -458,11 +376,11 @@ fn run(mut args: Vec<&str>) -> Result<()> {
             println!("fast copy\t{}\t{}", copy.display(), std::fs::metadata(&copy)?.len());
             Ok(())
         }
-        ["info", segment] => info(&open_segment(segment, fast_dir)?),
-        ["verify", segment] => Ok(open_segment(segment, fast_dir)?.verify()?),
-        ["dump-postings", segment, kind, ref gram @ ..] if gram.len() <= 1 => {
-            dump_postings(&open_segment(segment, fast_dir)?, kind, gram.first().copied())
+        ["info", segment] => {
+            info(&open_segment(segment, fast_dir)?);
+            Ok(())
         }
+        ["verify", segment] => Ok(open_segment(segment, fast_dir)?.verify()?),
         _ => Err(USAGE.into()),
     }
 }

@@ -1,7 +1,7 @@
-//! Units: what the posting lists of a chunked segment point to.
+//! Units: what the rows of a chunked segment point to.
 //!
 //! A chunked build cuts every file into content-defined chunks and indexes
-//! each distinct chunk once, whichever files it is in. A posting then says
+//! each distinct chunk once, whichever files it is in. An entry then says
 //! that a gram is somewhere in a few kilobytes, not somewhere in a file, so
 //! grams that must sit close together can be asked for together.
 //!
@@ -18,20 +18,19 @@
 //!   at most one cut, and lies whole in one chunk or in one seam.
 //!
 //! The window is at least 8 bytes, the longest a gram is, so every gram of a
-//! file is a gram of one of its units. The g4 and w4 lists of a chunked
-//! segment hold units. Its g3 lists hold files, as in any segment: a 3-byte
-//! string says little, and listing the units of each one would cost more
-//! than all the rest.
+//! file is a gram of one of its units.
 //!
-//! Chunks are the same unit when their bytes are equal; a hash only finds
-//! the ones to compare. Seams are the same unit when their two chunks are.
-//! A build assigns dense ids in order of first use:
-//! going through the files in id order, each file's chunks in order, a chunk
-//! not seen before takes the next id, and then so does its seam with the
-//! chunk before it, if that pair was not seen before. Compaction appends the
-//! units of each input segment, keeping its chunks and seams intact.
+//! Units are the same when their bytes are: a build goes by their SHA-256.
+//! It assigns dense ids in no particular order. A build
+//! that does not fit in memory starts anew with each piece, and compaction
+//! appends the units of each input, so there a unit can occur more than once.
 
 use crate::{Error, Result};
+
+/// Before the units' starts in their section: the window and the shortest,
+/// average and longest chunk, u32 each, then the number of units and the
+/// bytes of all files and of the distinct chunks, u64 each.
+pub(crate) const UNITS_HEADER_LEN: usize = 40;
 
 /// How a chunked build cuts files, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +43,11 @@ pub struct Chunking {
     pub max: u32,
     /// The longest stretch of bytes that is sure to lie within one unit.
     pub window: u32,
-    /// Bits of the content hash in use; fewer only in tests, to make chunks collide.
-    pub(crate) hash_mask: u64,
 }
 
 impl Default for Chunking {
     fn default() -> Self {
-        Self { min: 1 << 10, avg: 4 << 10, max: 32 << 10, window: 256, hash_mask: u64::MAX }
+        Self { min: 1 << 10, avg: 4 << 10, max: 32 << 10, window: 256 }
     }
 }
 
@@ -81,11 +78,11 @@ impl Chunking {
     }
 
     pub fn new(min: u32, avg: u32, max: u32, window: u32) -> Result<Self> {
-        Self { min, avg, max, window, hash_mask: u64::MAX }.checked()
+        Self { min, avg, max, window }.checked()
     }
 
     /// These lengths, if a build can cut by them.
-    pub(crate) fn checked(self) -> Result<Self> {
+    fn checked(self) -> Result<Self> {
         let Self { min, avg, max, window, .. } = self;
         // A stretch of `window` bytes that crossed two cuts would have a
         // whole chunk inside it, of at most `window - 2` bytes.
@@ -114,20 +111,6 @@ impl Chunking {
         (end == max).then_some(max)
     }
 
-    /// Nominates chunks that may be equal: equal chunks have equal hashes.
-    /// The hashes of a build follow from a `seed` of its own, so that files
-    /// cannot be made for their chunks to collide.
-    pub(crate) fn hash(&self, seed: u64, data: &[u8]) -> u64 {
-        let mut hash = mix(seed ^ data.len() as u64);
-        let mut words = data.chunks_exact(8);
-        for word in &mut words {
-            hash = mix(hash ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_add(1);
-        }
-        let mut last = [0; 8];
-        last[..words.remainder().len()].copy_from_slice(words.remainder());
-        mix(hash ^ u64::from_le_bytes(last)) & self.hash_mask
-    }
-
     /// The bytes of the seam between two neighbouring chunks, given the
     /// first one's length and where the second one starts in `data`.
     pub(crate) fn seam<'a>(&self, data: &'a [u8], before: usize, cut: usize) -> &'a [u8] {
@@ -137,114 +120,6 @@ impl Chunking {
 
     pub(crate) fn words(&self) -> [u32; 4] {
         [self.window, self.min, self.avg, self.max]
-    }
-}
-
-/// The length of the fixed part of the units section.
-pub(crate) const UNITS_HEADER_LEN: usize = 40;
-
-pub(crate) fn group_ends(bytes: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
-    bytes.as_chunks::<8>().0.iter().map(|pair| {
-        let (files, units) = pair.split_at(4);
-        (
-            u32::from_le_bytes(files.try_into().unwrap()),
-            u32::from_le_bytes(units.try_into().unwrap()),
-        )
-    })
-}
-
-pub(crate) fn unit_header(
-    chunking: Chunking,
-    count: u32,
-    [input_bytes, unique_bytes]: [u64; 2],
-) -> Vec<u8> {
-    let mut header = Vec::with_capacity(UNITS_HEADER_LEN);
-    header.extend(chunking.words().iter().flat_map(|word| word.to_le_bytes()));
-    header.extend(
-        [u64::from(count), input_bytes, unique_bytes].into_iter().flat_map(u64::to_le_bytes),
-    );
-    header
-}
-
-/// The units of a chunked segment and the files each one is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnitTable {
-    pub chunking: Chunking,
-    /// Bytes of all the files, and of the distinct chunks among them. Their
-    /// ratio says how much of the corpus repeats.
-    pub input_bytes: u64,
-    pub unique_bytes: u64,
-    /// Where each unit's files start in `files`, and where the last one's end.
-    starts: Vec<u64>,
-    files: Vec<u32>,
-}
-
-impl UnitTable {
-    /// Builds the table of `units` units. `walk` must call its argument with
-    /// every (file, unit) membership, files ascending, each time it is
-    /// called; a unit may come up more than once per file.
-    pub fn new(
-        chunking: Chunking,
-        [input_bytes, unique_bytes]: [u64; 2],
-        units: u32,
-        walk: impl Fn(&mut dyn FnMut(u32, u32)),
-    ) -> Self {
-        let mut starts = vec![0u64; units as usize + 2];
-        // Counted two slots up, so that filling leaves each start in place.
-        walk(&mut |_, unit| starts[unit as usize + 2] += 1);
-        for unit in 2..starts.len() {
-            starts[unit] += starts[unit - 1];
-        }
-        let mut files = vec![0; starts[units as usize + 1] as usize];
-        walk(&mut |file, unit| {
-            let next = &mut starts[unit as usize + 1];
-            files[*next as usize] = file;
-            *next += 1;
-        });
-        starts.pop();
-        // Drop the repeats, which are neighbours.
-        let (mut kept, mut from) = (0, 0);
-        for unit in 0..units as usize {
-            let to = starts[unit + 1] as usize;
-            starts[unit] = kept as u64;
-            for at in from..to {
-                if at == from || files[at] != files[at - 1] {
-                    files[kept] = files[at];
-                    kept += 1;
-                }
-            }
-            from = to;
-        }
-        starts[units as usize] = kept as u64;
-        files.truncate(kept);
-        Self { chunking, input_bytes, unique_bytes, starts, files }
-    }
-
-    pub fn unit_count(&self) -> u32 {
-        (self.starts.len() - 1) as u32
-    }
-
-    /// Whether every unit is in some file, and only in files with ids below `files`.
-    pub(crate) fn files_below(&self, files: u64) -> bool {
-        self.starts.windows(2).all(|pair| pair[0] < pair[1])
-            && self.files.iter().all(|&file| u64::from(file) < files)
-    }
-
-    /// The section's bytes, a piece at a time.
-    pub(crate) fn write(&self, mut out: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        out(&unit_header(self.chunking, self.unit_count(), [self.input_bytes, self.unique_bytes]))?;
-        let mut bytes = Vec::with_capacity(1 << 16);
-        for words in self.starts.chunks(1 << 13) {
-            bytes.clear();
-            bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
-            out(&bytes)?;
-        }
-        for words in self.files.chunks(1 << 14) {
-            bytes.clear();
-            bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
-            out(&bytes)?;
-        }
-        Ok(())
     }
 }
 
@@ -294,15 +169,5 @@ mod tests {
         assert!(Chunking::new(9, 8, 8, 8).is_err());
         assert!(Chunking::new(8, 9, 8, 8).is_err());
         assert_eq!(Chunking::with_average(4096).unwrap(), Chunking::default());
-    }
-
-    #[test]
-    fn the_table_lists_each_file_of_a_unit_once() {
-        let members = [(0, 0), (0, 1), (0, 0), (1, 2), (2, 0), (2, 2), (2, 2)];
-        let table = UnitTable::new(Chunking::default(), [9, 5], 4, |add| {
-            members.iter().for_each(|&(file, unit)| add(file, unit))
-        });
-        assert_eq!(table.starts, [0, 2, 3, 5, 5]);
-        assert_eq!(table.files, [0, 2, 0, 1, 2]);
     }
 }
