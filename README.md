@@ -1,6 +1,6 @@
 # ursadb
 
-ursadb is a Rust rewrite of CERT Polska's [ursadb](https://github.com/CERT-Polska/ursadb), an n-gram index over binary files. It has a new index format: exact 4-grams, wide (UTF-16) 4-grams, 3-grams for short literals, file sizes, and an optional chunk index. A query returns the ids of the files that may match, so a YARA search only has to scan those candidates. [mquery](https://github.com/r0ny123/mquery) uses it through the `ursadb` Python binding.
+ursadb is a Rust rewrite of CERT Polska's [ursadb](https://github.com/CERT-Polska/ursadb), an n-gram index over binary files. It has a new index format: exact 4-grams, which also answer literals of three bytes and wide (UTF-16) strings, file sizes, and an optional chunk index. A query returns the ids of the files that may match, so a YARA search only has to scan those candidates. [mquery](https://github.com/r0ny123/mquery) uses it through the `ursadb` Python binding.
 
 The format is not compatible with the version 6 indexes of the original C++ daemon, which lives on the `archive/v6-final` branch. Version 6 indexes cannot be read: rebuild the index from the original files with `ursadb build`.
 

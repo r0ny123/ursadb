@@ -467,41 +467,42 @@ def row_pair(name, title, desc, rows):
 def internals_pairs():
     row_pair(
         "segment-before-after",
-        "Gram lookup before and now",
+        "Looking up four bytes before and now",
         "Before: a gram was looked up in a fixed 128 MiB offset table with a "
         "slot for every possible key, per index type, inside a dataset of the "
-        "mutable 1.x database. Now: a sparse three-level directory holds only "
-        "the grams present and points at varint or Elias-Fano posting lists, "
-        "all in one immutable segment file.",
+        "mutable 1.x database. Now: four bytes give the number of a row; the "
+        "directory tells how many entries it has and where it is, and the row "
+        "lists the fourth byte and the file of each, all in one immutable "
+        "segment file.",
         (
             [
-                ("Gram key", "from the query", "data", "Gram key", "from the query", False),
+                ("Four bytes", "from the query", "data", "Gram key", "from the query", False),
                 (
-                    "Sparse directory",
-                    "grams present only",
+                    "Directory",
+                    "about a byte per row",
                     "data",
                     "Offset table",
-                    "128 MiB, every slot",
+                    "128 MiB, 8 bytes a slot",
                     True,
                 ),
                 (
-                    "Posting lists",
-                    "varint or Elias-Fano",
+                    "Row",
+                    "bytes and their files",
                     "data",
-                    "Posting lists",
-                    "in the dataset",
-                    False,
+                    "Posting list",
+                    "one gram's files",
+                    True,
                 ),
                 (
                     "Segment file",
-                    "immutable, CRC32C",
+                    "immutable, checksums",
                     "data",
                     "db.ursa dataset",
                     "changed in place",
                     True,
                 ),
             ],
-            [("slot", "3 levels"), ("offset", "offset"), ("stored in", "stored in")],
+            [("slot", "row"), ("offset", "offset"), ("stored in", "stored in")],
         ),
     )
     row_pair(
@@ -509,16 +510,16 @@ def internals_pairs():
         "Building an index before and now",
         "Before: the daemon read the files of an index command and radix "
         "sorted every gram occurrence in memory before writing a dataset into "
-        "the 1.x database. Now: workers read a manifest's files and spill "
-        "sorted runs of at most --run-mib to scratch, and merges write one "
-        "immutable segment a partition at a time.",
+        "the 1.x database. Now: workers read a manifest's files once and deal "
+        "their entries out to 4,096 partitions in memory, and each partition's "
+        "rows are counted, placed and written to one immutable segment.",
         (
             [
                 ("Manifest", "catalog id, path", "data", "Files", "index command", False),
-                ("Workers", "read, collect grams", "compute", "C++ daemon", "reads files", True),
+                ("Workers", "read and deal out", "compute", "C++ daemon", "reads files", True),
                 (
-                    "Runs and merges",
-                    "sorted, on scratch",
+                    "Count and place",
+                    "a partition at a time",
                     "compute",
                     "Radix sort",
                     "all grams, in memory",
@@ -526,7 +527,7 @@ def internals_pairs():
                 ),
                 ("Segment", "one new file", "data", "db.ursa dataset", "changed in place", True),
             ],
-            [("paths", "files"), ("grams", "grams"), ("write", "write")],
+            [("paths", "files"), ("grams", "entries"), ("write", "write")],
         ),
     )
     row_pair(
@@ -534,23 +535,24 @@ def internals_pairs():
         "Answering a query before and now",
         "Before: each command to the daemon copied its state, planned the query "
         "for each dataset and kept the results in an iterator in the daemon, "
-        "which the client drained with pop. Now: the query is parsed once in the "
-        "caller's process, each segment compiles a small plan from its "
-        "capabilities, and the candidate ids are returned to the caller.",
+        "which the client drained with pop. Now: the query is parsed once in "
+        "the caller's process, each segment tells how many entries every row "
+        "has, the rows with the fewest are read first, and the candidate ids "
+        "are returned to the caller.",
         (
             [
                 ("Query IR", "JSON, parsed once", "data", "Query text", "over ZMQ", False),
                 (
                     "Plan per segment",
-                    "from its capabilities",
+                    "from the directory",
                     "compute",
                     "Copy and plan",
                     "state copied per request",
                     True,
                 ),
                 (
-                    "Directory lookups",
-                    "and posting lists",
+                    "Row lookups",
+                    "fewest entries first",
                     "compute",
                     "Offset table lookups",
                     "per dataset",
@@ -565,7 +567,7 @@ def internals_pairs():
                     True,
                 ),
             ],
-            [("command", "call"), ("grams", "grams"), ("select into", "ids")],
+            [("command", "call"), ("grams", "rows"), ("select into", "ids")],
         ),
     )
     row_pair(
@@ -573,15 +575,15 @@ def internals_pairs():
         "Merging before and now",
         "Before: the daemon merged datasets inside the 1.x database, walking "
         "every slot of their offset tables, and changed the database in place. "
-        "Now: ursadb compact reads immutable segments, merges only the posting "
-        "lists that exist, one partition at a time, and writes one new segment; "
-        "the inputs are left as they were.",
+        "Now: ursadb compact reads immutable segments, puts their rows "
+        "together one partition at a time, and writes one new segment; the "
+        "inputs are left as they were.",
         (
             [
                 ("Segments", "read only", "data", "Datasets", "in db.ursa", True),
                 (
                     "ursadb compact",
-                    "lists that exist",
+                    "a partition at a time",
                     "compute",
                     "C++ daemon",
                     "walks every slot",
@@ -589,110 +591,113 @@ def internals_pairs():
                 ),
                 (
                     "New segment",
-                    "checked, hard-linked",
+                    "synced, hard-linked",
                     "data",
                     "Merged dataset",
                     "changed in place",
                     True,
                 ),
             ],
-            [("lists", "lists"), ("write", "write")],
+            [("lists", "rows"), ("write", "write")],
         ),
     )
 
 
 def segment_layout():
     sections = [
-        Node(150, 70, "Header", "232 bytes for 8 sections, CRCs", "data", w=260),
-        Node(150, 160, "Posting lists", "g4, w4, g3, in gram order", "data", w=260),
-        Node(150, 250, "Directories", "one per gram kind", "data", w=260),
-        Node(150, 340, "File ids and sizes", "catalog id, sha256, size", "data", w=260),
-        Node(150, 430, "Slice, units", "only in some segments", "gate", w=260),
+        Node(150, 70, "Header", "one page, SHA-256 digest", "data", w=270),
+        Node(150, 160, "Tiles", "only for packed files", "gate", w=270),
+        Node(150, 250, "Rows", "most of the bytes", "data", w=270),
+        Node(150, 340, "Directory, long rows", "where each row is", "data", w=270),
+        Node(150, 430, "Tables per file", "size and catalog id", "data", w=270),
+        Node(150, 520, "Page checksums", "CRC32C per 4 KiB", "data", w=270),
     ]
-    root = Node(560, 250, "Root node", "top 10 bits of the gram", "data")
-    mid = Node(560, 340, "Mid node", "next 10 bits", "data")
-    block = Node(560, 430, "Block", "last 12 bits, 4,096 grams", "data")
+    value = Node(610, 520, "Four bytes", "w x y z", "data", w=200)
+    row = Node(610, 430, "Row", "w x y or x y z", w=230)
+    place = Node(610, 340, "Place", "how many entries, and where", w=230)
+    entries = Node(610, 250, "Entries", "keep those with the fourth byte", w=250)
     edges = [
-        arrow(sections[2], root, "root offset", route="rl"),
-        arrow(root, mid, "child"),
-        arrow(mid, block, "child"),
-        arrow(block, sections[1], "list offset", route="rr", at=0.5),
+        arrow(value, row, "lower of x and y"),
+        arrow(row, place, "24 bits"),
+        arrow(place, entries, "offset"),
+        arrow(sections[3], place, "read"),
+        arrow(sections[2], entries, "read"),
+        arrow(value, entries, "fourth byte", route="rr"),
     ]
     picture(
         "segment-layout",
-        "Segment layout and a gram lookup",
-        "A segment is one file: a header (232 bytes for the usual 8 sections) with a CRC32C for every "
-        "section, the posting lists of g4, w4 and g3 grams in gram order, a "
-        "directory per gram kind, the file ids with their sha256 and sizes, "
-        "and optional slice and unit sections. A lookup goes from the "
-        "directory's root node by the top 10 bits of the gram to a mid node "
-        "by the next 10 bits and a block by the last 12, which gives the "
-        "offset of the gram's posting list.",
-        800,
-        520,
-        sections + [root, mid, block],
+        "Segment layout and the lookup of four bytes",
+        "A segment is one file: a header page with a digest, a bit table for "
+        "packed files if there are any, the rows with one or two bytes and a "
+        "file per entry, the directory that tells where each row is, tables "
+        "with the size and catalog id of every file, and a checksum per page. "
+        "A lookup of four bytes w x y z takes the lower of x and y as the "
+        "centre. The centre and the bytes at its sides are the row: the "
+        "directory says how many entries it has and where they are. The "
+        "fourth byte picks the entries of these four bytes among them.",
+        880,
+        610,
+        sections + [value, row, place, entries],
         edges,
-        ["data", "gate"],
+        ["compute", "data", "gate"],
     )
 
 
 def build_flow():
-    manifest = Node(100, 70, "Manifest", "files in id order", "data")
-    workers = Node(330, 70, "Workers", "read, collect grams")
-    runs = Node(570, 70, "Runs", "sorted, on scratch", "data")
-    final = Node(810, 70, "Final merge", "whole partitions")
-    segment = Node(1060, 70, "Segment", "checked, hard-linked", "data")
-    passes = Node(570, 210, "Merge passes", "while over --fan-in")
-    checkpoint = Node(810, 210, "Checkpoint", "resume point", "data")
+    manifest = Node(100, 70, "Manifest", "files, largest first", "data")
+    workers = Node(340, 70, "Workers", "read once")
+    partitions = Node(600, 70, "4,096 partitions", "in memory", "data")
+    writers = Node(860, 70, "Writers", "count, place, write")
+    segment = Node(1110, 70, "Segment", "synced, hard-linked", "data")
+    pieces = Node(860, 210, "Pieces", "on scratch", "gate")
+    merge = Node(1110, 210, "Merge", "if there are pieces", "gate")
     edges = [
         arrow(manifest, workers, "files"),
-        arrow(workers, runs, "spill"),
-        arrow(runs, final, "merge"),
-        arrow(final, segment, "gram order"),
-        arrow(runs, passes, "too many runs", both=True),
-        arrow(final, checkpoint, "progress", dashed=True),
+        arrow(workers, partitions, "entries"),
+        arrow(partitions, writers, "entries"),
+        arrow(writers, segment, "all fits"),
+        arrow(writers, pieces, "memory is full"),
+        arrow(pieces, merge, "rows"),
+        arrow(merge, segment, "rows"),
     ]
     picture(
         "build-flow",
         "How a segment is built",
-        "Workers read the manifest's files in id order and collect gram and "
-        "file pairs, spilling each full buffer as a sorted run on scratch. "
-        "While there are more runs than --fan-in, merge passes combine "
-        "neighbouring runs. The final merge encodes whole partitions, writes "
-        "the segment in gram order and records a checkpoint so an interrupted "
-        "build can carry on. The segment is checked and published with a "
-        "hard link.",
-        1170,
+        "Workers read each file of the manifest once and deal its entries "
+        "out to 4,096 partitions in memory. Writers count each "
+        "partition's rows, put every entry in its place and write them to the "
+        "segment. If the memory given is full before the last file, what is "
+        "there is written as a piece on scratch, the workers carry on, and "
+        "the pieces are merged at the end. The segment is synced and "
+        "published with a hard link.",
+        1230,
         310,
-        [manifest, workers, runs, final, segment, passes, checkpoint],
+        [manifest, workers, partitions, writers, segment, pieces, merge],
         edges,
-        ["compute", "data"],
+        ["compute", "data", "gate"],
     )
 
 
 def compaction_flow():
     inputs = [Node(110, 60 + i * 80, f"Segment {i + 1}", "immutable", "data") for i in range(3)]
-    workers = Node(380, 140, "Partition workers", "one partition at a time", w=220)
-    output = Node(710, 140, "New segment", "checked, hard-linked", "data", w=200)
-    scratch = Node(380, 280, "Scratch", "s2-compact-NAME", "data", w=220)
+    workers = Node(390, 140, "Workers", "a partition at a time", w=220)
+    output = Node(720, 140, "New segment", "synced, hard-linked", "data", w=200)
     edges = [
-        arrow(inputs[0], workers, "lists", route="rt", shift=(0, -40)),
-        arrow(inputs[1], workers, "lists"),
-        arrow(inputs[2], workers, "lists", route="rb", shift=(0, -40)),
+        arrow(inputs[0], workers, "rows", route="rt", shift=(0, -40)),
+        arrow(inputs[1], workers, "rows"),
+        arrow(inputs[2], workers, "rows", route="rb", shift=(0, -40)),
         arrow(workers, output, "ids shifted"),
-        arrow(workers, scratch, "work files", both=True),
     ]
     picture(
         "compaction-flow",
         "How compaction works",
-        "Compaction reads the posting lists of several immutable segments one "
-        "gram partition at a time, puts each gram's lists end to end with the "
+        "Compaction reads the rows of several immutable segments one "
+        "partition at a time, puts the entries of each row together with the "
         "ids of each later input shifted by the files before it, and writes "
-        "one new segment, which is checked and published with a hard link. "
-        "Work files live in a scratch directory named s2-compact-NAME.",
-        840,
-        370,
-        inputs + [workers, output, scratch],
+        "one new segment, which is synced and published with a hard link.",
+        850,
+        310,
+        inputs + [workers, output],
         edges,
         ["compute", "data"],
     )
@@ -700,31 +705,34 @@ def compaction_flow():
 
 def query_flow():
     ir = Node(90, 70, "Query IR", "JSON", "data")
-    plan = Node(310, 70, "Plan", "grams and sizes")
-    lookup = Node(550, 70, "Directory lookup", "per gram", w=190)
-    lists = Node(800, 70, "Posting lists", "per gram", "data")
-    combine = Node(800, 210, "Combine", "and: shortest first", w=190)
-    sizes = Node(560, 210, "Sizes", "size leaves", "data")
-    ids = Node(1040, 210, "Candidate ids", "sorted, distinct", "data", w=170)
+    plan = Node(320, 70, "Plan", "shortest row first")
+    counts = Node(320, 210, "Directory", "entries per row", "data")
+    lookup = Node(580, 70, "Row lookup", "row by row", w=190)
+    rows = Node(580, 210, "Rows", "bytes and files", "data", w=190)
+    left = Node(870, 70, "Files left", "one bit per file", "data", w=190)
+    checks = Node(870, 210, "Tiles, sizes", "packed files, filesize", "data", w=210)
+    ids = Node(1130, 70, "Candidate ids", "sorted, distinct", "data", w=170)
     edges = [
         arrow(ir, plan, "nodes"),
-        arrow(plan, lookup, "grams"),
-        arrow(lookup, lists, "offsets"),
-        arrow(lists, combine, "lists"),
-        arrow(sizes, combine, "ranges"),
-        arrow(combine, ids, "ids"),
+        arrow(counts, plan, "how many"),
+        arrow(plan, lookup, "rows"),
+        arrow(rows, lookup, "files"),
+        arrow(lookup, left, "and, or", both=True),
+        arrow(checks, left, "rule out"),
+        arrow(left, ids, "ids"),
     ]
     picture(
         "query-flow",
         "How a query runs",
-        "The planner turns the query's nodes into gram lookups and size "
-        "ranges. Each gram's directory lookup gives the offset of its posting "
-        "list. The lists are combined, intersections shortest first, and "
-        "filtered by the size column, and the result is sorted, distinct "
-        "catalog ids.",
-        1150,
+        "The planner finds the row of every four bytes of a literal and asks "
+        "the directory how many entries each has. Rows are read with the "
+        "shortest first, and each leaves fewer files, kept as one bit per "
+        "file, until none are left or all rows are done. Tiles rule out "
+        "packed files and the size table rules out files by size. The "
+        "catalog ids of what is left are returned sorted, each once.",
+        1240,
         300,
-        [ir, plan, lookup, lists, combine, sizes, ids],
+        [ir, plan, counts, lookup, rows, left, checks, ids],
         edges,
         ["compute", "data"],
     )
@@ -733,21 +741,21 @@ def query_flow():
 def fast_copy_layout():
     seg = [
         Node(130, 90, "Header", "", "data", w=180),
-        Node(350, 90, "Posting lists", "most of the bytes", "data", w=190),
-        Node(570, 90, "Directories", "", "data", w=180),
-        Node(790, 90, "File ids, sizes", "", "data", w=180),
+        Node(350, 90, "Rows and tiles", "most of the bytes", "data", w=190),
+        Node(570, 90, "Directory", "", "data", w=180),
+        Node(790, 90, "File tables", "", "data", w=180),
     ]
     fast = [
         Node(130, 230, "Header", "byte-identical", "gate", w=180),
-        Node(570, 230, "Directories", "", "gate", w=180),
-        Node(790, 230, "File ids, sizes", "", "gate", w=180),
+        Node(570, 230, "Directory", "", "gate", w=180),
+        Node(790, 230, "File tables", "", "gate", w=180),
     ]
     query = Node(350, 370, "Query", "with --fast-dir", w=190)
     edges = [
         arrow(seg[0], fast[0], "copied"),
         arrow(seg[2], fast[1], "copied"),
         arrow(seg[3], fast[2], "copied"),
-        arrow(seg[1], query, "postings", at=0.3),
+        arrow(seg[1], query, "rows", at=0.3),
         arrow(fast[1], query, "lookups", route="br"),
     ]
     body = (
@@ -760,9 +768,9 @@ def fast_copy_layout():
         "fast-copy-layout",
         "Fast copy layout",
         "A fast copy, kept on a fast disk, holds the segment's header byte "
-        "for byte and every section except the posting lists. A query given "
-        "--fast-dir reads directories, file ids and sizes from the copy and "
-        "only the posting lists from the segment on the large disk.",
+        "for byte and every section except the rows and the tiles. A query "
+        "given --fast-dir reads the directory and the tables per file from "
+        "the copy and only rows and tiles from the segment on the large disk.",
         1140,
         460,
         body,
@@ -772,51 +780,27 @@ def fast_copy_layout():
 def charts():
     bars(
         "perf-size",
-        "Index size in bytes per corpus byte (lower is better)",
+        "Index size in bytes per input byte (lower is better)",
         [
-            ("1.x, four held-out indexes", 1.42, None, "{:.2f}"),
-            ("Now, 3,900 files", None, 1.19, "{:.2f}"),
-            ("Now, 1M files (estimate)", None, 0.86, "at most {:.2f}"),
+            ("2,000 malware files", 1.06, 0.79, "{:.2f}"),
+            ("40,000 small files", 1.89, 0.65, "{:.2f}"),
         ],
-        "1M files: calibrated from slices",
+        "same files, same machine, estimate",
         keys=("1.x", "now"),
     )
     bars(
-        "perf-cold-lookup",
-        "Cold lookup of one rule in milliseconds (lower is better)",
-        [
-            ("p50", 33.8, 14.4, "{:.1f} ms"),
-            ("p95", 79.2, 36.1, "{:.1f} ms"),
-        ],
-        "6.4 GB segment, signator rules",
-        keys=("default read-ahead", "random-access advice"),
-    )
-    bars(
-        "perf-query-latency",
-        "Warm time for a whole rule set in seconds (lower is better)",
-        [
-            ("Signator, 1,687 rules", 9.21, 6.77, "{:.2f} s"),
-            ("Signature-base", 25.7, 22.0, "{:.1f} s"),
-            ("Elastic", 5.48, 4.49, "{:.2f} s"),
-        ],
-        "Malpedia",
-        keys=("without probe", "with probe"),
-    )
-    bars(
         "perf-fast-copy",
-        "Slow-disk requests per cold rule (lower is better)",
+        "Time of one cold rule in milliseconds (lower is better)",
         [
-            ("Signator", 150.5, 40.5, "{:.1f}"),
-            ("Signature-base", 129.8, 26.7, "{:.1f}"),
-            ("Elastic", 66.0, 16.5, "{:.1f}"),
+            ("p50", 2.5, 1.4, "{:.1f} ms"),
+            ("p95", 14.3, 8.1, "{:.1f} ms"),
         ],
+        "1.77 GB segment, 400 rules, estimate",
         keys=("segment only", "with fast copy"),
     )
 
 
 if __name__ == "__main__":
-    for stale in ("deep-dive-build", "deep-dive-query", "perf-build-speed"):
-        (OUT / f"{stale}.svg").unlink(missing_ok=True)
     overview()
     for page, focus in WHERE.items():
         overview(f"where-{page}", focus)

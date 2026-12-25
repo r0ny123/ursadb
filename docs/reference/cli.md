@@ -3,7 +3,7 @@
 This page lists every `ursadb` subcommand, its arguments and options, and what it prints.
 
 !!! info "In short"
-    - `build` and `compact` write segments; `fast-copy` writes a fast copy; `info`, `verify` and `dump-postings` inspect one.
+    - `build` and `compact` write segments; `fast-copy` writes a fast copy; `info` and `verify` inspect one.
     - `select`, `dump-rules` and `bench` run queries. `select` prints whether the query finished, then the candidate catalog ids.
     - Exit status is 0 on success and 1 on any error, with the message on standard error.
 
@@ -13,7 +13,6 @@ ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ursadb fast-copy SEGMENT FAST_DIR
 ursadb info SEGMENT [--fast-dir FAST_DIR]
 ursadb verify SEGMENT [--fast-dir FAST_DIR]
-ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX] [--fast-dir FAST_DIR]
 ursadb select [--deadline-ms MS] [--fast-dir FAST_DIR] IR_JSON SEGMENT...
 ursadb dump-rules [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
 ursadb bench [--warmup N] [--iters N] [--deadline-ms MS] [--fast-dir FAST_DIR] RULES_JSONL SEGMENT...
@@ -25,7 +24,7 @@ ursadb help | --help | --version
 - On success `ursadb` exits with status 0. On any error it prints `ursadb: MESSAGE` to standard error and exits with status 1. Wrong arguments print the usage text the same way.
 - `ursadb --help` (or `-h`, or `ursadb help`) prints the usage text and `ursadb --version` (or `-V`) prints the tool and segment format versions, both with status 0. `ursadb` with no arguments, or with arguments it does not understand, prints the usage text and exits with status 1. Subcommands have no help of their own.
 - Every subcommand takes its options anywhere after the subcommand, before or after the paths. Every argument that starts with `--` is read as an option, so a path cannot start with `--`.
-- `--fast-dir FAST_DIR` makes a command that reads segments take everything but the posting lists from each segment's [fast copy](#ursadb-fast-copy) in `FAST_DIR`. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment.
+- `--fast-dir FAST_DIR` makes a command that reads segments take everything but the rows and tiles from each segment's [fast copy](#ursadb-fast-copy) in `FAST_DIR`. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment.
 - An `IR_JSON` or `RULES_JSONL` of `-` is read from standard input.
 - Output is tab-separated text, except `dump-rules`, which prints JSON Lines.
 
@@ -35,28 +34,24 @@ ursadb help | --help | --version
 ursadb build SEGMENT MANIFEST [OPTION...]
 ```
 
-Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` holds exactly these files and passes `ursadb verify`. See [Build and update an index](../guides/build-an-index.md).
+Builds a new segment at `SEGMENT` from the files listed in `MANIFEST`. Fails if `SEGMENT` exists. The segment is synced to disk before it appears at `SEGMENT`, but not read back; [`ursadb verify`](#ursadb-verify) does that. An interrupted build carries on when the same command is run again. Running a finished build again succeeds without writing anything, as long as `SEGMENT` was made from exactly these files with the same options and its checksums hold. See [Build and update an index](../guides/build-an-index.md).
 
 `MANIFEST` has one line per file: `CATALOG_ID<tab>PATH`, `CATALOG_ID:zstd<tab>PATH` for a sample stored as checksummed zstd frames, which is indexed as the bytes they hold, or `CATALOG_ID:zstd@OFFSET+LENGTH<tab>PATH` for such frames at that byte range of a pack file. `CATALOG_ID` is an unsigned 64-bit integer. A line without a tab, a blank line included, fails with `ursadb: manifest line without a tab`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--partitions A..B[/STEP]` | all | Index only partitions `A`, `A+STEP`, ... below `B` of the 4096 gram partitions. Makes a partial segment, for measurement only. |
-| `--workers N` | one per core, at most 8 | Scanning and merging threads. |
-| `--run-mib N` | 128 | MiB of pairs a worker sorts at once. Peak memory can reach about twice this on skewed input. |
-| `--fan-in N` | 256 | Runs merged at once, at least 2. A resumed build must use the value it started with. |
+| `--workers N` | one per core, at most 8 | Threads. With one, the same files give the same bytes every time on the same processor; with more, the order inside rows varies. |
+| `--memory-mib N` | 4096 | MiB of memory to work in. What does not fit is built in pieces, which are then merged. The least it can work in is about 45 MiB per worker and 64 MiB. |
 | `--scratch DIR` | the directory of `SEGMENT` | Where the build makes its working directory, `s2-build-NAME`. Created if missing. Must be on the filesystem of `SEGMENT`. |
-| `--chunk-bytes N` | off | Index content-defined chunks of about `N` bytes, each distinct one once, so that a query can ask for grams within 256 bytes of one another. `N` is at least 1020. See [chunked segments](../guides/chunked-segments.md). |
-| `--reference` | off | Use the single-threaded in-memory reference builder. It does not resume and prints nothing. |
+| `--chunk-bytes N` | off | Index content-defined chunks of about `N` bytes, each distinct one once (once per piece, if the build needs pieces), so that a query can ask for bytes within 256 bytes of one another. `N` is at least 1020. See [chunked segments](../guides/chunked-segments.md). |
 
-Output, unless `--reference`:
+Output:
 
 | Line | Meaning |
 | --- | --- |
 | `files` | Files in the manifest. |
 | `segment bytes` | Size of the finished segment. |
-| `written bytes` | All bytes the build wrote, as a multiple of the segment, then split into runs spilled by workers (and the file table), runs written by merge passes, and the output. The output counts directories and the size column twice: they are spooled first and copied into place. |
-| `peak scratch bytes` | Most disk in use at once, the unpublished segment included, and as a multiple of the segment. |
+| `pieces` | How many pieces the build was made of because of `--memory-mib`, 0 for a build in one go, and their bytes. |
 | `units` | Chunked builds only: unit count, chunk lengths and window. |
 | `input bytes` | Chunked builds only: bytes of all files, bytes of the distinct chunks, and their ratio. |
 
@@ -66,11 +61,11 @@ Output, unless `--reference`:
 ursadb compact SEGMENT INPUT... [--workers N] [--scratch DIR]
 ```
 
-Merges the `INPUT` segments into a new segment at `SEGMENT`, their files in the order given. The inputs must agree in capabilities and partitions. If chunked, they must also agree in chunk lengths and proximity window. They are taken as they are; `ursadb verify` checks one in full. An interrupted compaction starts over when the command is run again. See [Compact segments](../guides/compact-segments.md).
+Merges the `INPUT` segments into a new segment at `SEGMENT`. Either none of them is chunked, or all are, with the same chunk lengths. What is read of them is checked against its checksums; `ursadb verify` checks one in full. As for a build, the result is synced but not read back. An interrupted compaction starts over when the command is run again. See [Compact segments](../guides/compact-segments.md).
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--workers N` | one per core, at most 8 | Threads that merge gram partitions in parallel, each with a buffer of about 128 MiB. The result is byte-identical for any value. |
+| `--workers N` | one per core, at most 8 | Threads. |
 | `--scratch DIR` | the directory of `SEGMENT` | An existing directory on the filesystem of `SEGMENT` to work in. |
 
 Output: `files`, the number of files in the result, and `segment bytes`, its size.
@@ -81,9 +76,9 @@ Output: `files`, the number of files in the result, and `segment bytes`, its siz
 ursadb fast-copy SEGMENT FAST_DIR
 ```
 
-Writes `FAST_DIR/NAME.fast`, where `NAME` is the segment's file name: a copy of every section of the segment except its posting lists. A lookup does most of its disk requests in those sections, so the copy can live on a small, fast disk (an NVMe) while the segments stay on hard disks. Commands read it when given `--fast-dir FAST_DIR`. Run it again after a segment is replaced; an outdated copy is ignored, not used.
+Writes `FAST_DIR/NAME.fast` (`FAST_DIR` must exist), where `NAME` is the segment's file name: a copy of every section of the segment except its rows and tiles. Every lookup reads some of those sections, so the copy can live on a small, fast disk (an NVMe) while the segments stay on hard disks. Commands read it when given `--fast-dir FAST_DIR`. Run it again after a segment is replaced; an outdated copy is ignored, not used.
 
-The copy is about 0.15 GB per GB of indexed files on a large corpus, and a larger share of a small segment.
+The copy of a large segment is 20 MB, 16 bytes for each row of 128 entries or more, 16 bytes per file, and 1 byte per KiB of the segment: 30.0 MB for a segment of 1.77 GB with 2,000 files, 22.2 MB for one of 0.37 GB with 40,000. In a chunked segment it also holds the units.
 
 Output: `fast copy`, the path of the copy and its size in bytes.
 
@@ -97,15 +92,15 @@ Opens the segment, checks its header, and prints, one per line:
 
 | Line | Meaning |
 | --- | --- |
-| `version` | Format major version: 1. |
-| `capabilities` | Gram kinds indexed (`g4`, `w4`, `g3`) and `size` if the segment has a size column. |
-| `partitions` | Partial segments only: the slice, as `START..END/STEP`. |
+| `version` | Format version: 3. |
+| `digest` | SHA-256 that stands for the whole content of the segment. |
 | `files` | Number of files. |
+| `packed tiles` | Stretches of up to 8 MiB of files that look random. |
+| `entries` | Entries in all rows. |
 | `units`, `input bytes` | Chunked segments only, as printed by `ursadb build`. |
 | `bytes` | Size of the segment file. |
 | `fast copy` | `in use` when `--fast-dir` found a current copy, otherwise `none`. |
-| `g4`, `w4`, `g3` | Bytes of that kind's postings and directory sections. |
-| `section` table | For each section: name, offset, length in bytes and CRC32C, in hex. The units section of a chunked segment is listed last as `units`. |
+| `section` table | For each section: name, offset and length in bytes. See [Segment file format](segment-format.md#sections). |
 
 ## ursadb verify
 
@@ -113,23 +108,7 @@ Opens the segment, checks its header, and prints, one per line:
 ursadb verify SEGMENT [--fast-dir FAST_DIR]
 ```
 
-Reads the whole segment and accepts it only if it is, byte for byte, what a writer produces for its contents. Prints nothing on success. See [Verify a segment](../guides/verify-a-segment.md).
-
-## ursadb dump-postings
-
-```text
-ursadb dump-postings SEGMENT g4|w4|g3 [GRAM_HEX] [--fast-dir FAST_DIR]
-```
-
-Prints the posting list of the gram `GRAM_HEX`, or of every gram of that kind in ascending order. Each line is the gram key as 8 hex digits, a tab, and the ids separated by spaces. The ids are the segment's own file ids, from 0 in manifest order, not catalog ids. In a chunked segment, g4 and w4 lists hold unit ids. A gram with no list prints nothing. `KIND` is `g4`, `w4` or `g3`; a g3 key is 3 bytes, so ask for `7f454c`, not `7f454c46`.
-
-```sh
-ursadb dump-postings bin.seg g4 7f454c46 | cut -c1-60
-```
-
-```text
-7f454c46	1 2 3 7 8 9 10 11 12 13 14 15 17 18 27 28 29 30 31
-```
+Reads the whole segment, checks every page against its checksum and that everything in it points to where it may. A fast copy in use is checked too. Prints nothing on success. See [Verify a segment](../guides/verify-a-segment.md).
 
 ## ursadb select
 

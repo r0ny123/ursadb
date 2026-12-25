@@ -11,21 +11,20 @@ ursadb build bin-chunked.seg files.tsv --chunk-bytes 4096
 ```
 
 ```text
-files	708
-segment bytes	767610595
-written bytes	1582522855	2.06x segment	spills 693261509 + merge passes 0 + output 889261346
-peak scratch bytes	901850441	1.17x segment
-units	248710	chunks of 1024..32768 bytes, about 4096	window 256
-input bytes	660726959	in distinct chunks 639138677	1.03x
+files	777
+segment bytes	830251800
+pieces	0	0 bytes
+units	287570	chunks of 1024..32768 bytes, about 4096	window 256
+input bytes	777879247	in distinct chunks 752020368	1.03x
 ```
 
-These figures come from the 708 files of `/usr/bin` (661 MB) on one Linux machine. The `units` line gives the number of units, the chunk lengths and the window: 256 bytes, the longest span a `near` can narrow. The `input bytes` line compares all input bytes with the bytes of the distinct chunks.
+These figures come from the 777 files of `/usr/bin` (778 MB) on one Linux machine. The `units` line gives the number of units, the chunk lengths and the window: 256 bytes, the longest span a `near` can narrow. The `input bytes` line compares all input bytes with the bytes of the distinct chunks.
 
 `N` must be at least 1020, so that the shortest chunk (`N/4`) is at least 255 bytes, one less than the window. `8N` must fit in 32 bits, so the largest value is 536870911. The exact limit is in [Limits](../reference/limits.md#hard-limits). A chunked segment is larger than a plain one; [Limits](../reference/limits.md#costs-to-plan-for) compares the two on the same input.
 
 ## How it works
 
-A chunked build cuts every file into chunks with a content-defined rolling hash. Where a cut falls depends only on the bytes since the previous cut, so equal content in two files is mostly cut the same way, even at different offsets. Chunks are about `N` bytes long, at least `N/4` and at most `8N`; a file's last chunk is whatever is left. Equal chunks are indexed once, whichever files they are in.
+A chunked build cuts every file into chunks with a content-defined rolling hash. Where a cut falls depends only on the bytes since the previous cut, so equal content in two files is mostly cut the same way, even at different offsets. Chunks are about `N` bytes long, at least `N/4` and at most `8N`; a file's last chunk is whatever is left. Equal chunks are indexed once, whichever files they are in. A build in pieces does this per piece.
 
 A string can straddle a cut, so between each chunk and the next the build also indexes a seam: the last 255 bytes of the first chunk and the first 255 bytes of the next. Since every chunk but a file's last is at least 255 bytes long, any 256 bytes of a file lie whole in one chunk or in one seam. Chunks and seams together are the segment's units.
 
@@ -36,9 +35,9 @@ flowchart LR
 
 *Notice that a seam sits on each cut, so any string of up to 256 bytes that crosses a cut lies whole in one seam.*
 
-In a chunked segment, the g4 and w4 lists hold unit ids instead of file ids, and a units section maps each unit to the files it is in. The g3 lists still hold file ids: a 3-byte string says little on its own, and listing units for every one would cost more than everything else.
+The rows of a chunked segment hold unit ids instead of file ids, and a units section maps each unit to the files it is in.
 
-Outside `near`, a query takes each g4 or w4 list to the files of its units before combining anything, so every node means what it means on a plain segment. A unit list much longer than the files still in hand is left out instead; that can only add candidates, never drop a true match. Inside a `near` whose span is at most the window, the node is evaluated on units: its literals must be found in the same unit. Any `span` bytes of a file lie in one unit, so a file where the literals really are that close is always found. [Query engine](../internals/query-engine.md) explains when a unit list is left out.
+Outside `near`, each literal is looked up in units and taken to their files before anything is combined, so every node means what it means on a plain segment. Inside a `near` whose span is at most the window, the whole node is evaluated on units: its literals must be found in the same unit. Any `span` bytes of a file lie in one unit, so a file where the literals really are that close is always found.
 
 ## Ask for strings near each other
 
@@ -52,8 +51,8 @@ This asks for files where `GLIBC_2` and `malloc` may occur within some 64 consec
 
 | Query | Plain segment | Chunked segment |
 | --- | --- | --- |
-| `and` of both literals | 353 | 353 |
-| the same inside `near`, span 64 | 353 | 289 |
+| `and` of both literals | 414 | 414 |
+| the same inside `near`, span 64 | 414 | 343 |
 
 The node inside `near` may use only `lit`, `and` and `or`, so this is valid too:
 
@@ -61,11 +60,11 @@ The node inside `near` may use only `lit`, `and` and `or`, so this is valid too:
 {"near": {"or": [{"lit": "474c4942435f32"}, {"lit": "6d616c6c6f63"}]}, "span": 128}
 ```
 
-3-byte literals inside `near` are checked against whole files. On a plain segment, `near` gives the same answer as the node inside it. It narrows only on a chunked segment, and only when the span, and every literal in the node, is at most 256 bytes long. Longer spans and longer literals still work, but they do not narrow.
+On a plain segment, `near` gives the same answer as the node inside it. It narrows only on a chunked segment, and only when the span, and every literal in the node, is at most 256 bytes long. Longer spans and longer literals still work, but they do not narrow.
 
 ## Limits
 
-- Chunked segments [compact](compact-segments.md) only with chunked segments of the same chunk lengths. A compacted chunked segment sets a new required format bit, so older `ursadb` and mquery builds refuse to open it.
+- Chunked segments [compact](compact-segments.md) only with chunked segments of the same chunk lengths.
 - The window is fixed at 256 bytes; only the chunk length can be chosen.
 - A resumed chunked build must use the same `--chunk-bytes`.
 
