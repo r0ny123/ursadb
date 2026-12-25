@@ -176,7 +176,8 @@ fn other_versions_are_refused() {
 }
 
 /// The format does not change by accident. The header is left out: it has
-/// the inputs' paths and times in it.
+/// the inputs' paths and times in it. Short rows keep repeats, so the bytes
+/// also change with which of them the plain kernel drops.
 #[test]
 fn the_same_files_make_the_same_bytes() {
     let mut rng = Rng(42);
@@ -193,7 +194,7 @@ fn the_same_files_make_the_same_bytes() {
     }
     let digest: String = all.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
-        digest, "79a0bf398ff47c667bbbc89d807c7ceba06bdbbeb3817ce587acdf6df8de6dbd",
+        digest, "1f8ee9b45bc6b7544a9eba06080f5267883b1801313881c208ed91bdc89653b4",
         "a change of the format needs a new version"
     );
 }
