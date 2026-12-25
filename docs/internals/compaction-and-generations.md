@@ -1,15 +1,15 @@
 # Compaction and generations
 
-Compaction merges several immutable segments into one. This page explains why callers see successive immutable segment sets and follows one merge from inputs to a published output.
+Compaction merges several immutable segments into one. This page follows one merge from its inputs to the published segment, and explains why callers see successive sets of segments.
 
 !!! info "In short"
-    - ursadb has no generations; it only has segments. A caller such as mquery pins a list of segments and calls it a generation.
-    - Compaction puts its inputs end to end with shifted file ids, merging gram partitions in parallel, each worker with about 128 MiB of buffer.
-    - The output is written to a temporary file, checked and hard-linked into place; a killed compaction starts over.
+    - ursadb has no generations, only segments. A caller such as mquery pins a list of segments and calls that a generation.
+    - Rows are put together one partition at a time, so the size of the inputs does not matter to the memory it takes.
+    - The inputs are only read. The result appears at its path complete or not at all.
 
 ## What it does and where it sits
 
-The builder writes segments and compaction rewrites several of them as one; both use the same writer and publish path. The format they share is in [Segment format](segment-format.md), and the component sits under [Architecture](../concepts/architecture.md).
+A build that ran out of memory merges its pieces with the same code that `ursadb compact` runs on whole segments. The format is described in [Segment format](segment-format.md), and the component sits under [Architecture](../concepts/architecture.md).
 
 ![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb compact, which merges segments into one](../img/where-compaction.svg)
 
@@ -17,65 +17,70 @@ The builder writes segments and compaction rewrites several of them as one; both
 
 ## Before and now
 
-![Two panels with the same layout. Before: the C++ daemon merged datasets inside the 1.x database, walking every slot of their offset tables, and changed the database in place. Now: ursadb compact reads immutable segments, merges only the posting lists that exist, and writes one new checked and hard-linked segment](../img/compaction-before-after.svg)
+![Two panels with the same layout. Before: the C++ daemon merged datasets inside the 1.x database, walking every slot of their offset tables, and changed the database in place. Now: ursadb compact reads immutable segments, puts their rows together a partition at a time, and writes one new segment that is synced and hard-linked](../img/compaction-before-after.svg)
 
 *Notice that the inputs are only read now; before, the merge changed the database that readers used.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
-| What a merge walks | every slot of the 2^24-entry offset table, per dataset | the posting lists that exist, one partition at a time |
+| Memory | 9.97 GB at its peak for 56k files | about 100 MiB per worker, whatever the size |
 | Inputs | changed in place | read only; the caller deletes them when it no longer needs them |
 
-On 1.x, merging 20 datasets of 14k files into one took 47.6 s, and a merge of 56k files took 27.5 s with 9.97 GB peak memory. Now, compacting one segment and seven id-shifted copies, 8M files in all, took 79 s with 505 MiB peak memory (estimate). The two sides were measured on different data, so these show scale, not a ratio. See [Performance](../concepts/performance.md#build).
+On 1.x, merging 20 datasets of 14k files took 47.6 s, and a merge of 56k files 27.5 s. Now, merging 100 segments of 400 small files each (675 MB) takes 0.82 s with 327 MiB (estimate). The two were measured on different data, so they show scale, not a ratio. See [Performance](../concepts/performance.md#build).
 
 ## How it works
 
-![Three immutable input segments feed their posting lists to partition workers, which shift the ids of later inputs and write one new segment that is checked and hard-linked; work files go to a scratch directory named s2-compact-NAME](../img/compaction-flow.svg)
+![Three immutable input segments feed their rows to workers, which take one partition at a time, shift the ids of later inputs and write one new segment that is synced and hard-linked](../img/compaction-flow.svg)
 
 *Notice that the inputs are only read; nothing changes them.*
 
-The merge steps:
-
-1. `ursadb compact SEGMENT INPUT...` takes segments in the order given. They must agree on capabilities and partitions; if chunked, they must also agree on chunk lengths and proximity window.
-2. File ids are shifted by an offset per input so local ids stay dense in the result. Sizes, file id rows and gram postings follow the same offset.
-3. Workers merge gram partitions in parallel, each with about 128 MiB of buffer. A worker that exceeds that for one partition spills its lists to a scratch file under a `s2-compact-*` work directory.
-4. The writer writes a temporary file, checks its section checksums, hard links it to the final path and syncs the directory. The work directory is removed even on failure.
-5. For chunked inputs the result keeps units and seams and sets `CAP_UNIT_GROUPS`, with pairs of u32 values giving the end of each original file and unit range.
+1. **Check.** Either no input is chunked or all are, with the same chunk lengths and window. Files and units have to fit in 32 bits together.
+2. **Number.** The files of each input get the numbers after those of the inputs before it. Large segments are taken before small ones. Catalog ids stay as they are.
+3. **Read.** Each worker takes the next partitions, enough of them for about 16 MiB, and reads their rows from every input with one read per stretch, past the memory mapping. Every page is checked against its checksum.
+4. **Merge.** The entries of a short row are put one input behind the other, with the ids of later inputs raised. Long rows are decoded, sorted and coded again.
+5. **Release.** The memory of the tables that a worker is done with goes back to the system, so that many inputs do not add up.
+6. **Finish.** Tiles are put side by side, tables and header are written, and the file is synced and hard-linked to its path.
 
 ```mermaid
 flowchart LR
-    A[Input segments] --> B{Capabilities, slice, chunking agree?}
-    B -->|no| X[Refuse with mismatch]
-    B -->|yes| C[Shift file ids per input]
-    C --> D[Workers merge by partition, 128 MiB each]
-    D --> E[Spill oversized lists to s2-compact-*]
-    E --> F[Write temp, check CRCs]
-    F --> G[Hard link to final, sync dir]
+    A["Input segments"] --> B{"Chunked alike?"}
+    B -->|no| X["Refuse"]
+    B -->|yes| C["Number the files"]
+    C --> D["Merge a batch of partitions"]
+    D --> R["Release their memory"]
+    R -->|"partitions left"| D
+    R -->|"none left"| F["Tiles, tables, header, sync"]
+    F --> G["Hard link to final path"]
 ```
 
-*Notice that the agreement check runs first, so a bad set of inputs never reaches the writer.*
+*Notice that the check comes first, so a bad set of inputs is refused before anything is written.*
 
 ## Why it is faster
 
-The 1.x merge paid for every slot of its offset table whether a gram was present or not. A compaction now reads only the posting lists that exist. One thread writes about 52 MB/s of segment and verifies at about 72 MB/s, measured in a cloud container (estimate); see [Performance](../concepts/performance.md#build).
+A partition's rows lie next to each other in every input, so a worker reads them in a few stretches and nothing is looked up. Merging 40,000 small files from 10 or 100 segments takes 3 to 5 ns of CPU time per input byte, and 2,000 larger ones from 3 segments 2.2 ns, measured in a cloud container (estimate); see [Performance](../concepts/performance.md#build).
+
+The gain of a merged segment is in the queries: the lookups are made once instead of once per segment, and each segment that goes away takes its directory with it.
 
 ## Configuration
 
-Two flags control compaction: `--workers N` (one per core, at most 8) and `--scratch DIR` (an existing directory on the segment filesystem). See [CLI reference](../reference/cli.md). There is no generation flag; callers manage sets of segments themselves. Hard limits are in [Limits](../reference/limits.md), including 2^32 - 1 files per segment across all inputs. Chunked compaction needs `CAP_UNIT_GROUPS` on the format side; see [Segment format](segment-format.md).
+`--workers N` (one per core, at most 8) and `--scratch DIR` (an existing directory on the segment's filesystem); see the [CLI reference](../reference/cli.md#ursadb-compact). There is no generation flag; callers manage sets of segments themselves.
 
 ## Design decisions and trade-offs
 
-Immutable segments mean compaction reads old files and writes a new one instead of editing in place, so peak disk is roughly inputs plus output until the inputs are removed. File id offsets keep postings dense but add a mapping step. A killed compaction starts over rather than resuming, unlike a build; the work directory is cleaned on failure. Scratch must be on the segment filesystem for the hard-link publish to work.
+- **Inputs stay.** The disk holds inputs and output until the caller removes the inputs. In return, readers of the inputs notice nothing.
+- **Starting over.** A killed compaction begins again, unlike a build. It costs seconds to minutes, and its inputs are still there.
+- **No removal.** A merge cannot leave a file out. Build a new segment without it.
+- **Repeats stay.** If two inputs hold the same file, both entries are kept, under both ids. ursadb does not compare files.
 
 ## Edge cases and failure modes
 
-- Mismatch: inputs that disagree on capabilities, slice or chunking are refused before any work is written.
-- Kill during merge: the temporary file and work directory are left; rerunning the command starts the merge again from the beginning.
-- A damaged input: compaction takes its inputs as they are, so run `ursadb verify` on an input you do not trust first. The output is checked before it is published.
+- **Inputs chunked differently:** `segments are not all chunked in the same way`.
+- **Damaged input:** the merge fails with the page's checksum. Pages that are fine but were written wrong are not noticed; [`ursadb verify`](../guides/verify-a-segment.md) on an input checks that.
+- **Output exists:** `ursadb: PATH: entity already exists`, unless it is the result of this same merge, in which case the command succeeds.
 
 ## Related
 
+- [Compact segments](../guides/compact-segments.md)
+- [Builder and indexer](builder-and-indexer.md)
 - [CLI reference](../reference/cli.md)
-- [Limits](../reference/limits.md)
-- [What changed from 1.x](../concepts/what-changed.md)
 - [Performance](../concepts/performance.md)

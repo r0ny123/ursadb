@@ -34,7 +34,7 @@ Literals can be combined with `and`, `or` and file size conditions. This asks fo
 ]}
 ```
 
-Every node is defined in [Query IR](../reference/query.md). A result is a superset of the files that really match; [How the index narrows a search](../concepts/narrowing.md) explains why. The query engine turns each literal into gram lookups and combines the posting lists; see [Query engine](../internals/query-engine.md).
+Every node is defined in [Query IR](../reference/query.md). A result is a superset of the files that really match; [How the index narrows a search](../concepts/narrowing.md) explains why. The query engine looks up every four bytes of a literal and keeps the files that have them all; see [Query engine](../internals/query-engine.md).
 
 ## Run one query
 
@@ -48,8 +48,8 @@ The output is a `complete` line and then the candidate catalog ids, one per line
 ```text
 complete	true
 4
-19
-28
+46
+55
 ...
 ```
 
@@ -64,11 +64,12 @@ echo '{"lit": "474e5520636f72657574696c73"}' | ursadb select - bin.seg new.seg
 Commands that read segments take `--fast-dir DIR`. Make the copy once, then point each command at the directory:
 
 ```sh
+mkdir -p fast
 ursadb fast-copy bin.seg fast/
 ursadb select --fast-dir fast/ query.json bin.seg
 ```
 
-The copy holds the header and every section except the posting lists, so it can live on a small, fast disk while the segments stay elsewhere. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment. Run `ursadb fast-copy` again after a segment is replaced. `info`, `verify`, `dump-postings`, `dump-rules` and `bench` take the same option. `build`, `compact` and `fast-copy` do not.
+The copy holds the header and every section except the rows and tiles, so it can live on a small, fast disk while the segments stay elsewhere. A copy that is missing, outdated or unreadable is ignored, and those reads go to the segment. Run `ursadb fast-copy` again after a segment is replaced. `info`, `verify`, `dump-rules` and `bench` take the same option. `build`, `compact` and `fast-copy` do not.
 
 ## Set a deadline
 
@@ -97,8 +98,8 @@ ursadb dump-rules --fast-dir fast/ rules.jsonl bin.seg
 ```
 
 ```text
-{"ids":[24,74,81,82,86,91,92,93,130,132,140,199,276,361,468,475,521,530,561,633,635,636,638,639,656,657,658,660,666,669,685,686],"rule":"zstd"}
-{"ids":[219,361],"rule":"sqlite"}
+{"ids":[7,9,10,12,20,21,22,24,27,30,51,101,108,109,113,119,120,121,158,160,168,227,304,389,532,540,586,595,626,701,703,704,706,707,724,725,726,728,734,737,754,755],"rule":"zstd"}
+{"ids":[247,389],"rule":"sqlite"}
 ```
 
 ```sh
@@ -119,7 +120,7 @@ ursadb bench --warmup 1 --iters 10 --fast-dir fast/ rules.jsonl bin.seg
 rules=2	iters=10	samples=20	p50_ms=0.003	p95_ms=0.016	p99_ms=0.016	max_ms=0.018	incomplete=0
 ```
 
-`samples` is rules times iterations. `incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads. [Performance](../concepts/performance.md#warm-queries) has measurements for large rulesets.
+`samples` is rules times iterations. `incomplete` counts the runs that hit `--deadline-ms`. These numbers come from a warm page cache; a query on a cold cache waits for disk reads. [Performance](../concepts/performance.md#queries) has measurements for large rulesets.
 
 ## Related
 

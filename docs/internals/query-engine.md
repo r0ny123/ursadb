@@ -3,13 +3,13 @@
 The query engine evaluates a query tree against one or more immutable segments and returns candidate file ids. It does not run YARA and does not decide real matches; this page follows a query from the CLI or Python to those ids.
 
 !!! info "In short"
-    - A query tree is planned into gram lookups and size checks, then read from the directory and posting lists.
-    - The lists of an `and` are taken shortest first; a small candidate set probes a long Elias-Fano list instead of decoding it.
-    - A deadline, checked every 4,096 ids, bounds the work; a query that runs out of time says it is incomplete.
+    - Every four bytes of a literal are a value to look up. A byte per row says how rare each is, and the rarest is looked up first.
+    - What is left after a lookup is one bit per file. As soon as no bit is left, the rest is skipped.
+    - A deadline bounds the work; a query that runs out of time says that it is incomplete.
 
 ## What it does and where it sits
 
-The query engine reads the segment format written by the builder; together they are the two sides of [Architecture](../concepts/architecture.md). The query language itself is defined in [Query IR reference](../reference/query.md).
+The query engine reads the [segment format](segment-format.md) written by the builder; together they are the two sides of [Architecture](../concepts/architecture.md). The query language itself is defined in [Query IR reference](../reference/query.md).
 
 ![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb select, which reads segments and returns candidate ids](../img/where-query-engine.svg)
 
@@ -17,77 +17,78 @@ The query engine reads the segment format written by the builder; together they 
 
 ## Before and now
 
-![Two panels with the same layout. Before: a query went over ZMQ to the daemon, which copied its state, planned per dataset, looked grams up in offset tables and kept the results in an iterator. Now: the query is parsed once in the caller, each segment compiles a plan from its capabilities, directory lookups read the posting lists, and the candidate ids are returned to the caller](../img/query-before-after.svg)
+![Two panels with the same layout. Before: a query went over ZMQ to the daemon, which copied its state, planned per dataset, looked grams up in offset tables and kept the results in an iterator. Now: the query is parsed once in the caller, each segment tells how many entries every row has, rows are read with the fewest entries first, and the candidate ids are returned to the caller](../img/query-before-after.svg)
 
 *Notice that the daemon's per-request state copy and its iterator are gone: the ids go straight back to the caller.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
-| Per request | a copy of the daemon's state, 45.6% of request time | no state snapshot; the query runs in the caller |
-| Planning | once per dataset, up to 48% of slow-query time on 7 datasets | the query is parsed once; a small plan is compiled per segment from its capabilities |
+| Per request | a copy of the daemon's state, 45.6% of request time | no state; the query runs in the caller |
+| Planning | once per dataset, up to 48% of slow-query time on 7 datasets | the query is parsed once; each segment is asked for the counts of its rows |
 | Results | an iterator kept in the daemon, drained with `pop` | ids returned to the caller |
 
-The 1.x figures are from profiles of the removed daemon; see [Performance](../concepts/performance.md#warm-queries).
+The 1.x figures are from profiles of the removed daemon; see [Performance](../concepts/performance.md#queries).
 
 ## How it works
 
-![The planner turns the query's nodes into gram lookups and size ranges; each directory lookup gives the offset of a posting list; the lists are combined shortest first and filtered by the size column into sorted, distinct candidate ids](../img/query-flow.svg)
+![The planner finds the row of every four bytes of a literal and asks the directory how many entries it has; rows are read shortest first and leave fewer files each time, kept as one bit per file; tiles and sizes rule out more; the catalog ids of what is left are returned](../img/query-flow.svg)
 
-*Notice that the size column filters ids after the gram lists are combined.*
+*Notice that the planner reads the directory only: about a byte per row, before any row is touched.*
 
-The path:
-
-1. Parse the IR. Nodes are `"all"`, `{"lit": HEX}`, `{"filesize_lt": N}`, `{"filesize_le": N}`, `{"size": [[LO, HI], ...]}`, `{"and": [...]}`, `{"or": [...]}`, `{"min": K, "of": [...]}` and `{"near": NODE, "span": N}`. `near` accepts only lit, and and or children. Unknown nodes are errors, truncated to 200 characters.
-2. Build a gram plan. A literal of 4 bytes or more becomes an AND of exact g4 grams plus w4 windows; 3 bytes use g3; sizes use the size column. If the segment lists packed files, they get a second plan, with g3 grams and one g4 gram in eight ([Query IR](../reference/query.md#gram-kinds)), and the result is the union of both. With no usable gram the node is `all`, and a deadline that expires returns `complete=false`.
-3. Resolve directory entries first, walking the three levels of 10 + 10 + 12 bits, then read posting tags. In an AND, a missing gram gives an empty result without reading any tags.
-4. Sort AND lists by count and decode shortest first. When one list is more than 16 times shorter than the other, intersect in place with binary searches. On a plain segment, a candidate set of up to 32 ids probes a whole Elias-Fano list directly instead of decoding it; a varint list or a partial range is decoded. On a chunked segment, a g4 or w4 list holds unit ids; outside `near` each list is normally mapped to its files before it is combined. OR unions lists, `min K of` keeps ids seen in at least K children, and `near` narrows only on chunked segments when the span and longest literal fit the 256-byte window.
-5. Skip a unit list when its unit count divided by 64, rounded down, is more than the number of files still in hand, since mapping it would cost more than it could remove. Leaving a list out only keeps more files, so a chunked segment can return extra candidates where a plain one would not, but never fewer true matches.
-6. Check the deadline every 4,096 ids. With more than one segment and cold reads, evaluate up to 4 overlap groups in parallel. Catalog ids are mapped and prefetched in batches of 4,096.
-7. Return ids through `select`, `select_ids` (packed little-endian u64 bytes) or `select_count`, which counts the local ids and never maps them to catalog ids.
+1. **Parse.** Unknown nodes, keys and values are errors, never ignored, because ignoring one could drop a match or widen the result without a word.
+2. **Plan.** Every four bytes of a literal have a row, and an entry in it that every file with the literal has. If the literal has both bytes that belong in the entry, both are looked for. The directory tells about how many entries each row has. A known byte makes a look-up cheaper; the best one is the cost of the literal, and nodes are sorted by cost, so that the cheapest comes first in an `and`.
+3. **Look up.** The entries of a row that have the right bytes are turned into a bit per file and combined with the files that are left. The next row is only read if there still are any. In a sorted row, only the blocks around the right bytes are read. If only the byte after the row is known, the second of two, its entries are scattered over up to 256 places. A row of a million entries is not read for that if the literal has another one.
+4. **Combine.** `and` hands what is left from child to child. `or` asks each child only about files that no earlier child found. `min K of` keeps a set for "at least 1", "at least 2" and so on, and drops files that can no longer reach K.
+5. **Three bytes.** A literal of three bytes takes its whole row, or if that one is always empty, the entries with its first byte in the 256 rows that start with the other two.
+6. **Packed files.** A packed file is only in the common rows, those of text and those with a zero at one end. The other rows rule out other files only. Packed files that are left at the end are kept if some tile has all three-byte values of the literal, 256 bytes of it at a time.
+7. **Sizes** come last, because they look at each file that is left.
+8. **Return.** Catalog ids are read for the files that are left, sorted, and each returned once. `select_count` counts bits instead.
 
 ```mermaid
 flowchart TB
-    A[IR JSON] --> B[Plan gram keys and size checks]
-    B --> C[Resolve directory entries]
-    C --> D[Sort AND lists by count]
-    D --> E{"Plain segment, whole Elias-Fano list, 32 ids or fewer?"}
-    E -->|yes| F[Probe the list]
-    E -->|no| G[Decode lists and intersect]
-    F --> K{Count only?}
-    G --> K
-    K -->|yes| J[select_count]
-    K -->|no| H[Map to catalog ids]
-    H --> I[select / select_ids]
+    A["Rows of a literal, shortest first"] --> B{"Files left?"}
+    B -->|no| Z["No candidates, stop"]
+    B -->|yes| C{"Another row?"}
+    C -->|yes| D["Look the bytes up, keep files that have them"]
+    D --> B
+    C -->|no| E{"Packed files left?"}
+    E -->|yes| F["Keep those with a tile that has the literal"]
+    E -->|no| G["Candidates"]
+    F --> G
 ```
 
-*Notice that the probe branch avoids decoding a long list when the current candidate set is small.*
+*Notice that every step only removes files that cannot match, so stopping early or leaving a step out never loses one.*
 
-## Why it is faster
+**Chunked segments.** Rows hold units instead of files. Outside `near`, a literal is looked up in units and its result turned into files before anything else happens, so every node means what it does on a plain segment. A `near` whose span and literals fit the 256-byte window is evaluated on units as a whole and turned into files at the end.
 
-- **Short-candidate probe:** the warm time of the 1,687 Malpedia signator rules fell from 9.21 to 6.77 s (26.5%), and p95 per rule from 0.50 to 0.35 ms, with byte-identical output.
-- **Random-access advice:** marking the gram sections `MADV_RANDOM` cut a cold rule on a 6.4 GB segment from 33.8 to 14.4 ms at p50 and from 79.2 to 36.1 ms at p95, reading 1.36 MiB per rule instead of 25.4 MiB.
-- **Directory first, then batched reads:** one cold signator lookup over three segments got 2.33 times faster (95% CI 2.18 to 2.39), with warm time and index size unchanged.
+**Cold reads.** The engine notices when a query waited for the disk, by the major page faults of its thread. The next queries of the process then ask for the pages of the directory that they need ahead of using them, or for all of it if they need more than one page in eight, and evaluate up to four groups of segments at once. A process starts out this way. After eight queries without a fault it stops. It never changes a result.
 
-All measured in a cloud container (estimate); see [Performance](../concepts/performance.md#cold-lookups).
+## Why it is fast
+
+Looking the rarest bytes up first means that most rules are done after a few short rows. A pass of 6,460 rules over 2,000 files takes 0.51 s on one thread with the segment in memory, and over 40,000 small files 0.23 s. Measured in a cloud container (estimate); see [Performance](../concepts/performance.md#queries).
 
 ## Configuration
 
-Deadlines come from `--deadline-ms` on `select`, `dump-rules` and `bench`; `--fast-dir` chooses a fast copy. See [CLI reference](../reference/cli.md). The fixed bounds are in [Limits](../reference/limits.md#fixed-engine-constants): a 256-byte `near` window, a 3-byte minimum literal for any narrowing, the 32-id probe limit, the 64-units-per-file skip, a deadline check every 4,096 ids and at most 4 overlap groups. The IR vocabulary is in [Query IR reference](../reference/query.md).
+`--deadline-ms` on `select`, `dump-rules` and `bench`, and `deadline_ms` in Python, bound the time. `--fast-dir` chooses a [fast copy](fast-copy-and-io.md). The bounds that are fixed, such as three bytes as the shortest literal that narrows anything, are in [Limits](../reference/limits.md).
 
 ## Design decisions and trade-offs
 
-Results are a superset, so the caller's YARA-X scan makes the final decision. Random-access advice helps cold lookups but slowed a cold pass of 23,429 rules over a segment that fits in memory from 11.4 s to 18.0 s (estimate). The query is parsed once. Each segment compiles its own plan, because a segment's capabilities and chunk window decide which grams it can answer. A 32-id probe is preferred to a full decode only when the candidate set is small, since probing a long list would cost more.
+- **All rows of a literal, not a sample of them.** Rows after the first few are cheap, because few files are left and most rows are short. Each one removes files that a scan would otherwise open, which costs far more than a lookup.
+- **One bit per file.** For 40,000 files that is 5 KB, so combining sets is a pass over a few cache lines. For tens of millions of files it is a few megabytes per set, which is the price of large segments.
+- **Candidates are a superset.** The index knows that four bytes are in a file, not that they follow the four before them. The caller's YARA scan decides.
+- **A query sees one segment at a time.** Nothing is shared between segments, so they can be added and removed freely, and a query over many small ones repeats the lookups in each. [Compaction](compaction-and-generations.md) is the cure.
 
 ## Edge cases and failure modes
 
-- Deadline incomplete: the first output line is `complete false` and ids may be missing matches.
-- Bad IR: an unknown node, key, value or a `near` child that is not `lit`, `and` or `or` gives `invalid query: unsupported IR node ...`, truncated to 200 characters.
-- Missing gram in an AND: the result is empty and no posting tags are read.
-- `near` outside a chunked segment, or with a span beyond the window: it matches what its child matches.
+- **Deadline reached:** `complete` is false and ids may be missing. Treat the result as failed.
+- **Damaged page:** the query fails with `checksum mismatch in page N of PATH`. It never goes on without the page.
+- **Bad query:** `invalid query: unsupported IR node ...`, cut to 200 characters.
+- **Literals under three bytes, or `"all"`:** every file is a candidate.
+- **`near` on a plain segment, or with a span or literal beyond the window:** it matches what the node inside it matches.
 
 ## Related
 
 - [Query IR reference](../reference/query.md)
+- [How the index narrows a search](../concepts/narrowing.md)
 - [Limits](../reference/limits.md)
-- [CLI reference](../reference/cli.md)
 - [Performance](../concepts/performance.md)

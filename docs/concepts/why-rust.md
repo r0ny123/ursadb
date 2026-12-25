@@ -4,7 +4,7 @@ This page records why the C++ index server of ursadb 1.x was removed and what th
 
 !!! info "In short"
     - The daemon, its ZMQ command language and its mutable database are gone. Queries run in the calling process; from Python they run with the GIL released.
-    - A sparse directory per gram kind replaced a fixed 128 MiB offset table per index type.
+    - One set of rows for exactly four neighbouring bytes replaced four index types with a fixed 128 MiB offset table each.
     - Segments are immutable files: adding files writes a new segment, and compaction merges old ones.
 
 ## What it does and where it sits
@@ -21,8 +21,8 @@ This page records why the C++ index server of ursadb 1.x was removed and what th
 | --- | --- | --- |
 | Requests | text commands over ZMQ; each copied the daemon's state | a function call in the caller's process |
 | Results | an iterator kept in the daemon, drained with `pop` | candidate ids returned to the caller |
-| Offset table | 128 MiB per index type, 49% of a 7.26 GiB database | a sparse directory, sized by the grams present |
-| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | gram buffers sized by `--run-mib`; writes about 2.8 times its input on an 800-file build (estimate) |
+| Offset table | 128 MiB per index type, 49% of a 7.26 GiB database | a directory of about 20 MB per segment, 0.3 MB for a small one |
+| Build | peaked at 5,276 MiB and wrote 38.4 GiB for 3.83 GiB of input | works in `--memory-mib` and writes the segment once, about twice if it does not fit |
 
 The 1.x numbers were measured on the removed daemon over 56,355 benign files; see [Performance](performance.md).
 
@@ -34,14 +34,14 @@ The daemon's costs came from its shape, not its code:
 - **Fixed costs per index.** The 128 MiB offset table per index type was written whatever the dataset's size.
 - **A mutable database.** Builds and compactions changed shared files, so a crash or a slow command affected every reader.
 
-The current tool removes those steps instead of making them faster: there is no request to copy state for, no table of fixed size and nothing to lock, because published segments never change.
+The current tool removes those steps instead of making them faster: there is no request to copy state for, no large table per index and nothing to lock, because published segments never change.
 
 ## How a query works now
 
 1. The caller opens one or more segments with the CLI or the Python binding.
-2. The query is planned into gram lookups and size checks.
-3. Directory lookups find each gram's posting list in the memory-mapped segment.
-4. The lists are combined and the local ids mapped to catalog ids.
+2. The query is turned into rows to look up and size checks.
+3. Rows are read from the memory-mapped segment, those with the fewest entries first, until no file or no row is left.
+4. The files that are left are mapped to catalog ids.
 5. The caller scans those files. ursadb never runs YARA, before or now.
 
 The details are in [Query engine](../internals/query-engine.md).
@@ -50,7 +50,7 @@ The details are in [Query engine](../internals/query-engine.md).
 
 - **A library and a command, not a server.** Callers that keep segments open, such as mquery's workers, pay the open cost once. Callers that run the command pay it per call.
 - **Immutable segments.** In-place updates are gone; a caller adds a segment and merges later. Old segments stay readable until the caller stops using them.
-- **One format version.** A segment of another major version is refused with `unsupported segment version`; 1.x databases cannot be read at all.
+- **One format version.** A segment of another format version is refused with `unsupported segment version`; 1.x databases cannot be read at all.
 
 ## Related
 
