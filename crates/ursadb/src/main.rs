@@ -1,5 +1,7 @@
 //! `ursadb`: build, inspect and query index segments.
 
+#![forbid(unsafe_code)]
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::error::Error;
@@ -26,9 +28,10 @@ const USAGE: &str = "usage:
                                 each distinct one once, so that a query can ask
                                 for bytes within 256 bytes of one another
   ursadb compact SEGMENT INPUT... [OPTION...]
-      Merges the INPUT segments into SEGMENT, their files in the order given.
+      Merges the INPUT segments into SEGMENT.
       An interrupted compaction starts over when the command is run again.
-      The INPUTs are taken as they are; `ursadb verify` checks one in full.
+      The INPUTs are taken as they are and have to stay in place until it
+      ends; `ursadb verify` checks one in full.
       --workers N               threads (default: one per core, at most 8)
       --scratch DIR             an existing directory on the filesystem of
                                 SEGMENT to work in (default: beside it)
@@ -95,7 +98,7 @@ fn build(segment: &str, manifest: &str, mut flags: HashMap<&str, &str>) -> Resul
     let mut options = BuildOptions::default();
     options.workers = take_number(&mut flags, "--workers")?.unwrap_or(options.workers);
     if let Some(mib) = take_number::<usize>(&mut flags, "--memory-mib")? {
-        options.memory = mib.saturating_mul(1 << 20);
+        options.memory = mib.checked_mul(1 << 20).ok_or("--memory-mib is too large")?;
     }
     if let Some(bytes) = take_number(&mut flags, "--chunk-bytes")? {
         options.chunking = Some(Chunking::with_average(bytes)?);

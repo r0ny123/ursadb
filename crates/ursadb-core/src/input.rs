@@ -2,6 +2,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Error, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// One file of a build: its catalog id, its path, and how it is kept.
@@ -88,7 +89,8 @@ impl Source {
             return Ok(false);
         }
         let now = file.metadata()?;
-        let same = now.len() == before.len() && now.modified()? == before.modified()?;
+        let times = |of: &Metadata| (of.mtime(), of.mtime_nsec(), of.ctime(), of.ctime_nsec());
+        let same = now.len() == before.len() && times(&now) == times(before);
         if before.is_file() && !(same && *at == before.len()) {
             return Err(Error::other("the file changed during the build"));
         }

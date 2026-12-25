@@ -1,11 +1,12 @@
 //! Reads a segment from its mapping, checking each page when it is first used.
 
+use crate::input::named;
 use crate::layout::*;
-use crate::output::{entry_len, for_entry_len, read_entry, Buffer};
+use crate::output::Buffer;
 use crate::set::Set;
 use crate::units::{Chunking, UNITS_HEADER_LEN};
 use crate::workdir::beside;
-use crate::{Error, FileEntry, Result};
+use crate::{Error, FileEntry, Form, Result};
 use memmap2::{Advice, Mmap, UncheckedAdvice};
 use std::ffi::OsString;
 use std::fs::File;
@@ -57,82 +58,48 @@ impl Touched {
     }
 }
 
-/// Where a row is.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Row {
-    pub offset: u64,
-    pub len: u64,
-    pub count: u32,
-    pub by_suffix: bool,
+/// The rows of a group.
+pub(crate) struct Group {
+    /// The directory's byte for each.
+    pub sizes: [u8; GROUP_ROWS],
+    /// Where the next short one is: they follow each other.
+    pub short: u64,
+    pub long: std::vec::IntoIter<Row>,
 }
 
-/// Some rows that follow each other, from the start of a group.
-pub(crate) struct Group<'a> {
-    offset: u64,
-    pub counts: &'a [u8],
-    /// Of those that are long.
-    pub records: &'a [[u8; LONG_LEN]],
-    entry_len: u64,
-}
-
-impl Group<'_> {
-    fn extent(&self) -> Result<Extent> {
-        let short = self.counts.iter().map(|&n| if is_long(n) { 0 } else { u32::from(n) });
-        let long = self.records.iter().map(|record| u64::from(le32(&record[4..]) & !BY_SUFFIX));
-        let len = u64::from(short.sum::<u32>()) * self.entry_len + long.sum::<u64>();
-        match self.offset.checked_add(len) {
-            Some(_) => Ok(Extent { offset: self.offset, len }),
-            None => Err(Error::Corrupt("row offset")),
+impl Group {
+    /// The row with this place in the group, and entries of this length. They
+    /// must be asked for one after another.
+    #[inline(always)]
+    pub fn next(&mut self, nth: usize, entry_len: usize) -> Row {
+        let size = self.sizes[nth];
+        if is_long(size) {
+            return self.long.next().unwrap_or_default();
         }
-    }
-
-    /// The row at this offset with this many entries, or the long one that
-    /// the record tells of.
-    fn row(&self, offset: u64, count: u8, record: Option<&[u8; LONG_LEN]>) -> Result<Row> {
-        let Some(record) = record else {
-            let (count, len) = (u32::from(count), u64::from(count) * self.entry_len);
-            return Ok(Row { offset, len, count, by_suffix: false });
-        };
-        let (count, bytes) = (le32(record), le32(&record[4..]));
-        let (len, by_suffix) = (u64::from(bytes & !BY_SUFFIX), bytes & BY_SUFFIX != 0);
-        if !by_suffix && len != u64::from(count) * self.entry_len {
-            return Err(Error::Corrupt("length of a row"));
-        }
-        Ok(Row { offset, len, count, by_suffix })
-    }
-
-    fn last(&self) -> Result<Row> {
-        let (&count, counts) = self.counts.split_last().expect("a group has rows");
-        let (last, records) = match self.records.split_last() {
-            Some((last, records)) if is_long(count) => (Some(last), records),
-            _ => (None, self.records),
-        };
-        let before = Group { counts, records, ..*self }.extent()?;
-        self.row(before.offset + before.len, count, last)
-    }
-
-    /// Calls `each` for the rows, numbered from 0.
-    pub fn each(&self, mut each: impl FnMut(usize, Row) -> Result<()>) -> Result<()> {
-        // Which also says that no offset overflows.
-        let mut offset = self.extent()?.offset;
-        let mut records = self.records.iter();
-        for (nth, &count) in self.counts.iter().enumerate() {
-            let record = if is_long(count) { records.next() } else { None };
-            let row = self.row(offset, count, record)?;
-            offset += row.len;
-            each(nth, row)?;
-        }
-        Ok(())
+        let len = u64::from(size) * entry_len as u64;
+        let offset = self.short;
+        self.short = offset.saturating_add(len);
+        Row { offset, len, count: size.into(), sorted: false }
     }
 }
 
-/// Which entries of a row to take.
-#[derive(Clone, Copy)]
-pub(crate) struct Wanted {
-    /// The low bits of the row's number, which tell the rows apart that
-    /// one of a small segment stands for. None for all, and so is this:
-    pub row_low: Option<u8>,
-    pub suffix: Option<u8>,
+/// What is known of the entries to take from a row, if anything: the first
+/// and the second byte of their value and, for a small segment, the low bits
+/// of the number.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Wanted(u32);
+
+impl Wanted {
+    pub fn new(bytes: [Option<u8>; SMALL_VALUE]) -> Self {
+        // One number is quick to sort by: nine bits for each.
+        let code = |byte: Option<u8>| byte.map_or(0, |byte| 0x100 | u32::from(byte));
+        Self(bytes.into_iter().fold(0, |codes, byte| codes << 9 | code(byte)))
+    }
+
+    pub fn byte(self, nth: usize) -> Option<u8> {
+        let code = self.0 >> (9 * (SMALL_VALUE - 1 - nth));
+        (code & 0x100 != 0).then_some(code as u8)
+    }
 }
 
 /// Where the fast copy of the segment at `path` lives in `fast_dir`.
@@ -144,7 +111,8 @@ fn fast_copy_path(path: &Path, fast_dir: &Path) -> Result<PathBuf> {
 }
 
 fn map(path: &Path) -> Result<Mmap> {
-    // SAFETY: segments are never written to once they are in place.
+    // SAFETY: segments are never written to once they are in place. What the
+    // bytes are does not matter: they are only read as slices of bytes.
     let map = unsafe { Mmap::map(&File::open(path)?)? };
     // A lookup reads a few pages scattered over the file. Reading ahead
     // around each would fill memory with pages nobody asked for.
@@ -236,10 +204,12 @@ impl Segment {
         let bytes = self.at(offset, len)?;
         if len > 0 {
             let pages = offset / PAGE_U64..(offset + len).div_ceil(PAGE_U64);
+            let mut asked = false;
             for page in pages.clone() {
                 let seen = self.intact[page as usize / 64].load(Ordering::Relaxed);
                 if seen >> (page % 64) & 1 == 0 {
-                    if page + 1 < pages.end {
+                    // Once is enough, and it costs time for every page.
+                    if page + 1 < pages.end && !std::mem::replace(&mut asked, true) {
                         self.prefetch(page * PAGE_U64, (pages.end - page) * PAGE_U64);
                     }
                     self.check_page(page)?;
@@ -268,7 +238,7 @@ impl Segment {
         };
         match crc32c::crc32c(bytes) == le32(expected) {
             true => Ok(()),
-            false => Err(Error::Checksum(format!("page {page}"))),
+            false => Err(Error::Checksum(format!("page {page} of {}", self.path.display()))),
         }
     }
 
@@ -301,11 +271,24 @@ impl Segment {
         }
     }
 
-    /// Asks for what every lookup reads some of.
-    pub(crate) fn prefetch_directory(&self) {
-        let long = self.header.section(Section::Long);
-        let start = self.header.tables_start();
-        self.prefetch(start, long.offset + long.len - start);
+    /// Asks for what look-ups of these numbers read first: their pages of the
+    /// directory or, if those are many, all of it, which a disk reads in one go.
+    pub(crate) fn prefetch_directory(&self, numbers: &[u32]) {
+        let directory = self.header.section(Section::Directory);
+        let shift = LARGE_ROW_BITS - self.header.row_bits;
+        let page = |number: &u32| {
+            let group = u64::from(number >> shift) / GROUP_ROWS as u64;
+            (directory.offset + group * GROUP_LEN as u64) / PAGE_U64
+        };
+        let mut pages: Vec<_> = numbers.iter().map(page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        if pages.len() as u64 * FEW_PAGES * PAGE_U64 > directory.len {
+            let long = self.header.section(Section::Long);
+            self.prefetch(directory.offset, long.offset + long.len - directory.offset);
+        } else {
+            pages.iter().for_each(|page| self.prefetch(page * PAGE_U64, PAGE_U64));
+        }
     }
 
     /// Gives back the memory of the pages in this range. If they are read
@@ -333,138 +316,201 @@ impl Segment {
     pub(crate) fn release_directory(&self, numbers: &Range<usize>) -> Result<()> {
         if self.header.row_bits == LARGE_ROW_BITS {
             let groups = numbers.start / GROUP_ROWS..numbers.end / GROUP_ROWS;
-            // How many long rows are before a group.
-            let long = |group: usize| -> Result<usize> {
-                let at = (group * GROUP_LEN + 8) as u64;
-                let count = self.section(Section::Groups, at, 4, &mut Touched::default())?;
-                Ok(le32(count) as usize)
-            };
-            let long = long(groups.start)?..long(groups.end - 1)?;
-            let release = |section, len, range: Range<usize>| {
-                let offset = self.header.section(section).offset + (range.start * len) as u64;
-                self.release(offset, (range.len() * len) as u64);
-            };
-            release(Section::Long, LONG_LEN, long);
-            release(Section::Counts, 1, numbers.clone());
-            release(Section::Groups, GROUP_LEN, groups);
+            let first = self.long_rows_before(groups.start)?;
+            let rows = self.long_rows_before(groups.end)?.saturating_sub(first);
+            let long = (self.header.section(Section::Long).offset, LONG_LEN as u64);
+            self.release(long.0 + first * long.1, rows * long.1);
+            let directory = self.header.section(Section::Directory).offset;
+            let len = |groups: usize| (groups * GROUP_LEN) as u64;
+            self.release(directory + len(groups.start), len(groups.len()));
         }
         Ok(())
     }
 
-    /// The number of entries in the row of a place, which is all it takes to
-    /// tell a rare value.
-    pub(crate) fn count_byte(&self, place: u32, touched: &mut Touched) -> Result<u8> {
-        let row = row_of(place) >> (LARGE_ROW_BITS - self.header.row_bits);
-        Ok(self.section(Section::Counts, u64::from(row), 1, touched)?[0])
+    /// How many long rows the groups before this one have.
+    fn long_rows_before(&self, group: usize) -> Result<u64> {
+        if group << GROUP_ROWS.ilog2() == 1 << self.header.row_bits {
+            return Ok(self.header.section(Section::Long).len / LONG_LEN as u64);
+        }
+        Ok(le32(&self.group_entry(group, &mut Touched::default())?[8..]).into())
     }
 
-    /// Finds the row of a place.
-    pub(crate) fn row(&self, place: u32, touched: &mut Touched) -> Result<Row> {
-        let row = (row_of(place) >> (LARGE_ROW_BITS - self.header.row_bits)) as usize;
-        let group = self.group(row / GROUP_ROWS, row % GROUP_ROWS + 1, touched)?;
-        group.last()
-    }
-
-    /// The first `rows` rows of a group.
-    fn group(&self, group: usize, rows: usize, touched: &mut Touched) -> Result<Group<'_>> {
-        let at = (group * GROUP_ROWS) as u64;
-        let counts = self.section(Section::Counts, at, rows as u64, touched)?;
+    fn group_entry(&self, group: usize, touched: &mut Touched) -> Result<&[u8]> {
         let at = (group * GROUP_LEN) as u64;
-        let entry = self.section(Section::Groups, at, GROUP_LEN as u64, touched)?;
-        let long: usize = counts.iter().map(|&count| usize::from(is_long(count))).sum();
-        let (at, len) = (u64::from(le32(&entry[8..])), LONG_LEN as u64);
-        let records = self.section(Section::Long, at * len, long as u64 * len, touched)?;
-        let entry_len = entry_len(self.header.row_bits, self.header.columns) as u64;
-        Ok(Group { offset: le64(entry), counts, records: records.as_chunks().0, entry_len })
+        self.section(Section::Directory, at, GROUP_LEN as u64, touched)
     }
 
-    /// The groups of the rows that stand for these numbers, each with the
-    /// first number it stands for.
-    pub(crate) fn groups(
+    /// How many rows of the segment the numbers up to this one have.
+    fn row_of_number(&self, number: usize) -> usize {
+        number >> (LARGE_ROW_BITS - self.header.row_bits)
+    }
+
+    /// About how many entries the row for a number has, by its directory.
+    pub(crate) fn size_byte(&self, number: u32, touched: &mut Touched) -> Result<u8> {
+        let row = self.row_of_number(number as usize);
+        let at = row / GROUP_ROWS * GROUP_LEN + 12 + row % GROUP_ROWS;
+        Ok(self.section(Section::Directory, at as u64, 1, touched)?[0])
+    }
+
+    /// Finds the row for a number.
+    pub(crate) fn row(&self, number: u32, touched: &mut Touched) -> Result<Row> {
+        let row = self.row_of_number(number as usize);
+        let (group, nth) = (row / GROUP_ROWS, row % GROUP_ROWS);
+        let (place, sizes) = self.group_entry(group, touched)?.split_at(12);
+        let entry_len = |value_len: u8| usize::from(value_len) + id_width(self.header.columns);
+        let value_lens = value_lens(self.header.row_bits, group);
+        if is_long(sizes[nth]) {
+            let before = sizes[..nth].iter().filter(|&&size| is_long(size)).count();
+            let record = u64::from(le32(&place[8..])) + before as u64;
+            return self.long_row(record, entry_len(value_lens[nth]), touched);
+        }
+        let len = |(&size, value_len): (&u8, u8)| match is_long(size) {
+            true => 0,
+            false => usize::from(size) * entry_len(value_len),
+        };
+        let before: usize = sizes[..nth].iter().zip(value_lens).map(len).sum();
+        let len = len((&sizes[nth], value_lens[nth])) as u64;
+        let offset = le64(place).saturating_add(before as u64);
+        Ok(Row { offset, len, count: sizes[nth].into(), sorted: false })
+    }
+
+    /// Finds the rows of a group, whose values have these lengths. Their
+    /// offsets are what `place` makes of an offset in the segment and the
+    /// length of a long row, or 0 for all short ones.
+    pub(crate) fn group(
         &self,
-        numbers: Range<usize>,
-    ) -> impl Iterator<Item = Result<(usize, Group<'_>)>> {
-        let shift = LARGE_ROW_BITS - self.header.row_bits;
-        let groups =
-            (numbers.start >> shift) / GROUP_ROWS..(numbers.end >> shift).div_ceil(GROUP_ROWS);
-        groups.map(move |nth| {
-            let group = self.group(nth, GROUP_ROWS, &mut Touched::default())?;
-            Ok(((nth * GROUP_ROWS) << shift, group))
-        })
+        group: usize,
+        value_lens: &[u8; GROUP_ROWS],
+        place: impl Fn(u64, u64) -> Result<u64>,
+    ) -> Result<Group> {
+        let mut touched = Touched::default();
+        let (start, sizes) = self.group_entry(group, &mut touched)?.split_at(12);
+        let sizes: [u8; GROUP_ROWS] = sizes.try_into().unwrap();
+        let (mut long, mut record) = (Vec::new(), u64::from(le32(&start[8..])));
+        if sizes.iter().fold(0, |all, size| all | size) >= LONG_ENTRIES as u8 {
+            for (_, value_len) in sizes.iter().zip(value_lens).filter(|(&size, _)| is_long(size)) {
+                let entry_len = usize::from(*value_len) + id_width(self.header.columns);
+                let row = self.long_row(record, entry_len, &mut touched)?;
+                long.push(Row { offset: place(row.offset, row.len)?, ..row });
+                record += 1;
+            }
+        }
+        Ok(Group { sizes, short: place(le64(start), 0)?, long: long.into_iter() })
+    }
+
+    /// The long row with this record.
+    fn long_row(&self, record: u64, entry_len: usize, touched: &mut Touched) -> Result<Row> {
+        let len = LONG_LEN as u64;
+        let record = self.section(Section::Long, record * len, len, touched)?;
+        let row = Row::decode(record.try_into().unwrap());
+        let right = match row.sorted {
+            // A number takes two bits at least.
+            true => self.header.row_bits == LARGE_ROW_BITS && row.count <= 4 * row.len,
+            false => row.count.checked_mul(entry_len as u64) == Some(row.len),
+        };
+        match right {
+            true => Ok(row),
+            false => Err(Error::Corrupt("length of a row")),
+        }
+    }
+
+    /// The groups of the rows that stand for these numbers.
+    pub(crate) fn groups(&self, numbers: &Range<usize>) -> Range<usize> {
+        let end = self.row_of_number(numbers.end).div_ceil(GROUP_ROWS);
+        self.row_of_number(numbers.start) / GROUP_ROWS..end
     }
 
     /// Where the rows that stand for these numbers lie, whole groups: a few
-    /// stretches, as a builder writes them.
+    /// stretches in the order of the file.
     pub(crate) fn runs(&self, numbers: Range<usize>) -> Result<Vec<Extent>> {
-        let mut runs: Vec<Extent> = Vec::new();
-        for group in self.groups(numbers) {
-            let Extent { offset, len } = group?.1.extent()?;
-            match runs.last_mut() {
-                Some(run) if run.offset + run.len == offset => run.len += len,
-                _ => runs.push(Extent { offset, len }),
-            }
+        let id_width = id_width(self.header.columns);
+        let (mut rows, mut touched) = (Vec::new(), Touched::default());
+        let groups = self.groups(&numbers);
+        for group in groups.clone() {
+            let value_lens = value_lens(self.header.row_bits, group);
+            let (offset, sizes) = self.group_entry(group, &mut touched)?.split_at(12);
+            // All together are less than 2^16 bytes.
+            let short = |(&size, value_len): (&u8, u8)| match is_long(size) {
+                true => 0,
+                false => u16::from(size) * u16::from(value_len + id_width as u8),
+            };
+            let len = sizes.iter().zip(value_lens).map(short).sum::<u16>().into();
+            add_extent(&mut rows, Extent { offset: le64(offset), len });
         }
+        let first = self.long_rows_before(groups.start)?;
+        let len = self.long_rows_before(groups.end)?.saturating_sub(first);
+        let long = LONG_LEN as u64;
+        for record in
+            self.section(Section::Long, first * long, len * long, &mut touched)?.as_chunks().0
+        {
+            let row = Row::decode(record);
+            add_extent(&mut rows, Extent { offset: row.offset, len: row.len });
+        }
+        // Long rows are behind short ones.
+        rows.sort_unstable_by_key(|row| row.offset);
+        let mut runs = Vec::new();
+        rows.into_iter().for_each(|row| add_extent(&mut runs, row));
         Ok(runs)
     }
 
     /// Appends these stretches to `out`, but does not read them by way of the
     /// mapping: taking back its memory costs all threads time.
-    /// `file` is the segment's. All pages are checked.
-    pub(crate) fn load(&self, file: &File, runs: &[Extent], out: &mut Buffer) -> Result<()> {
+    /// All pages are checked.
+    pub(crate) fn load(&self, runs: &[Extent], out: &mut Buffer) -> Result<()> {
+        let named = named(&self.path, Form::Raw);
+        // Opened anew: a process may only have so many files open.
+        let file = File::open(&self.path).map_err(&named)?;
         for run in runs {
+            // Rows are never the end of the file, so this is also in memory.
+            self.at(run.offset, run.len)?;
             let start = out.len();
             let first = run.offset / PAGE_U64;
             let end = (run.offset + run.len).next_multiple_of(PAGE_U64);
-            // Rows are never the end of the file, so this is also in memory.
-            self.at(run.offset, run.len)?;
-            out.resize(start + (end - first * PAGE_U64) as usize);
+            out.resize(start + (end - first * PAGE_U64) as usize)?;
             let bytes = &mut out.bytes()[start..];
-            file.read_exact_at(bytes, first * PAGE_U64)?;
+            file.read_exact_at(bytes, first * PAGE_U64).map_err(&named)?;
             for (page, bytes) in (first..).zip(bytes.chunks_exact(PAGE)) {
                 self.check_sum(page, bytes)?;
             }
             let skip = (run.offset % PAGE_U64) as usize;
             bytes.copy_within(skip..skip + run.len as usize, 0);
-            out.resize(start + run.len as usize);
+            out.resize(start + run.len as usize)?;
         }
         Ok(())
     }
 
-    /// Opens the segment's file once more, to read it with [`Segment::load`].
-    pub(crate) fn file_to_load(&self) -> Result<File> {
-        Ok(File::open(&self.path)?)
+    /// How many bytes of a value the entries of the row for a number have.
+    pub(crate) fn value_len(&self, number: u32) -> usize {
+        match self.header.row_bits {
+            SMALL_ROW_BITS => SMALL_VALUE,
+            _ => Sides::of(bytes_of(number)).count(),
+        }
     }
 
-    /// Adds the columns in a row's wanted entries to `found`.
+    /// Adds the columns in a row's wanted entries to `found`. Those outside of
+    /// `among` may be left out.
     pub(crate) fn columns(
         &self,
         row: Row,
+        value_len: usize,
         wanted: Wanted,
+        among: Range<u64>,
         touched: &mut Touched,
         found: &mut Set,
     ) -> Result<()> {
-        let columns = self.header.columns;
         let mut inside = true;
-        let mut add = |found: &mut Set, column| inside &= found.try_add(column);
-        if row.by_suffix {
-            let lists = match wanted.suffix {
-                Some(suffix) => suffix as usize..suffix as usize + 1,
-                None => 0..256,
-            };
-            for suffix in lists {
-                let list = self.list(row, suffix, touched)?;
-                match bitmap_of(list, columns) {
-                    Some(bitmap) => found.update_from(bitmap, |a, b| a | b),
-                    None => read_list(list, columns, |column| {
-                        add(found, column);
-                        Ok(())
-                    })?,
-                }
-            }
+        if row.sorted {
+            inside = self.sorted_columns(row, value_len, wanted, among, touched, found)?;
         } else {
             let bytes = self.read(row.offset, row.len, touched)?;
-            let mut each = |column| add(found, column);
-            for_entry_len!(self.header.row_bits, columns, scan(bytes, wanted, &mut each));
+            let mut each = |column| inside &= found.try_add(column, 1);
+            match value_len + id_width(self.header.columns) {
+                3 => scan::<3>(bytes, value_len, wanted, &mut each),
+                4 => scan::<4>(bytes, value_len, wanted, &mut each),
+                5 => scan::<5>(bytes, value_len, wanted, &mut each),
+                6 => scan::<6>(bytes, value_len, wanted, &mut each),
+                _ => scan::<7>(bytes, value_len, wanted, &mut each),
+            }
         }
         match inside {
             true => Ok(()),
@@ -472,41 +518,65 @@ impl Segment {
         }
     }
 
-    /// The list of a suffix in a row sorted by suffix.
-    fn list(&self, row: Row, suffix: usize, touched: &mut Touched) -> Result<&[u8]> {
-        let ends = self.read(row.offset + 4 * suffix as u64, 8, touched)?;
-        let list = list_extent(ends, row.len)?;
-        self.read(row.offset + list.offset, list.len, touched)
+    /// Does that for a sorted row. Returns whether all columns were ones
+    /// there can be.
+    fn sorted_columns(
+        &self,
+        row: Row,
+        value_len: usize,
+        wanted: Wanted,
+        among: Range<u64>,
+        touched: &mut Touched,
+        found: &mut Set,
+    ) -> Result<bool> {
+        let id_bits = id_bits(self.header.columns);
+        let ids = (1 << id_bits) - 1;
+        let mut inside = true;
+        let read = |range: Range<u64>| {
+            let offset = row.offset.saturating_add(range.start);
+            self.read(offset, range.end.saturating_sub(range.start), touched)
+        };
+        let mut numbers = Numbers::new(row.len, row.count, read)?;
+        let mut find = |numbers_of: Range<u64>| {
+            numbers.find(numbers_of, |number, bits| {
+                let id = number & ids;
+                if bits == 1 || id + 63 <= ids {
+                    inside &= found.try_add(id as u32, bits);
+                    return;
+                }
+                // These go on with the next value.
+                for bit in (0..64).filter(|bit| bits >> bit & 1 != 0) {
+                    inside &= found.try_add(((number + bit) & ids) as u32, 1);
+                }
+            })
+        };
+        // The known bytes, from the top one on, and how many are behind them.
+        let [first, second] = [0, 1].map(|nth| wanted.byte(nth).map(u64::from));
+        let mut value = |value: u64| {
+            let start = value << id_bits;
+            find(start + among.start..start + among.end)
+        };
+        match (value_len, first, second) {
+            (1, Some(first), _) => value(first)?,
+            (2, Some(first), Some(second)) => value(first << 8 | second)?,
+            (2, None, Some(second)) => {
+                (0..256).try_for_each(|first| value(first << 8 | second))?;
+            }
+            (2, Some(first), None) => find(first << 8 << id_bits..(first + 1) << 8 << id_bits)?,
+            _ => find(0..1 << (8 * value_len as u32 + id_bits))?,
+        }
+        Ok(inside)
     }
 
-    /// Which tiles have the three-byte value of a place: a bit per tile.
-    pub(crate) fn tile_row(&self, place: u32, touched: &mut Touched) -> Result<&[u8]> {
+    /// Which tiles have the three bytes of a row: a bit per tile.
+    pub(crate) fn tile_row(&self, number: u32, touched: &mut Touched) -> Result<&[u8]> {
         let len = tile_row_len(self.header.tiles) as u64;
-        self.section(Section::Tiles, u64::from(row_of(place)) * len, len, touched)
+        self.section(Section::Tiles, u64::from(number) * len, len, touched)
     }
 
     /// The file of each tile, four bytes each.
     pub(crate) fn tile_files(&self, touched: &mut Touched) -> Result<&[u8]> {
         self.section(Section::TileFiles, 0, 4 * u64::from(self.header.tiles), touched)
-    }
-
-    /// The columns that end in the three bytes of a place, four bytes each
-    /// behind four of the row number.
-    pub(crate) fn tails(&self, rows: Range<u32>, touched: &mut Touched) -> Result<&[u8]> {
-        let count = self.header.section(Section::Tails).len / 8;
-        let mut find = |row: u32| -> Result<u64> {
-            let (mut from, mut to) = (0, count);
-            while from < to {
-                let middle = (from + to) / 2;
-                match le32(self.section(Section::Tails, 8 * middle, 4, touched)?) < row {
-                    true => from = middle + 1,
-                    false => to = middle,
-                }
-            }
-            Ok(from)
-        };
-        let (from, to) = (find(rows.start)?, find(rows.end)?);
-        self.section(Section::Tails, 8 * from, 8 * to.saturating_sub(from), touched)
     }
 
     /// The files of a unit, four bytes each.
@@ -548,15 +618,23 @@ impl Segment {
     pub fn verify(&self) -> Result<()> {
         self.verify_checksums()?;
         let mut entries = 0;
-        let all = Wanted { row_low: None, suffix: None };
         let mut found = Set::none(self.header.columns);
         for partition in 0..PARTITIONS {
             let numbers = partition * PARTITION_ROWS..(partition + 1) * PARTITION_ROWS;
-            for group in self.groups(numbers.clone()) {
-                group?.1.each(|_, row| {
-                    entries += u64::from(row.count);
-                    self.columns(row, all, &mut Touched::default(), &mut found)
-                })?;
+            for group in self.groups(&numbers) {
+                let value_lens = value_lens(self.header.row_bits, group);
+                let mut rows = self.group(group, &value_lens, |offset, _| Ok(offset))?;
+                for (nth, value_len) in value_lens.into_iter().enumerate() {
+                    let id_width = id_width(self.header.columns);
+                    let row = rows.next(nth, usize::from(value_len) + id_width);
+                    if value_len == 0 && row.count > 0 {
+                        return Err(Error::Corrupt("entries in a row without any"));
+                    }
+                    entries += row.count;
+                    let (all, touched) = (Wanted::default(), &mut Touched::default());
+                    let among = 0..self.header.columns.into();
+                    self.columns(row, value_len.into(), all, among, touched, &mut found)?;
+                }
             }
             let runs = self.runs(numbers)?;
             runs.iter().for_each(|run| self.release(run.offset, run.len));
@@ -573,12 +651,6 @@ impl Segment {
         let within = |ids: &[u8], end: u32| ids.chunks_exact(4).all(|id| le32(id) < end);
         if !within(self.tile_files(&mut touched)?, files) {
             return Err(Error::Corrupt("file of a tile"));
-        }
-        let tails = self.tails(0..u32::MAX, &mut touched)?;
-        let sorted =
-            tails.as_chunks::<8>().0.is_sorted_by_key(|tail| (le32(tail), le32(&tail[4..])));
-        if !sorted || tails.chunks_exact(8).any(|tail| le32(&tail[4..]) >= columns) {
-            return Err(Error::Corrupt("tails"));
         }
         for unit in 0..self.units.map_or(0, |units| units.count) {
             let ids = self.unit_files(unit, &mut touched)?;
@@ -637,12 +709,8 @@ impl Segment {
 
     pub fn file(&self, file: u32) -> Result<FileEntry> {
         let mut touched = Touched::default();
-        let sha256 = self.section(Section::Hashes, 32 * u64::from(file), 32, &mut touched)?;
-        Ok(FileEntry {
-            catalog_id: self.catalog_id(file, &mut touched)?,
-            size: self.size(file, &mut touched)?,
-            sha256: sha256.try_into().unwrap(),
-        })
+        let catalog_id = self.catalog_id(file, &mut touched)?;
+        Ok(FileEntry { catalog_id, size: self.size(file, &mut touched)? })
     }
 
     pub(crate) fn catalog_id(&self, file: u32, touched: &mut Touched) -> Result<u64> {
@@ -679,40 +747,72 @@ impl Segment {
     }
 }
 
-fn is_long(count: u8) -> bool {
-    u32::from(count) == COUNT_ESCAPE
-}
+/// So many times as many pages as a query needs of the directory are read at
+/// once rather than each by itself. A disk without moving parts reads 20 MB
+/// about as fast as every eighth page of them.
+const FEW_PAGES: u64 = 8;
 
-/// Where in a row of `len` bytes sorted by suffix a list is, by the two
-/// numbers for it in the row's table.
-fn list_extent(ends: &[u8], len: u64) -> Result<Extent> {
-    let (from, to) = (u64::from(le32(ends)), u64::from(le32(&ends[4..])));
-    let table = SUFFIX_TABLE as u64;
-    if from > to || table + to > len {
-        return Err(Error::Corrupt("offsets of a row"));
+/// Adds an extent that is not before the last one, or makes that longer.
+fn add_extent(extents: &mut Vec<Extent>, extent: Extent) {
+    let end = extent.offset.saturating_add(extent.len);
+    match extents.last_mut() {
+        _ if extent.len == 0 => {}
+        Some(last) if (last.offset..=last.offset + last.len).contains(&extent.offset) => {
+            last.len = last.len.max(end - last.offset);
+        }
+        _ => extents.push(Extent { len: end - extent.offset, ..extent }),
     }
-    Ok(Extent { offset: table + from, len: to - from })
 }
 
-/// The list of a suffix in a whole row sorted by suffix.
-pub(crate) fn list_in(row: &[u8], suffix: usize) -> Result<&[u8]> {
-    let ends = row.get(4 * suffix..4 * suffix + 8).ok_or(Error::Corrupt("offsets of a row"))?;
-    let list = list_extent(ends, row.len() as u64)?;
-    Ok(&row[list.offset as usize..][..list.len as usize])
-}
-
-/// Calls `each` for the columns of a row's entries that are wanted.
-fn scan<const SMALL: bool, const LEN: usize>(
+/// Calls `each` for the columns of those entries of `LEN` bytes that start
+/// with the wanted ones.
+fn scan<const LEN: usize>(
     bytes: &[u8],
+    value_len: usize,
     wanted: Wanted,
     each: &mut impl FnMut(u32),
 ) {
-    for entry in bytes.as_chunks::<LEN>().0 {
-        let (row_low, column) = read_entry::<SMALL, LEN>(entry);
-        if wanted.suffix.is_none_or(|suffix| suffix == entry[0])
-            && (!SMALL || wanted.row_low.is_none_or(|low| low == row_low))
-        {
-            each(column);
+    // As many entries at a time as 64 bytes have, and a bit where each starts.
+    let whole = 64 / LEN * LEN;
+    let starts = (0..whole).step_by(LEN).fold(0u64, |starts, at| starts | 1 << at);
+    let ids = (1 << (8 * (LEN - value_len))) - 1;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let len = whole.min(rest.len());
+        let mut padded = [0; 72];
+        let block = rest.first_chunk().unwrap_or_else(|| {
+            padded[..len].copy_from_slice(&rest[..len]);
+            &padded
+        });
+        let mut hits = starts & u64::MAX >> (64 - len);
+        for nth in 0..value_len {
+            hits &= wanted.byte(nth).map_or(u64::MAX, |byte| places_of(byte, block) >> nth);
         }
+        while hits != 0 {
+            let entry = le64(&block[hits.trailing_zeros() as usize..]);
+            each((entry >> (8 * value_len) & ids) as u32);
+            hits &= hits - 1;
+        }
+        rest = &rest[len..];
     }
+}
+
+/// A bit for each of the first 64 bytes that is this one.
+#[inline(always)]
+fn places_of(byte: u8, bytes: &[u8; 72]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let places = |at: usize| {
+            // SAFETY: every x86-64 processor has these, and 16 bytes are there.
+            let equal = unsafe {
+                let some = _mm_loadu_si128(bytes[at..at + 16].as_ptr().cast());
+                _mm_movemask_epi8(_mm_cmpeq_epi8(some, _mm_set1_epi8(byte as i8)))
+            };
+            (equal as u64) << at
+        };
+        places(0) | places(16) | places(32) | places(48)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    bytes[..64].iter().rev().fold(0, |places, &other| places << 1 | u64::from(other == byte))
 }

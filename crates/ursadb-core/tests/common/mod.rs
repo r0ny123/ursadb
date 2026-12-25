@@ -36,17 +36,19 @@ pub fn wide(text: &[u8]) -> Vec<u8> {
 }
 
 /// Small files: every length around the sizes the scan works in, runs,
-/// repeats, wide text at even and odd places, and values that are stored at
-/// the first and last places there are.
+/// repeats, wide text at even and odd places, and bytes whose rows are the
+/// first and the last ones there are.
 pub fn small_files(rng: &mut Rng) -> Vec<Vec<u8>> {
     let mut files: Vec<_> = (0..9).map(|len| b"abcabcab"[..len].to_vec()).collect();
     for len in (60..72).chain(124..134).chain([4096, 4099, 8195]) {
         files.push(vec![0; len]);
         files.push(rng.text(len, b"ab"));
         // A run up to the end, behind something else.
-        let mut file = rng.bytes(len);
-        file[len / 2..].fill(b'x');
-        files.push(file);
+        for byte in [b'x', 0] {
+            let mut file = rng.bytes(len);
+            file[len / 2..].fill(byte);
+            files.push(file);
+        }
     }
     for _ in 0..12 {
         let len = rng.below(6000);
@@ -57,12 +59,13 @@ pub fn small_files(rng: &mut Rng) -> Vec<Vec<u8>> {
         file.extend(wide(&rng.text(40, b"wide TEXT\x1f\x7f")));
         files.push(file);
     }
-    // The inverse of the multiplier: its place is 1.
+    // The inverse of the multiplier: its product is 1.
     let one = (0..5).fold(1u32, |inverse, _| {
         inverse.wrapping_mul(2u32.wrapping_sub(inverse.wrapping_mul(0x9e37_79b9)))
     });
-    for place in [0, 1, 0xff_ffff, 0x100_0000, u32::MAX] {
-        files.push(one.wrapping_mul(place).to_le_bytes().to_vec());
+    for row in (0..40u32).chain(0xff_ffd8..=0xff_ffff) {
+        let bytes = one.wrapping_mul(row >> 8 | row << 16).to_le_bytes();
+        files.push([b"1", &bytes[..3], b"2"].concat());
     }
     files
 }
@@ -74,7 +77,7 @@ pub fn large_files(rng: &mut Rng) -> Vec<Vec<u8>> {
     let mut files = vec![
         rng.bytes(MIB + 7),
         rng.bytes(9 * MIB + 300),
-        rng.bytes(4 * MIB + 2),
+        rng.bytes(8 * MIB + 2),
         rng.text(5 * MIB, b"abcdefgh"),
         rng.bytes(2 * MIB),
         rng.bytes(3 * MIB),
@@ -90,6 +93,24 @@ pub fn large_files(rng: &mut Rng) -> Vec<Vec<u8>> {
             if start + mark.len() <= file.len() {
                 file[start..start + mark.len()].copy_from_slice(&mark);
             }
+        }
+    }
+    files
+}
+
+/// Files that give a large segment sorted rows: one in which nearly all of them
+/// have every value, and one in which each value is in few. Both rows have low
+/// numbers. There are no zeros, so that what is found is exact.
+pub fn files_of_long_rows(rng: &mut Rng) -> Vec<Vec<u8>> {
+    let mut files = vec![Vec::new(); 256];
+    for file in &mut files {
+        for byte in 1..=255 {
+            if rng.below(10) > 0 {
+                file.extend([b'j', b'j', b'r', byte]);
+            }
+        }
+        for _ in 0..40 {
+            file.extend([1 + rng.below(255) as u8, b'F', 1, b'y']);
         }
     }
     files

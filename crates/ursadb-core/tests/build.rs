@@ -3,10 +3,11 @@
 mod common;
 
 use common::*;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
-use ursadb_core::{build, compact, BuildOptions, Chunking, Error, Query, Segment};
+use ursadb_core::{build, compact, BuildOptions, Chunking, Error, Form, Query, Segment};
 
 /// Too little memory for all files at once.
 fn little() -> BuildOptions {
@@ -17,7 +18,8 @@ fn corpus() -> Corpus {
     let mut rng = Rng(21);
     let mut files = small_files(&mut rng);
     files.extend((0..3).map(|nth| rng.bytes((2 << 20) + nth)));
-    files.push(rng.text(9 << 20, b"abcdefghijkl"));
+    // Each block of this fills a piece: hardly any of its values repeat.
+    files.push(rng.text(9 << 20, b"abcdefghijklmnopqrstuvwxyz"));
     Corpus::new(files)
 }
 
@@ -26,12 +28,26 @@ fn queries(files: &[Vec<u8>]) -> Vec<Query> {
     (0..100).map(|_| lit(&some_literal(&mut rng, files))).collect()
 }
 
+/// The catalog ids and sizes of a segment's files.
+fn files(segment: &Segment) -> BTreeSet<(u64, u64)> {
+    let file = |file| segment.file(file).map(|file| (file.catalog_id, file.size));
+    let files: BTreeSet<_> = (0..segment.file_count()).map(|nth| file(nth).unwrap()).collect();
+    assert_eq!(files.len(), segment.file_count() as usize);
+    files
+}
+
 fn is_exists<T>(result: ursadb_core::Result<T>) -> bool {
     matches!(result, Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
 }
 
 fn is_invalid<T>(result: ursadb_core::Result<T>) -> bool {
     matches!(result, Err(Error::Invalid(_)))
+}
+
+/// Whether it is refused to go on from this piece.
+fn is_refused<T>(result: ursadb_core::Result<T>, piece: &str) -> bool {
+    let refused = format!("{piece}.piece: belongs to another build");
+    matches!(result, Err(error) if error.to_string().contains(&refused))
 }
 
 /// Builds all but the link into place, which a trailing slash stops.
@@ -60,19 +76,24 @@ fn a_stopped_build_carries_on_from_its_pieces() {
         // Another way to build, and other files, are another build.
         let other = Chunking::with_average(8192).ok();
         let other = BuildOptions { chunking: other, ..options };
-        assert!(is_invalid(build(&segment, dir, &corpus.inputs, &other)));
-        assert!(is_invalid(build(&segment, dir, &corpus.inputs[1..], &options)));
+        assert!(is_refused(build(&segment, dir, &corpus.inputs, &other), "0"));
+        assert!(is_refused(build(&segment, dir, &corpus.inputs[1..], &options), "0"));
         // Files that a lost piece had the start of are not taken as whole.
         for lost in [0, 1, count - 2] {
             fs::rename(piece(lost), corpus.path("lost")).unwrap();
-            assert!(is_invalid(build(&segment, dir, &corpus.inputs, &options)), "{lost}");
+            assert!(is_refused(build(&segment, dir, &corpus.inputs, &options), ""), "{lost}");
             fs::copy(piece(count - 1), piece(lost)).unwrap();
-            assert!(is_invalid(build(&segment, dir, &corpus.inputs, &options)), "{lost}");
+            assert!(is_refused(build(&segment, dir, &corpus.inputs, &options), ""), "{lost}");
             fs::rename(corpus.path("lost"), piece(lost)).unwrap();
         }
-        // Damage in a piece is found when it is merged.
+        // So is a piece that an older version left.
         let good = fs::read(piece(1)).unwrap();
         let mut bad = good.clone();
+        bad[8] -= 1;
+        fs::write(piece(1), &bad).unwrap();
+        assert!(is_refused(build(&segment, dir, &corpus.inputs, &options), "1"));
+        bad[8] += 1;
+        // Damage in a piece is found when it is merged.
         bad[good.len() / 3] ^= 4;
         fs::write(piece(1), bad).unwrap();
         let result = build(&segment, dir, &corpus.inputs, &options);
@@ -97,9 +118,7 @@ fn a_stopped_build_carries_on_from_its_pieces() {
                     corpus.direct(query).into_iter().find(|id| !ids(&[&found], query).contains(id));
                 assert_eq!(lost, None, "{kept} pieces: {query:?}");
             }
-            for file in 0..found.file_count() {
-                assert_eq!(found.file(file).unwrap(), whole.file(file).unwrap());
-            }
+            assert!(files(&found) == files(&whole));
             fs::remove_file(&segment).unwrap();
             build_unpublished(&corpus, &options);
         }
@@ -115,16 +134,21 @@ fn a_file_that_changed_is_another_build() {
     let path = &corpus.inputs[5].1;
     fs::write(path, "something else").unwrap();
     let build = |inputs: &_| build(&corpus.path("segment"), corpus.dir.path(), inputs, &little());
-    assert!(is_invalid(build(&corpus.inputs)));
-    // One that cannot be read fails the build, by name.
+    assert!(is_refused(build(&corpus.inputs), "0"));
+    // Those that are gone fail the build, all by name.
     fs::remove_dir_all(corpus.path("s2-build-segment")).unwrap();
     fs::remove_file(path).unwrap();
+    fs::remove_file(&corpus.inputs[7].1).unwrap();
+    fs::create_dir(&corpus.inputs[7].1).unwrap();
     let error = build(&corpus.inputs).unwrap_err().to_string();
-    assert!(error.contains("file5: No such file"), "{error}");
-    // Also if it is only found when it is read, and nothing is left behind.
-    fs::create_dir(path).unwrap();
-    let error = build(&corpus.inputs[5..6]).unwrap_err().to_string();
-    assert!(error.contains("file5: Is a directory"), "{error}");
+    let lines: Vec<_> = error.lines().collect();
+    assert!(lines[0].contains("file5: No such file"), "{error}");
+    assert!(lines[1].contains("file7: not a regular file") && lines.len() == 2, "{error}");
+    // Also one that only fails when it is read, and nothing is left behind.
+    fs::write(path, "no frame").unwrap();
+    let stored = (5, path.clone(), Form::Zstd);
+    let error = build(&[stored]).unwrap_err().to_string();
+    assert!(error.contains("file5: not a checksummed zstd frame"), "{error}");
     assert!(!corpus.path("s2-build-segment").exists());
 }
 
@@ -195,7 +219,7 @@ fn a_segment_in_place_is_only_taken_if_it_is_the_right_one() {
 }
 
 #[test]
-fn compaction_keeps_the_order_of_its_inputs_and_refuses_what_does_not_fit() {
+fn compaction_keeps_all_files_and_refuses_what_does_not_fit() {
     let corpus = Corpus::new(small_files(&mut Rng(24)));
     let dir = corpus.dir.path();
     let options = BuildOptions::default();
@@ -206,12 +230,16 @@ fn compaction_keeps_the_order_of_its_inputs_and_refuses_what_does_not_fit() {
     let part = |name: &str, options| build_part(dir, name, &corpus.inputs[..30], &options);
     let tail = build_part(dir, "tail", &corpus.inputs[30..], &options);
     let output = corpus.path("output");
-    let count = tail.file_count();
     compact(&output, dir, &[tail, part("plain", options)], 3).unwrap();
-    let swapped = Segment::open(&output).unwrap();
-    assert_eq!(swapped.file(0).unwrap().catalog_id, 130);
-    assert_eq!(swapped.file(count).unwrap().catalog_id, 100);
+    let merged = Segment::open(&output).unwrap();
+    assert!(files(&merged) == files(&corpus.build("whole", &options)));
     fs::remove_file(&output).unwrap();
+
+    // An input has to stay in place, and what does not is named.
+    let gone = build_part(dir, "gone", &corpus.inputs[30..], &options);
+    fs::remove_file(corpus.path("gone")).unwrap();
+    let error = compact(&output, dir, &[gone], 1).unwrap_err().to_string();
+    assert!(error.starts_with(corpus.path("gone").to_str().unwrap()), "{error}");
 
     assert!(is_invalid(compact(&output, dir, &[], 1)));
     let open = |name: &str| Segment::open(&corpus.path(name)).unwrap();

@@ -16,9 +16,10 @@ fn corpus() -> (Corpus, Vec<Query>) {
     files.truncate(40);
     let packed = rng.bytes((1 << 20) + 5000);
     let mut queries = vec![Query::All, Query::Size(vec![(3, 100)])];
-    queries.extend([&packed[..40], &packed[1 << 20..][..3]].map(lit));
+    queries.extend([&packed[..40], &packed[1 << 20..][..3], b"jjr", b"ZF\x01y"].map(lit));
     queries.extend((0..60).map(|_| lit(&some_literal(&mut rng, &files))));
     files.push(packed);
+    files.extend(files_of_long_rows(&mut rng));
     (Corpus::new(files), queries)
 }
 
@@ -107,16 +108,22 @@ fn made_up_segments_do_no_harm() {
         let mut resealed = good.clone();
         reseal(&mut resealed);
         assert!(resealed == good, "the test seals as the builder does");
-        let sections: Vec<_> = segment.sections()[..Section::PageSums as usize]
-            .iter()
-            .filter(|section| section.len > 0)
-            .collect();
+        let sections = &segment.sections()[..Section::PageSums as usize];
+        let sections = sections.iter().map(|at| at.offset as usize..(at.offset + at.len) as usize);
+        let sections: Vec<_> = sections.filter(|section| !section.is_empty()).collect();
+        // The groups of the directory that have long rows.
+        let is_long = |at: &usize| good[at + 12..at + 76].iter().any(|&size| size > 127);
+        let groups = section(&good, Section::Directory).step_by(76).filter(is_long);
+        let groups: Vec<_> = groups.map(|at| at..at + 76).collect();
+        let other = BuildOptions { large: false, ..options };
+        build_part(corpus.dir.path(), "other", &corpus.inputs[50..90], &other);
         for round in 0..30 {
             let mut bytes = good.clone();
             for _ in 0..1 + rng.below(4) {
-                let section = sections[rng.below(sections.len())];
-                let at = section.offset as usize + rng.below(section.len as usize);
-                bytes[at] = [0, 0xff, 0x7f, rng.next() as u8][rng.below(4)];
+                let places = [&sections, &groups, &groups][rng.below(3)];
+                let place = &places[rng.below(places.len())];
+                let byte = &mut bytes[place.start + rng.below(place.len())];
+                *byte = [0, 0xff, 0x7f, *byte ^ 1, *byte ^ 0x80, rng.next() as u8][rng.below(6)];
             }
             // The header's fields: counts, sections and constants.
             if round % 3 == 0 {
@@ -131,9 +138,12 @@ fn made_up_segments_do_no_harm() {
                 let _ = select(&[&segment], query, None);
             }
             let merged = corpus.path("merged");
-            let _ = compact(&merged, corpus.dir.path(), &[segment], 1);
+            let other = Segment::open(&corpus.path("other")).unwrap();
+            let result = compact(&merged, corpus.dir.path(), &[segment, other], 1);
+            assert!(!matches!(result, Err(Error::Io(_))), "{result:?}");
             let _ = std::fs::remove_file(merged);
         }
+        std::fs::remove_file(corpus.path("other")).unwrap();
     }
 }
 
@@ -183,7 +193,7 @@ fn the_same_files_make_the_same_bytes() {
     }
     let digest: String = all.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(
-        digest, "efa50afdafa02a0d769cec7a38fa0810c0593d13d528529388c1150cf91e7cdc",
+        digest, "79a0bf398ff47c667bbbc89d807c7ceba06bdbbeb3817ce587acdf6df8de6dbd",
         "a change of the format needs a new version"
     );
 }
@@ -203,7 +213,7 @@ fn a_fast_copy_serves_everything_but_rows_and_tiles() {
         let whole = std::fs::read(corpus.path(name)).unwrap();
         let mut bytes = whole.clone();
         let tables =
-            section(&bytes, Section::Counts).start..section(&bytes, Section::SumSums).start;
+            section(&bytes, Section::Directory).start..section(&bytes, Section::SumSums).start;
         bytes[tables].fill(0xee);
         std::fs::remove_file(corpus.path(name)).unwrap();
         std::fs::write(corpus.path(name), &bytes).unwrap();
@@ -242,8 +252,8 @@ fn a_query_says_how_many_bytes_it_read() {
     let segment = corpus.build("segment", &BuildOptions::default());
     let touched =
         |segments: &[&Segment], query: &Query| select(segments, query, None).unwrap().bytes_touched;
-    // All catalog ids and nothing else.
-    assert_eq!(touched(&[&segment], &Query::All), 4096);
+    // The catalog ids, less than a page of them, and nothing else.
+    assert!(touched(&[&segment], &Query::All) <= 2 * 4096);
     let hit = touched(&[&segment], &lit(b"abca"));
     assert!((3 * 4096..=8 * 4096).contains(&hit), "{hit}");
     let miss = touched(&[&segment], &lit(b"\x03\x05\x07\x09"));
