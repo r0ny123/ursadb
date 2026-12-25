@@ -133,7 +133,7 @@ impl Kernels {
                     transpose: |squares| unsafe { avx2::transpose(squares) },
                 };
                 let avx512 = has!("avx512f") && has!("avx512bw") && has!("avx512vl");
-                if avx512 && has!("avx512vbmi") && has!("avx512vbmi2") {
+                if avx512 && has!("avx512vbmi") && has!("avx512vbmi2") && has!("popcnt") {
                     found.push(Kernels {
                         name: "avx512",
                         // SAFETY: as above.
@@ -382,7 +382,7 @@ mod avx512 {
         partitions: [u16; STEP + 16],
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
     pub fn scan(
         data: &[u8],
         centres: Range<usize>,
@@ -460,7 +460,7 @@ mod avx512 {
 
     /// Writes the bytes that the entries of 64 centres are made of behind
     /// the first `count`, and returns how many of them have an entry.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
     fn values(
         data: &[u8],
         at: usize,
@@ -489,7 +489,7 @@ mod avx512 {
 
     /// Adds the first `count` entries on the desk to `kept`, but for those
     /// seen before.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,popcnt")]
     fn look_up(count: usize, repeats: &mut Repeats, kept: &mut Kept) {
         let Repeats { slots, mask, tag, desk, .. } = repeats;
         assert!((*mask as usize) < SLOTS);
@@ -539,13 +539,17 @@ mod avx512 {
         }
         // The same may be among them twice.
         let places = desk.slots[..new].iter().zip(&desk.partitions);
+        let keys: &mut [u32; STEP] = kept.keys[kept.len..].first_chunk_mut().unwrap();
+        let partitions: &mut [u16; STEP] = kept.partitions[kept.len..].first_chunk_mut().unwrap();
+        let mut len = 0;
         for (&key, (&slot, &partition)) in desk.keys.iter().zip(places) {
-            let slot = &mut slots[slot as usize];
-            kept.keys[kept.len] = key & !TAG_MASK;
-            kept.partitions[kept.len] = partition;
-            kept.len += usize::from(*slot != key);
+            let slot = &mut slots[slot as usize % SLOTS];
+            keys[len % STEP] = key & !TAG_MASK;
+            partitions[len % STEP] = partition;
+            len += usize::from(*slot != key);
             *slot = key;
         }
+        kept.len += len;
     }
 
     #[target_feature(enable = "avx512f")]
