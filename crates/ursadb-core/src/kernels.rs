@@ -41,8 +41,7 @@ const TAG_MASK: u32 = 15;
 /// the same file.
 #[repr(C, align(64))]
 pub(crate) struct Repeats {
-    /// The last one is not used and stays empty.
-    slots: [u32; SLOTS + 1],
+    slots: [u32; SLOTS],
     /// Less than `SLOTS`.
     mask: u32,
     tag: u32,
@@ -97,17 +96,6 @@ pub(crate) enum Part {
 /// One row in 64 is enough to tell a packed file.
 pub(crate) const SAMPLED: u32 = 4;
 
-impl Part {
-    #[inline(always)]
-    fn has(self, bytes: [u8; 3], row: u32) -> bool {
-        match self {
-            Self::All => true,
-            Self::Common => is_common(bytes),
-            Self::Sampled => row % 256 < SAMPLED,
-        }
-    }
-}
-
 type Scan = fn(&[u8], Range<usize>, Part, &mut Repeats, &mut Kept) -> usize;
 
 type Mark = fn(&[u8], &mut [u32; TILE_WORDS]);
@@ -132,7 +120,7 @@ impl Kernels {
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::is_x86_feature_detected as has;
-            if has!("avx2") && has!("bmi2") {
+            if has!("avx2") && has!("bmi1") && has!("bmi2") {
                 let avx2 = Kernels {
                     name: "avx2",
                     // SAFETY: the machine has what these are compiled for.
@@ -205,6 +193,8 @@ mod portable {
         kept: &mut Kept,
     ) -> usize {
         assert!(centres.start >= 2 && data.len() >= centres.end + BEHIND);
+        let (table_mask, tag) = (repeats.mask, repeats.tag);
+        let table = &mut repeats.slots;
         let mut at = centres.start;
         while at < centres.end && kept.len < FULL {
             let count = (centres.end - at).min(64);
@@ -213,6 +203,7 @@ mod portable {
                 continue;
             }
             let bytes: &[u8; 68] = data[at - 2..].first_chunk().unwrap();
+            at += count;
             let (mut first, mut second, mut used) = ([0u8; 64], [0u8; 64], [0u8; 64]);
             for nth in 0..64 {
                 let [a, centre, b] = [1, 2, 3].map(|ahead| bytes[nth + ahead].wrapping_sub(1));
@@ -222,26 +213,87 @@ mod portable {
                 second[nth] = bytes[nth + 4] & after & before;
                 used[nth] = before | after;
             }
+            // Rows in halves of 16 bits, of which a vector holds twice as many.
+            let (mut upper, mut lower) = ([0u16; 64], [0u16; 64]);
+            if !matches!(part, Part::Common) {
+                for nth in 0..64 {
+                    let [a, b, c] = [1, 2, 3].map(|ahead| u16::from(bytes[nth + ahead]));
+                    let (pair, low, high) =
+                        (a | b << 8, MULTIPLIER as u16, (MULTIPLIER >> 16) as u16);
+                    let carried = ((u32::from(pair) * u32::from(low)) >> 16) as u16;
+                    upper[nth] = pair.wrapping_mul(low);
+                    lower[nth] = carried
+                        .wrapping_add(pair.wrapping_mul(high))
+                        .wrapping_add(c.wrapping_mul(low))
+                        & 0xff;
+                }
+            }
             let (mut keys, mut slots) = ([0u32; 64], [0u32; 64]);
             let mut partitions = [0u16; 64];
-            for nth in 0..64 {
-                let bytes = [bytes[nth + 1], bytes[nth + 2], bytes[nth + 3]];
-                let row = row_of(bytes);
-                let wanted = part.has(bytes, row) & (used[nth] != 0) & (nth < count);
-                let key = key_of(row, first[nth], second[nth]);
-                let slot = slot_of(key, row >> 12, repeats.mask);
-                // What is not wanted seems to have been seen.
-                keys[nth] = if wanted { key | repeats.tag } else { EMPTY };
-                slots[nth] = if wanted { slot } else { SLOTS as u32 };
-                partitions[nth] = (row >> 12) as u16;
+            match part {
+                Part::All => {
+                    for nth in 0..64 {
+                        let row = u32::from(upper[nth]) << 8 | u32::from(lower[nth]);
+                        let key = key_of(row, first[nth], second[nth]);
+                        keys[nth] = key | tag;
+                        slots[nth] = slot_of(key, row >> 12, table_mask);
+                        partitions[nth] = upper[nth] >> 4;
+                    }
+                    // What the table knows is not looked at again. That all
+                    // are read before one is written makes it fast.
+                    let seen = slots.map(|slot| table[slot as usize % SLOTS]);
+                    for nth in 0..64 {
+                        used[nth] = if seen[nth] != keys[nth] { used[nth] } else { 0 };
+                    }
+                }
+                Part::Common => {
+                    for nth in 0..64 {
+                        let bytes = [bytes[nth + 1], bytes[nth + 2], bytes[nth + 3]];
+                        used[nth] = if is_common(bytes) { used[nth] } else { 0 };
+                    }
+                }
+                Part::Sampled => {
+                    for nth in 0..64 {
+                        used[nth] = if u32::from(lower[nth]) < SAMPLED { used[nth] } else { 0 };
+                    }
+                }
             }
-            for nth in 0..64 {
-                let slot = &mut repeats.slots[slots[nth] as usize];
-                kept.add(keys[nth], partitions[nth], slot);
+            let mut wanted = mask_of(&used) & u64::MAX >> (64 - count);
+            let kept_keys: &mut [u32; 64] = kept.keys[kept.len..].first_chunk_mut().unwrap();
+            let kept_partitions: &mut [u16; 64] =
+                kept.partitions[kept.len..].first_chunk_mut().unwrap();
+            let mut len = 0;
+            while wanted != 0 {
+                let nth = wanted.trailing_zeros() as usize % 64;
+                wanted &= wanted - 1;
+                let (key, partition, slot) = if matches!(part, Part::All) {
+                    (keys[nth], partitions[nth], slots[nth])
+                } else {
+                    let row = row_of([bytes[nth + 1], bytes[nth + 2], bytes[nth + 3]]);
+                    let key = key_of(row, first[nth], second[nth]);
+                    (key | tag, (row >> 12) as u16, slot_of(key, row >> 12, table_mask))
+                };
+                let slot = &mut table[slot as usize % SLOTS];
+                kept_keys[len % 64] = key & !TAG_MASK;
+                kept_partitions[len % 64] = partition;
+                len += usize::from(*slot != key);
+                *slot = key;
             }
-            at += count;
+            kept.len += len;
         }
         at
+    }
+
+    /// A bit for each byte, all of which are 0 or 0xff.
+    #[inline(always)]
+    fn mask_of(bytes: &[u8; 64]) -> u64 {
+        // The product moves a bit of each of 8 bytes to the top byte.
+        let bits = |word: &[u8; 8]| {
+            (u64::from_le_bytes(*word) & 0x8040_2010_0804_0201).wrapping_mul(0x0101_0101_0101_0101)
+                >> 56
+        };
+        let words = bytes.as_chunks::<8>().0.iter().enumerate();
+        words.fold(0, |mask, (nth, word)| mask | bits(word) << (8 * nth))
     }
 
     #[inline(always)]
@@ -285,18 +337,6 @@ mod portable {
     }
 }
 
-impl Kept {
-    /// Adds an entry if its slot does not say that it was seen, and lets the
-    /// slot say so.
-    #[inline(always)]
-    fn add(&mut self, key: u32, partition: u16, slot: &mut u32) {
-        self.keys[self.len] = key & !TAG_MASK;
-        self.partitions[self.len] = partition;
-        self.len += usize::from(*slot != key);
-        *slot = key;
-    }
-}
-
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
@@ -306,7 +346,7 @@ mod avx2 {
         portable::mark(data, tile);
     }
 
-    #[target_feature(enable = "avx2,bmi2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
     pub fn scan(
         data: &[u8],
         centres: Range<usize>,
@@ -500,7 +540,11 @@ mod avx512 {
         // The same may be among them twice.
         let places = desk.slots[..new].iter().zip(&desk.partitions);
         for (&key, (&slot, &partition)) in desk.keys.iter().zip(places) {
-            kept.add(key, partition, &mut slots[slot as usize]);
+            let slot = &mut slots[slot as usize];
+            kept.keys[kept.len] = key & !TAG_MASK;
+            kept.partitions[kept.len] = partition;
+            kept.len += usize::from(*slot != key);
+            *slot = key;
         }
     }
 
@@ -527,7 +571,12 @@ pub(crate) mod tests {
                 Sides { after: true, .. } => (after, 0),
                 _ => return None,
             };
-            part.has(bytes, row).then(|| (key_of(row, first, second), (row >> 12) as u16))
+            let wanted = match part {
+                Part::All => true,
+                Part::Common => is_common(bytes),
+                Part::Sampled => row % 256 < SAMPLED,
+            };
+            wanted.then(|| (key_of(row, first, second), (row >> 12) as u16))
         };
         centres.filter_map(entry).collect()
     }
@@ -567,7 +616,7 @@ pub(crate) mod tests {
                     while at < end {
                         kept.len = 0;
                         at = (kernels.scan)(&data, at..end, part, &mut repeats, &mut kept);
-                        assert!(kept.len <= FULL + 512);
+                        assert!(at <= end && kept.len <= FULL + 512);
                         let partitions = kept.partitions[..kept.len].iter().copied();
                         found.extend(kept.keys[..kept.len].iter().copied().zip(partitions));
                     }
