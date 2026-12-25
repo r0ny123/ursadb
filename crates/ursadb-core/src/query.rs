@@ -14,13 +14,13 @@
 //!
 //! Any other node, key or value is an error, never ignored.
 //!
-//! A literal of 4 or more bytes needs each four bytes of it, and as wide text
-//! each eight that are 4 printable UTF-16LE characters, at any offset. The
-//! rarest of them is asked for first, and the files it leaves are what the
-//! next one is asked about. A 3-byte literal takes a whole row and the files
-//! that end in it; a shorter one matches every file. Packed files are only
-//! asked for what they store of a literal, and must have all of its three-byte
-//! values in one tile, 256 bytes of it at a time.
+//! Each four bytes of a literal are looked up in the one row they belong in,
+//! which often tells whether the next four are there as well. The shortest row
+//! comes first, and the files it leaves are what the next one is asked about.
+//! A 3-byte literal takes a whole row, or a part of 256 rows that are
+//! neighbours; a shorter one matches every file. Packed files are only asked
+//! for what they store of a literal, and must have all of its three-byte values
+//! in one tile, 256 bytes of it at a time.
 //!
 //! The rows of a chunked segment hold units, not files (see
 //! [`crate::units`]). A literal that fits in the segment's window lies whole
@@ -35,7 +35,7 @@
 
 use crate::cold;
 use crate::layout::*;
-use crate::reader::{Row, Touched, Wanted};
+use crate::reader::{Touched, Wanted};
 use crate::set::Set;
 use crate::{Error, Result, Segment};
 use serde_json::Value;
@@ -130,16 +130,23 @@ impl Query {
         }
     }
 
-    /// The longest literal in the node.
-    fn longest_literal(&self) -> usize {
+    /// Adds all literals of the node.
+    fn literals<'a>(&'a self, found: &mut Vec<&'a [u8]>) {
         match self {
-            Self::Lit(lit) => lit.len(),
+            Self::Lit(literal) => found.push(literal),
             Self::And(args) | Self::Or(args) | Self::Min(_, args) => {
-                args.iter().map(Self::longest_literal).max().unwrap_or(0)
+                args.iter().for_each(|arg| arg.literals(found));
             }
-            Self::Near(inner, _) => inner.longest_literal(),
-            Self::All | Self::Size(_) => 0,
+            Self::Near(inner, _) => inner.literals(found),
+            Self::All | Self::Size(_) => {}
         }
+    }
+
+    /// The length of the longest literal in the node.
+    fn longest_literal(&self) -> usize {
+        let mut literals = Vec::new();
+        self.literals(&mut literals);
+        literals.iter().map(|literal| literal.len()).max().unwrap_or(0)
     }
 }
 
@@ -306,18 +313,60 @@ enum Plan<'a> {
     Units(Box<Plan<'a>>),
 }
 
-/// A plan, and about how many entries it takes to find that nothing matches it.
+/// A plan, and the [`cost`] of finding that nothing matches it.
 type Costed<'a> = (u64, Plan<'a>);
 
-/// A value that a literal needs.
+/// Entries of one row that a literal needs.
 struct Probe {
-    place: u32,
-    /// The entries in its row.
-    count: u32,
-    /// The row, if it took finding it to tell the count.
-    row: Option<Row>,
-    /// Whether packed files store it as well.
-    sampled: bool,
+    /// The row's number.
+    number: u32,
+    wanted: Wanted,
+    cost: u64,
+}
+
+impl Probe {
+    /// Whether what is known is behind a byte that is not, in so long a row
+    /// that this takes a read in every one of up to 256 places.
+    fn is_scattered(&self) -> bool {
+        self.wanted.byte(0).is_none() && self.cost >= cost(1 << 20, self.wanted)
+    }
+}
+
+/// How much there is of a row with so many entries for what is wanted: a known
+/// byte leaves about one in 16.
+fn cost(entries: u64, wanted: Wanted) -> u64 {
+    let known = (0..2).filter(|&nth| wanted.byte(nth).is_some()).count();
+    entries << (8 - 4 * known)
+}
+
+/// The rows that tell whether a literal of three bytes and more is there, and
+/// the entries to look for in each. A file with the literal has them all, or
+/// for three bytes at least one.
+fn look_ups(literal: &[u8]) -> Vec<(u32, Wanted)> {
+    let of = |row: [u8; 3], first, second| {
+        let number = row_of(row);
+        (number, Wanted::new([first, second, Some(number as u8 % 64)]))
+    };
+    if let &[x, y, z] = literal {
+        if Sides::of([x, y, z]).count() > 0 {
+            return vec![of([x, y, z], None, None)];
+        }
+        // Then `z` is lower than `y`, and wherever it is in the middle of a
+        // row behind `y`, that row has the byte before.
+        return (0..=255).map(|after| of([y, z, after], Some(x), None)).collect();
+    }
+    let look_up = |at: usize| {
+        let row = |at: usize| literal[at..].first_chunk().copied().unwrap();
+        let at = if Sides::of(row(at)).after { at } else { at + 1 };
+        let sides = Sides::of(row(at));
+        let before = at.checked_sub(1).filter(|_| sides.before).map(|at| literal[at]);
+        let after = literal.get(at + 3).copied().filter(|_| sides.after);
+        match sides.before {
+            true => of(row(at), before, after),
+            false => of(row(at), after, None),
+        }
+    };
+    (0..literal.len() - 3).map(look_up).collect()
 }
 
 /// A size takes a look at every file that is left, so it goes last.
@@ -333,7 +382,11 @@ fn select_segment(
     deadline.check()?;
     let cold = cold::recent_disk_reads();
     if cold {
-        segment.prefetch_directory();
+        let mut literals = Vec::new();
+        query.literals(&mut literals);
+        let long = literals.iter().filter(|literal| literal.len() >= 3);
+        let numbers: Vec<_> = long.flat_map(|literal| look_ups(literal)).map(|row| row.0).collect();
+        segment.prefetch_directory(&numbers);
     }
     let mut touched = segment.touched();
     let mut packed = Set::none(segment.header.columns);
@@ -384,9 +437,9 @@ impl Lookup<'_> {
             Query::Lit(bytes) if bytes.len() < 3 => (LAST, Plan::All),
             Query::Lit(bytes) => match window {
                 Some(window) if !in_units => {
-                    // Stretches that overlap by seven bytes have all values.
+                    // No row and its entries tell of more than five bytes.
                     let last = bytes.len().saturating_sub(window);
-                    let starts = (0..last).step_by(window - 7).chain([last]);
+                    let starts = (0..last).step_by(window - 4).chain([last]);
                     let stretch = |from: usize| -> EvalResult<_> {
                         let (cost, plan) =
                             self.literal_plan(&bytes[from..bytes.len().min(from + window)])?;
@@ -423,31 +476,30 @@ impl Lookup<'_> {
 
     fn literal_plan<'q>(&mut self, bytes: &'q [u8]) -> EvalResult<Costed<'q>> {
         self.deadline.check()?;
-        let mut probes = Vec::with_capacity(bytes.len());
-        let mut probe = |place: u32, sampled| -> EvalResult<()> {
-            let mut count = u32::from(self.segment.count_byte(place, &mut self.touched)?);
-            let mut row = None;
-            if count == COUNT_ESCAPE {
-                let long = self.segment.row(place, &mut self.touched)?;
-                (count, row) = (long.count, Some(long));
-            }
-            probes.push(Probe { place, count, row, sampled });
-            Ok(())
-        };
-        if let &[a, b, c] = bytes {
-            probe(place_of([a, b, c, 0]), false)?;
-            // Its row says nothing yet about the packed files and the tails.
-            return Ok((u64::from(probes[0].count) + PAGE_U64, Plan::Literal(bytes, probes)));
+        let mut rows = look_ups(bytes);
+        if bytes.len() == 3 && rows.len() > 1 && self.segment.header.row_bits == SMALL_ROW_BITS {
+            // One of its rows stands for 64 of these.
+            rows.retain(|row| row.0.is_multiple_of(64));
+            rows.iter_mut().for_each(|row| row.1 = Wanted::new([Some(bytes[0]), None, None]));
         }
-        for value in bytes.windows(4).map(|value| value.try_into().unwrap()) {
-            probe(place_of(value), is_sampled(value))?;
+        let mut probes = Vec::with_capacity(rows.len());
+        for (number, wanted) in rows {
+            let size = self.segment.size_byte(number, &mut self.touched)?;
+            probes.push(Probe { number, wanted, cost: cost(entries_about(size), wanted) });
         }
-        for value in bytes.windows(8).filter_map(|text| wide_value(text.try_into().unwrap())) {
-            probe(place_of(value), true)?;
+        if bytes.len() == 3 {
+            // This says nothing yet about the packed files.
+            let tiles = cost(PAGE_U64, Wanted::default());
+            let cost = probes.iter().map(|probe| probe.cost).sum::<u64>() + tiles;
+            return Ok((cost, Plan::Literal(bytes, probes)));
         }
-        probes.sort_unstable_by_key(|probe| (probe.count, probe.place));
-        probes.dedup_by_key(|probe| probe.place);
-        Ok((u64::from(probes[0].count), Plan::Literal(bytes, probes)))
+        probes.sort_unstable_by_key(|probe| (probe.cost, probe.number, probe.wanted));
+        probes.dedup_by_key(|probe| (probe.number, probe.wanted));
+        // The other rows nearly always tell as much.
+        if !probes.iter().all(Probe::is_scattered) {
+            probes.retain(|probe| !probe.is_scattered());
+        }
+        Ok((probes[0].cost, Plan::Literal(bytes, probes)))
     }
 
     /// Which of `want` match the plan.
@@ -456,7 +508,7 @@ impl Lookup<'_> {
         match plan {
             Plan::All => Ok(want.clone()),
             Plan::Literal(bytes, probes) if bytes.len() == 3 => {
-                self.three_bytes(bytes, &probes[0], want)
+                self.three_bytes(bytes, probes, want)
             }
             Plan::Literal(bytes, probes) => self.literal(bytes, probes, want),
             Plan::Size(ranges) => {
@@ -547,19 +599,15 @@ impl Lookup<'_> {
         let mut found = Set(vec![0; want.0.len()]);
         let mut any_plain = true;
         for probe in probes {
-            // Only packed files are left, which do not store this value.
-            if !any_plain && !probe.sampled {
+            let common = is_common(bytes_of(probe.number));
+            // Only packed files are left, which do not store this row.
+            if !any_plain && !common {
                 continue;
             }
             self.deadline.check()?;
             found.0.fill(0);
-            let wanted = Wanted {
-                row_low: Some(probe.place as u8 & 63),
-                suffix: Some((probe.place >> 24) as u8),
-            };
-            let row = self.row(probe)?;
-            self.segment.columns(row, wanted, &mut self.touched, &mut found)?;
-            if !probe.sampled {
+            self.look_up(probe, &left, &mut found)?;
+            if !common {
                 found.update(&self.packed, |a, b| a | b);
             }
             left.update(&found, |a, b| a & b);
@@ -573,28 +621,22 @@ impl Lookup<'_> {
         Ok(left)
     }
 
-    fn row(&mut self, probe: &Probe) -> EvalResult<Row> {
-        match probe.row {
-            Some(row) => Ok(row),
-            None => Ok(self.segment.row(probe.place, &mut self.touched)?),
-        }
+    /// Adds the columns with the entries that a probe asks for, at least
+    /// those in `want`.
+    fn look_up(&mut self, probe: &Probe, want: &Set, found: &mut Set) -> Result<()> {
+        let row = self.segment.row(probe.number, &mut self.touched)?;
+        let value_len = self.segment.value_len(probe.number);
+        let (wanted, among) = (probe.wanted, want.range());
+        self.segment.columns(row, value_len, wanted, among, &mut self.touched, found)
     }
 
-    fn three_bytes(&mut self, bytes: &[u8], probe: &Probe, want: &Set) -> EvalResult<Set> {
+    fn three_bytes(&mut self, bytes: &[u8], probes: &[Probe], want: &Set) -> EvalResult<Set> {
         let mut found = Set(vec![0; want.0.len()]);
-        let wanted = Wanted { row_low: Some(probe.place as u8 & 63), suffix: None };
-        let row = self.row(probe)?;
-        self.segment.columns(row, wanted, &mut self.touched, &mut found)?;
-        let row = row_of(probe.place);
-        for tail in self.segment.tails(row..row + 1, &mut self.touched)?.chunks_exact(8) {
-            let column = le32(&tail[4..]);
-            if column >= self.segment.header.columns {
-                return Err(Error::Corrupt("tails").into());
-            }
-            found.add(column);
+        for probe in probes.iter().filter(|probe| probe.cost > 0) {
+            self.look_up(probe, want, &mut found)?;
         }
         found.update(want, |a, b| a & b);
-        // The few values a packed file stores do not tell: its tiles do.
+        // The few rows a packed file has do not tell: its tiles do.
         let packed = self.packed_among(want);
         packed.iter().for_each(|&file| found.add(file));
         self.keep_in_tiles(bytes, packed, &mut found)?;
@@ -633,8 +675,8 @@ impl Lookup<'_> {
             }
             for value in stretch {
                 self.deadline.check()?;
-                let place = place_of([value[0], value[1], value[2], 0]);
-                let row = self.segment.tile_row(place, &mut self.touched)?;
+                let number = row_of([value[0], value[1], value[2]]);
+                let row = self.segment.tile_row(number, &mut self.touched)?;
                 tiles.update_from(row, |a, b| a & b);
                 if tiles.is_empty() {
                     break;

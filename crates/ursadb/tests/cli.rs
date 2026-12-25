@@ -53,13 +53,13 @@ fn errors_name_the_file() {
     assert!(out.stderr.starts_with(b"ursadb: /no/manifest: No such file"), "{out:?}");
 }
 
-/// Threads share the inputs they have open.
+/// An input is only open while a thread reads it.
 #[test]
 fn many_segments_are_merged_with_few_open_files() {
     let dir = tempfile::tempdir().unwrap();
     let segment = abcd(dir.path());
     let compact = format!(
-        "ulimit -n 64; exec \"$0\" compact {segment}2 --workers 4{}",
+        "ulimit -n 24; exec \"$0\" compact {segment}2 --workers 4{}",
         format!(" {segment}").repeat(40)
     );
     let out = Command::new("sh").args(["-c", &compact, env!("CARGO_BIN_EXE_ursadb")]).output();

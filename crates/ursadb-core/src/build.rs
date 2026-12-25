@@ -13,15 +13,18 @@
 use crate::input::{named, Form, Input};
 use crate::kernels::Kernels;
 use crate::layout::*;
-use crate::merge::{merge, Part};
-use crate::output::{entry_len, for_entry_len, in_parallel, put_entry, unit_header, writers};
-use crate::output::{Buffer, Entries, Output, Push, RowWriter, Tables, TileWriter, WRITE};
-use crate::scan::{headroom, Arena, Found, Run, Scan, Tile, Worker, PIECE, RANGE_COLUMNS};
+use crate::merge::{merge, Ids, Part};
+use crate::output::{in_parallel, unit_header, writers};
+use crate::output::{Output, Push, RowWriter, Sorter, Tables, TileWriter, WRITE};
+use crate::scan::{
+    count_entries, fetch, for_each_entry, headroom, Arena, Found, Run, Scan, Tile, Worker, PIECE,
+};
 use crate::units::Chunking;
 use crate::workdir::WorkDir;
 use crate::{Error, FileEntry, Result, Segment};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -71,8 +74,8 @@ const SHARED_BYTES: usize = 64 << 20;
 /// In a piece, the size of a file that it has only the start or a middle of.
 const PARTIAL: u64 = u64::MAX;
 
-/// Builds the segment at `segment` from `inputs`. A file's id in the segment
-/// is its position in the list.
+/// Builds the segment at `segment` from `inputs`. The ids that files get in
+/// the segment follow no order.
 ///
 /// The build works in a directory of its own that it creates inside
 /// `scratch`, which must be on the segment's filesystem. If it is
@@ -139,15 +142,17 @@ fn make_segment(
         next: AtomicUsize::new(0),
         arena: Arena::new(limit + options.workers * headroom(options.chunking))?,
         limit,
-        // Far more than any but a file made for it puts in one partition.
-        longest: (limit / PARTITIONS * 32).max(16 << 20) / options.workers / PAGE,
+        // Far more than any but a file made for it puts in one partition, and
+        // so little that 31 bits tell every place in what is written of it.
+        longest: (limit / PARTITIONS * 32).clamp(16 << 20, 1 << 30) / options.workers / PAGE,
         full: AtomicBool::new(false),
         chunking: options.chunking,
         dictionary: Mutex::default(),
         kernels: options.kernels,
         failed: AtomicBool::new(false),
     };
-    let mut workers: Vec<_> = (0..options.workers).map(|_| Worker::new(options.chunking)).collect();
+    let worker = |number| Worker::new(number, options.chunking);
+    let mut workers: Vec<_> = (0..options.workers).map(worker).collect();
     // A build that was stopped in its merge has nothing left to read.
     let mut more = pieces.is_empty() || !scan.order.is_empty();
     while more {
@@ -189,7 +194,8 @@ fn piece_source(source: [u8; 32], pieces: &[Segment]) -> [u8; 32] {
 }
 
 /// What the segment is made from, and the size of each file. A pack
-/// grows, but the range of one of its samples never changes.
+/// grows, but the range of one of its samples never changes. The error
+/// names every input that is not there, a line for each.
 fn fingerprint(
     inputs: &[Input],
     chunking: Option<Chunking>,
@@ -197,15 +203,26 @@ fn fingerprint(
 ) -> Result<([u8; 32], Vec<u64>)> {
     let describe = |inputs: &[Input]| {
         let (mut text, mut sizes) = (Vec::new(), Vec::with_capacity(inputs.len()));
+        let mut missing = Vec::new();
         for (id, path, form) in inputs {
-            let stat = |tag| -> Result<[u64; 5]> {
-                let stat = fs::metadata(path).map_err(named(path, *form))?;
-                Ok([tag, 0, stat.len(), stat.mtime() as u64, stat.mtime_nsec() as u64])
+            let file = fs::metadata(path).and_then(|stat| match stat.is_file() {
+                true => Ok(stat),
+                false => Err(io::Error::other("not a regular file")),
+            });
+            let stat = match file {
+                Ok(stat) => stat,
+                Err(error) => {
+                    missing.push(named(path, *form)(error).to_string());
+                    continue;
+                }
             };
+            let changed = [stat.mtime(), stat.mtime_nsec(), stat.ctime(), stat.ctime_nsec()];
+            let [m, m_nsec, c, c_nsec] = changed.map(|time| time as u64);
+            let whole = |tag| [tag, stat.ino(), stat.len(), stat.dev(), m, m_nsec, c, c_nsec];
             let numbers = match *form {
-                Form::Raw => stat(0)?,
-                Form::Zstd => stat(1)?,
-                Form::Pack { offset, len } => [2, offset, len, 0, 0],
+                Form::Raw => whole(0),
+                Form::Zstd => whole(1),
+                Form::Pack { offset, len } => [2, offset, len, 0, 0, 0, 0, 0],
             };
             // No path has a zero byte.
             text.extend(path.as_os_str().as_encoded_bytes());
@@ -213,13 +230,17 @@ fn fingerprint(
             [*id].iter().chain(&numbers).for_each(|number| text.extend(number.to_le_bytes()));
             sizes.push(numbers[2]);
         }
-        Ok((text, sizes))
+        Ok((text, sizes, missing))
     };
     let share = inputs.len().div_ceil(workers).max(1);
     let shares = in_parallel(inputs.chunks(share), describe)?;
+    let missing: Vec<_> = shares.iter().flat_map(|(_, _, missing)| missing).cloned().collect();
+    if !missing.is_empty() {
+        return Err(io::Error::other(missing.join("\n")).into());
+    }
     let mut hasher = Sha256::new_with_prefix(format!("{chunking:?}\n"));
-    shares.iter().for_each(|(text, _)| hasher.update(text));
-    let sizes = shares.into_iter().flat_map(|(_, sizes)| sizes).collect();
+    shares.iter().for_each(|(text, ..)| hasher.update(text));
+    let sizes = shares.into_iter().flat_map(|(_, sizes, _)| sizes).collect();
     Ok((hasher.finalize().into(), sizes))
 }
 
@@ -229,56 +250,41 @@ fn write_piece(
     path: &Path,
     source: [u8; 32],
     scan: &Scan,
-    mut found: Vec<Found>,
+    found: Vec<Found>,
     whole: bool,
     options: &BuildOptions,
 ) -> Result<()> {
-    let mut files: Vec<_> = found.iter_mut().flat_map(|found| found.files.drain(..)).collect();
-    files.sort_unstable_by_key(|file| file.0);
-    // From an input's place in the list to its file id in the piece.
-    // Even without inputs it has a place 0, which fills up the ranges.
-    let mut file_of = vec![0u32; scan.inputs.len().max(1)];
-    for (file, (input, _)) in files.iter().enumerate() {
-        file_of[*input as usize] = file as u32;
+    // The files and columns of a worker follow those of the one before it.
+    let files: Vec<_> = found.iter().flat_map(|found| found.files.iter().copied()).collect();
+    let first_files = starts(found.iter().map(|found| found.files.len() as u32));
+    let first_columns = starts(found.iter().map(|found| found.columns));
+    let columns = found.iter().map(|found| found.columns).sum();
+    let mut tiles = Vec::new();
+    for (found, first) in found.iter().zip(&first_files) {
+        tiles.extend(found.tiles.iter().map(|tile| (first + tile.file, tile)));
     }
-    let dictionary = scan.dictionary.lock().unwrap();
-    let columns = match scan.chunking {
-        Some(_) => dictionary.units.len(),
-        None => {
-            for found in &mut found {
-                let ids = found.ranges.iter_mut().flat_map(|range| range.iter_mut());
-                ids.for_each(|input| *input = file_of[*input as usize]);
-                for tail in &mut found.tails {
-                    *tail = *tail >> 32 << 32 | u64::from(file_of[*tail as u32 as usize]);
-                }
-            }
-            files.len()
-        }
-    } as u32;
     let output = Output::create(path)?;
-    let tiles: Vec<_> = found.iter().flat_map(|found| &found.tiles).collect();
-    let tile_files: Vec<_> = tiles.iter().map(|tile| file_of[tile.file as usize]).collect();
+    let tile_files: Vec<_> = tiles.iter().map(|tile| tile.0).collect();
     let tile_writer = TileWriter::new(&output, tiles.len() as u32);
     let runs = found.iter().flat_map(|found| found.runs.iter().flatten());
-    // SAFETY: the arena is reset after this function.
-    let entries: u64 = runs.map(|run| unsafe { run.entries() }.len() as u64).sum();
-    let row_bits = if options.large { LARGE_ROW_BITS } else { row_bits_for(entries) };
+    let words = runs.map(|run| run.len() as u64).sum();
+    let row_bits = if options.large { LARGE_ROW_BITS } else { row_bits_for(words) };
     let next = AtomicUsize::new(0);
     // Partitions that follow each other in the file are faster to merge.
-    let bytes = entries * entry_len(row_bits, columns) as u64;
-    let batch = ((WRITE / 2 * PARTITIONS) as u64 / bytes.max(1)).clamp(1, 32) as usize;
+    let batch = ((WRITE / 2 * PARTITIONS) as u64 / (4 * words).max(1)).clamp(1, 32) as usize;
     let directories = in_parallel(0..writers(options.workers), |thread| {
         // Half of the threads start with the tiles, so that some work while
         // others wait for the disk.
         if thread % 2 == 0 {
-            tile_writer.run(|first, rows| fill_tile_rows(&tiles, first, rows))?;
+            tile_writer.run(|first, rows| fill_tile_rows(&tiles, options.kernels, first, rows))?;
         }
         let mut writer = PieceWriter {
-            rows: RowWriter::new(&output, columns, row_bits, false),
+            rows: RowWriter::new(&output),
             found: &found,
+            first_columns: &first_columns,
             columns,
             row_bits,
-            placed: Buffer::default(),
+            sorter: Sorter::default(),
         };
         loop {
             let first = next.fetch_add(batch, Ordering::Relaxed);
@@ -290,15 +296,20 @@ fn write_piece(
             }
         }
     })?;
-    let mut tails: Vec<_> = found.iter_mut().flat_map(|found| found.tails.drain(..)).collect();
-    tails.sort_unstable();
-    let mut members: Vec<_> = found.iter_mut().flat_map(|found| found.members.drain(..)).collect();
-    members.sort_unstable();
-    members.dedup();
     let units = scan.chunking.map(|chunking| {
-        let bytes = files.iter().filter_map(|file| file.1).map(|(size, _)| size).sum();
-        let header = unit_header(chunking, columns, [bytes, dictionary.chunk_bytes]);
-        move |push: &mut Push| write_members(&header, &members, &file_of, push)
+        let bytes = files.iter().filter_map(|file| file.1).sum();
+        let chunk_bytes = scan.dictionary.lock().unwrap().chunk_bytes;
+        let mut members = Vec::new();
+        for (found, first_file) in found.iter().zip(&first_files) {
+            members.extend(found.members.iter().map(|&(unit, file)| {
+                let unit = first_columns[(unit >> 32) as usize] + unit as u32;
+                u64::from(unit) << 32 | u64::from(first_file + file)
+            }));
+        }
+        members.sort_unstable();
+        members.dedup();
+        let header = unit_header(chunking, columns, [bytes, chunk_bytes]);
+        move |push: &mut Push| write_members(&header, &members, push)
     });
     output.finish(Tables {
         source,
@@ -309,23 +320,18 @@ fn write_piece(
         tile_files: &tile_files,
         directories: directories.into_iter().flatten().collect(),
         file: &|file| {
-            let (input, content) = files[file as usize];
-            let (size, sha256) = content.unwrap_or((PARTIAL, [0; 32]));
+            let (input, size) = files[file as usize];
             let place = u64::from(input);
             let catalog_id = if whole { scan.inputs[input as usize].0 } else { place };
-            Ok(FileEntry { catalog_id, size, sha256 })
-        },
-        tails: &|top| {
-            let from = |top: u32| tails.partition_point(|tail| tail >> 48 < u64::from(top));
-            Ok(tails[from(top)..from(top + 1)].to_vec())
+            Ok(FileEntry { catalog_id, size: size.unwrap_or(PARTIAL) })
         },
         units: units.as_ref().map(|units| units as _),
     })
 }
 
 /// Writes where each unit's files start and then the files, from pairs of
-/// a unit above and an input below, in order.
-fn write_members(header: &[u8], members: &[u64], file_of: &[u32], push: &mut Push) -> Result<()> {
+/// a unit above and a file below, in order.
+fn write_members(header: &[u8], members: &[u64], push: &mut Push) -> Result<()> {
     push(header)?;
     // Every unit has a file, so each one's first member marks its start.
     for (at, member) in members.iter().enumerate() {
@@ -334,74 +340,174 @@ fn write_members(header: &[u8], members: &[u64], file_of: &[u32], push: &mut Pus
         }
     }
     push(&(members.len() as u64).to_le_bytes())?;
-    members.iter().try_for_each(|&member| push(&file_of[member as u32 as usize].to_le_bytes()))
+    members.iter().try_for_each(|&member| push(&(member as u32).to_le_bytes()))
 }
+
+/// Where the numbers of each worker start if those of all follow each other.
+fn starts(counts: impl Iterator<Item = u32>) -> Vec<u32> {
+    counts.scan(0, |next, count| Some(std::mem::replace(next, *next + count))).collect()
+}
+
+/// Rows of this many entries and more are written sorted. A merge does that
+/// with all long ones, but here it takes time that others may wait for.
+const SORTED_ENTRIES: u64 = 2048;
 
 /// Writes the rows of a piece.
 struct PieceWriter<'a> {
     rows: RowWriter<'a>,
-    found: &'a [Found],
+    found: &'a [Found<'a>],
+    first_columns: &'a [u32],
     columns: u32,
     row_bits: u32,
-    /// The partition's entries, in the order of their rows.
-    placed: Buffer,
+    sorter: Sorter,
 }
 
-impl PieceWriter<'_> {
-    fn partition(&mut self, partition: usize) -> Result<()> {
-        let runs = || {
-            self.found.iter().flat_map(move |found| {
-                found.runs[partition].iter().map(|run| (run, &found.ranges[run.range as usize]))
-            })
-        };
-        // Numbers of 32 bits, which all fit in the first cache. A round is
-        // over long before a partition has more entries than that.
-        let mut counts = [0u32; PARTITION_ROWS];
-        for (run, _) in runs() {
-            // SAFETY: the arena is reset only after the piece is written.
-            for entry in unsafe { run.entries() } {
-                counts[(entry >> 20) as usize] += 1;
+/// Where the entries of a partition go, by the low 12 bits of their numbers.
+struct Places {
+    counts: [u32; PARTITION_ROWS],
+    /// The place of the next entry, and the length of each.
+    next: [u32; PARTITION_ROWS],
+    lens: [u8; PARTITION_ROWS],
+    /// How many numbers a row stands for.
+    step: usize,
+    id_width: usize,
+    end: usize,
+}
+
+impl Places {
+    fn count(&self, row: usize) -> u64 {
+        let counts = &self.counts[row * self.step..(row + 1) * self.step];
+        counts.iter().map(|&count| u64::from(count)).sum()
+    }
+
+    /// Gives a row the next place.
+    fn add(&mut self, row: usize, value_len: u8, place: &mut Row) {
+        place.offset = self.end as u64;
+        let len = value_len + self.id_width as u8;
+        for number in row * self.step..(row + 1) * self.step {
+            (self.next[number], self.lens[number]) = (self.end as u32, len);
+            self.end += self.counts[number] as usize * usize::from(len);
+        }
+        place.len = self.end as u64 - place.offset;
+    }
+
+    /// Puts the entries that a worker found in their places.
+    // On its own the compiler keeps what the loop needs in registers.
+    #[inline(never)]
+    fn fill<const ID_WIDTH: usize>(&mut self, runs: &[Run], first_column: u32, out: &mut [u8]) {
+        assert!(self.id_width == ID_WIDTH && self.end <= out.len());
+        let (next, lens, small, room, out) =
+            (&mut self.next, &self.lens, self.step > 1, self.end, out.as_mut_ptr());
+        let put = |column: u32, key: u32, soon: u32| {
+            fetch(out.wrapping_add(next[(soon >> 20) as usize] as usize));
+            let number = (key >> 20) as usize;
+            let at = next[number] as usize;
+            let end = at + usize::from(lens[number]);
+            next[number] = end as u32;
+            let id = (first_column + column).to_le_bytes();
+            debug_assert!(at + 2.max(ID_WIDTH) <= end && end <= room);
+            // SAFETY: `add` has set aside room for all the entries, as they
+            // were counted in the same runs, each with a value of a byte at
+            // least before its id. That goes over the second byte if there is
+            // no such. Checking it here takes 3 % of the time of a build.
+            unsafe {
+                out.add(at).cast::<[u8; 2]>().write(((key >> 4) as u16).to_le_bytes());
+                if small {
+                    out.add(at + 2).write(number as u8 % 64);
+                }
+                out.add(end - ID_WIDTH).copy_from_nonoverlapping(id.as_ptr(), ID_WIDTH);
             }
-        }
-        let mut next = [0u32; PARTITION_ROWS];
-        let mut starts = [0; PARTITION_ROWS + 1];
-        for row in 0..PARTITION_ROWS {
-            next[row] = starts[row] as u32;
-            starts[row + 1] = starts[row] + counts[row] as usize;
-        }
-        let bytes = starts[PARTITION_ROWS] * entry_len(self.row_bits, self.columns);
-        self.placed.resize(bytes);
-        for (run, range) in runs() {
-            for_entry_len!(
-                self.row_bits,
-                self.columns,
-                place(run, range, &mut next, self.placed.bytes())
-            );
-        }
-        let entries =
-            Entries { counts: &counts.map(u64::from), starts: &starts, bytes: self.placed.bytes() };
-        self.rows.partition(partition, 0..PARTITION_ROWS, entries, |_, _, _| Ok(()))
+        };
+        for_each_entry(runs, put);
     }
 }
 
-/// Puts a run's entries where their rows go.
-fn place<const SMALL: bool, const LEN: usize>(
-    run: &Run,
-    range: &[u32; RANGE_COLUMNS],
-    next: &mut [u32; PARTITION_ROWS],
-    out: &mut [u8],
-) {
-    // SAFETY: the arena is reset only after the piece is written.
-    for &entry in unsafe { run.entries() } {
-        let row = (entry >> 20) as usize;
-        let column = range[(entry >> 8) as usize % RANGE_COLUMNS];
-        put_entry::<SMALL, LEN>(out, next[row] as usize, row, entry as u8, column);
-        next[row] += 1;
+impl PieceWriter<'_> {
+    /// Puts the entries right where they are written from. Behind those are
+    /// at first the ones of rows that get sorted.
+    fn partition(&mut self, partition: usize) -> Result<()> {
+        // A round is over long before 32 bits are too few.
+        let mut counts = [0u32; PARTITION_ROWS];
+        for found in self.found {
+            count_entries(&found.runs[partition], &mut counts);
+        }
+        let step = 1 << (LARGE_ROW_BITS - self.row_bits);
+        let (next, lens, id_width) =
+            ([0; PARTITION_ROWS], [0; PARTITION_ROWS], id_width(self.columns));
+        let (buffer, directory) = self.rows.next(partition);
+        let mut places = Places { counts, next, lens, step, id_width, end: buffer.len() };
+        let groups = PARTITION_ROWS / step / GROUP_ROWS;
+        let mut long = Vec::new();
+        for group in 0..groups {
+            let start = places.end;
+            let value_lens = value_lens(self.row_bits, partition * groups + group);
+            let mut entries = [0; GROUP_ROWS];
+            for (nth, (entries, value_len)) in entries.iter_mut().zip(value_lens).enumerate() {
+                let row = group * GROUP_ROWS + nth;
+                *entries = places.count(row);
+                match *entries {
+                    0 => (),
+                    1..LONG_ENTRIES => places.add(row, value_len, &mut Row::default()),
+                    count => {
+                        let sorted = step == 1 && count >= SORTED_ENTRIES;
+                        long.push((row, value_len, Row { count, sorted, ..Row::default() }));
+                    }
+                }
+            }
+            directory.add_group(start, &entries);
+        }
+        for (row, value_len, place) in long.iter_mut().filter(|row| !row.2.sorted) {
+            places.add(*row, *value_len, place);
+        }
+        let mut end = places.end;
+        for (row, value_len, place) in long.iter_mut().filter(|row| row.2.sorted) {
+            places.add(*row, *value_len, place);
+        }
+        // Entries are read eight bytes at a time.
+        buffer.resize(places.end + 8)?;
+        let out = buffer.bytes();
+        for (found, &first) in self.found.iter().zip(self.first_columns) {
+            let runs = &found.runs[partition];
+            match id_width {
+                2 => places.fill::<2>(runs, first, out),
+                3 => places.fill::<3>(runs, first, out),
+                _ => places.fill::<4>(runs, first, out),
+            }
+        }
+        let id_bits = id_bits(self.columns);
+        for (row, value_len, mut place) in long {
+            if place.sorted {
+                let value_len = usize::from(value_len);
+                let entries = place.offset as usize..(place.offset + place.len) as usize;
+                let numbers = entries.clone().step_by(value_len + id_width).map(|at| {
+                    let (value, id) = split_entry(le64(&out[at..]), value_len, id_width);
+                    value << id_bits | u64::from(id)
+                });
+                self.sorter.numbers.clear();
+                self.sorter.numbers.extend(numbers);
+                let numbers = self.sorter.sort(value_len, id_bits);
+                // It is shorter than its entries were. Those of the rows
+                // behind it are still to be read.
+                let mut sorted = SortedRow::new(&mut out[end..entries.end]);
+                sorted.put(numbers);
+                place = sorted.finish(end);
+                end += place.len as usize;
+            }
+            directory.add_long(row, place);
+        }
+        buffer.resize(end)?;
+        self.rows.flush(true)
     }
 }
 
 /// Fills in the bits of these tiles in the rows from `first` on.
-fn fill_tile_rows(tiles: &[&Tile], first: usize, rows: &mut [u8]) -> Result<()> {
+fn fill_tile_rows(
+    tiles: &[(u32, &Tile)],
+    kernels: Kernels,
+    first: usize,
+    rows: &mut [u8],
+) -> Result<()> {
+    const LINE_WORDS: usize = 8;
     // 64 rows of 64 tiles are one word of each tile. A cache line of words
     // at a time: tiles are too far apart to keep theirs in the cache.
     let width = tile_row_len(tiles.len() as u32);
@@ -409,12 +515,12 @@ fn fill_tile_rows(tiles: &[&Tile], first: usize, rows: &mut [u8]) -> Result<()> 
         let bytes = tiles.len().div_ceil(8);
         for (line, rows) in rows.chunks_exact_mut(LINE_WORDS * 64 * width).enumerate() {
             let mut squares = [[0; LINE_WORDS]; 64];
-            for (words, tile) in squares.iter_mut().zip(tiles) {
-                // SAFETY: the arena is reset only after the piece is written.
-                let bits = unsafe { tile.bits() };
-                *words = *bits[first / 64 + LINE_WORDS * line..].first_chunk().unwrap();
+            for (words, (_, tile)) in squares.iter_mut().zip(tiles) {
+                let bits = &tile.bits[first / 32 + 2 * LINE_WORDS * line..];
+                let bits: &[[u32; 2]; LINE_WORDS] = bits.as_chunks().0.first_chunk().unwrap();
+                *words = bits.map(|[low, high]| u64::from(high) << 32 | u64::from(low));
             }
-            transpose(&mut squares);
+            (kernels.transpose)(&mut squares);
             for (at, row) in rows.chunks_exact_mut(width).enumerate() {
                 let bits = squares[at % 64][at / 64].to_le_bytes();
                 row[8 * nth..][..bytes].copy_from_slice(&bits[..bytes]);
@@ -422,27 +528,6 @@ fn fill_tile_rows(tiles: &[&Tile], first: usize, rows: &mut [u8]) -> Result<()> 
         }
     }
     Ok(())
-}
-
-const LINE_WORDS: usize = 8;
-
-/// Swaps rows and columns of some squares of 64 by 64 bits, side by side.
-fn transpose(squares: &mut [[u64; LINE_WORDS]; 64]) {
-    let (mut half, mut mask) = (32, 0xffff_ffffu64);
-    while half > 0 {
-        for rows in squares.chunks_exact_mut(2 * half) {
-            let (upper, lower) = rows.split_at_mut(half);
-            for (upper, lower) in upper.iter_mut().zip(lower) {
-                for (upper, lower) in upper.iter_mut().zip(lower) {
-                    let swap = (*upper >> half ^ *lower) & mask;
-                    *upper ^= swap << half;
-                    *lower ^= swap;
-                }
-            }
-        }
-        half /= 2;
-        mask ^= mask << half;
-    }
 }
 
 /// Merges the pieces of a build. A file cut by the end of a round is in two
@@ -454,20 +539,31 @@ fn merge_pieces(
     pieces: &[Segment],
     workers: usize,
 ) -> Result<()> {
-    let mut entries: Vec<Option<FileEntry>> = vec![None; inputs.len()];
+    // Files get their ids in the order in which the pieces have them, so that
+    // they go up within each piece but for the files that were cut.
+    let (mut ids, mut entries) = (vec![None; inputs.len()], Vec::with_capacity(inputs.len()));
     let mut parts = Vec::new();
     for piece in pieces {
         let mut files = Vec::with_capacity(piece.file_count() as usize);
         for file in 0..piece.file_count() {
             let entry = piece.file(file)?;
-            files.push(entry.catalog_id as u32);
+            let (catalog_id, ..) = inputs[entry.catalog_id as usize];
+            let id = *ids[entry.catalog_id as usize].get_or_insert_with(|| {
+                entries.push(FileEntry { catalog_id, size: PARTIAL });
+                entries.len() as u32 - 1
+            });
             if entry.size != PARTIAL {
-                let catalog_id = inputs[entry.catalog_id as usize].0;
-                entries[files[file as usize] as usize] = Some(FileEntry { catalog_id, ..entry });
+                entries[id as usize].size = entry.size;
             }
+            files.push(id);
         }
-        parts.push(Part { segment: piece, files });
+        parts.push((piece, files));
     }
-    let file = |file: u32| entries[file as usize].ok_or(Error::Corrupt("piece without a file"));
-    merge(path, source, &parts, inputs.len() as u32, &file, workers)
+    if entries.len() != inputs.len() || entries.iter().any(|entry| entry.size == PARTIAL) {
+        return Err(Error::Corrupt("pieces without some file"));
+    }
+    let parts: Vec<_> =
+        parts.iter().map(|(segment, files)| Part { segment, files: Ids::Each(files) }).collect();
+    let file = |file: u32| Ok(entries[file as usize]);
+    merge(path, source, &parts, entries.len() as u32, &file, workers)
 }

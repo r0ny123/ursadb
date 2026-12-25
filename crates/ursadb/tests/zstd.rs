@@ -33,18 +33,20 @@ fn segment(dir: &Path, name: &str, files: &[(&str, Vec<u8>, bool)]) -> Output {
 }
 
 /// Checks that two segments were built and are the same but for the header,
-/// which names the inputs. Files are read largest first, which can change the
-/// order of entries, but not their number or the tables.
+/// which names the inputs. Files are read largest first, which can change
+/// their order and that of entries, but not the number of these in any row.
 fn same_segments(dir: &Path, built: [(&str, Output); 2]) {
     let [a, b] = built.map(|(name, built)| {
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         let segment = Segment::open(&dir.join(name)).unwrap();
         segment.verify().unwrap();
-        let files: Vec<_> = (0..segment.file_count()).map(|id| segment.file(id).unwrap()).collect();
+        let file = |id| segment.file(id).map(|file| (file.catalog_id, file.size));
+        let mut files: Vec<_> = (0..segment.file_count()).map(|id| file(id).unwrap()).collect();
+        files.sort();
         let bytes = std::fs::read(dir.join(name)).unwrap();
-        let counts = segment.sections()[Section::Counts as usize];
-        let counts = bytes[counts.offset as usize..][..counts.len as usize].to_vec();
-        (files, segment.sections().to_vec(), counts)
+        let rows = segment.sections()[Section::Directory as usize];
+        let rows = bytes[rows.offset as usize..][..rows.len as usize].to_vec();
+        (files, segment.sections().to_vec(), rows)
     });
     assert!(a == b);
 }

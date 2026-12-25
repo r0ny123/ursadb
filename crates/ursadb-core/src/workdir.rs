@@ -131,13 +131,18 @@ impl WorkDir {
         found.sort();
         let mut pieces = Vec::new();
         for (number, path) in found {
-            let piece = Segment::open(&path)?;
-            if number != pieces.len() || piece.source() != source(&pieces) {
-                return Err(Error::Invalid(
-                    "scratch directory belongs to another build or lacks a piece; \
-                     delete it to start over",
-                ));
-            }
+            let piece = match Segment::open(&path) {
+                Err(Error::UnsupportedVersion(_)) => None,
+                piece => Some(piece?),
+            };
+            let is_next =
+                |piece: &Segment| number == pieces.len() && piece.source() == source(&pieces);
+            let Some(piece) = piece.filter(is_next) else {
+                let error = "belongs to another build: an input, an option or the version of \
+                             ursadb has changed, or a piece before it is missing; delete its \
+                             directory to start over";
+                return Err(named(&path, Form::Raw)(io::Error::other(error)).into());
+            };
             pieces.push(piece);
         }
         Ok(pieces)

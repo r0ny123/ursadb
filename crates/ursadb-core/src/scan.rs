@@ -1,374 +1,331 @@
-//! The first half of a build: every file is read once, hashed, and its
-//! values are dealt out to partitions in memory.
+//! The first half of a build: every file is read once, and its entries are
+//! dealt out to partitions in memory.
 //!
-//! A value is dropped if a small table saw it a moment ago, which takes out
-//! most repeats. The rest go to 4096 partitions, by way of one cache line per
-//! partition and writes past the cache: 4096 places to append to are more
-//! than the caches and the page tables would bear otherwise.
+//! A kernel finds them and drops most repeats. They go to 4096 partitions by
+//! way of one cache line per partition and writes past the cache: 4096 places
+//! to append to are more than the caches and the page tables would bear
+//! otherwise.
 
 use crate::input::{named, Input, Source};
-use crate::kernels::{is_run, Kernels};
+use crate::kernels::{Kept, Kernels, Part, Repeats, BEHIND, SAMPLED};
 use crate::layout::*;
 use crate::units::Chunking;
 use crate::{Error, Result};
-use memmap2::{Advice, MmapMut, MmapOptions};
+use memmap2::{Advice, MmapOptions, MmapRaw};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::{Entry, HashMap};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Files are read this much at a time.
 const BLOCK: usize = 2 << 20;
+/// In front of what was read are the two bytes before it in the file, or
+/// two zeros at its start.
+const BEFORE: usize = 2;
 /// What memory is handed out in: a huge page, and one tile's bits.
 pub(crate) const PIECE: usize = 2 << 20;
-/// A tile has a bit for each three-byte value.
-pub(crate) const TILE_WORDS: usize = 1 << (LARGE_ROW_BITS - 6);
-const _: () = assert!(TILE_WORDS * 8 == PIECE && TILE.is_multiple_of(BLOCK));
-/// Entries in a page of a partition, and in a cache line.
-const PAGE_ENTRIES: usize = PAGE / 4;
-const LINE_ENTRIES: usize = 16;
-/// Entries name their column by its place in a range of this many.
-pub(crate) const RANGE_COLUMNS: usize = 4096;
+const _: () = assert!(TILE_WORDS * 4 == PIECE && TILE.is_multiple_of(BLOCK));
+/// Words in a page of a partition, and in a cache line.
+const PAGE_WORDS: usize = PAGE / 4;
+const LINE_WORDS: usize = 16;
 /// Smaller files are not worth storing as packed ones.
 const PACKED_BYTES: usize = 1 << 20;
-/// Of the table that drops repeats: small files use less of it, because
-/// it is cleared for every file.
-const REPEAT_BITS: u32 = 18;
+/// A file is packed if at least half of all three bytes in a row are
+/// different. Two of three rows are used, and `SAMPLED` of 256 are sampled, so
+/// that is a different sampled row for every so many bytes.
+const SAMPLED_BYTES: usize = 2 * 3 * 256 / (2 * SAMPLED as usize);
 /// About what a unit takes in the dictionary, and each file it is in.
 const UNIT_BYTES: usize = 128;
 const MEMBER_BYTES: usize = 16;
+/// The most columns a worker can have in one round.
+const COLUMNS: usize = (1 << 32) / PAGE_WORDS;
+/// In the low four bits of a word: it is no entry, but has a column above.
+const MARKER: u32 = 15;
 
 /// How much a worker reads at most before it indexes that.
 fn block_len(chunking: Option<Chunking>) -> usize {
     BLOCK + chunking.map_or(OVERLAP, |chunking| (chunking.window + chunking.max) as usize)
 }
 
+/// The most columns that takes: a file, or chunks and a seam for each.
+fn block_columns(chunking: Option<Chunking>) -> usize {
+    let units = |chunking: Chunking| 2 * (block_len(Some(chunking)) / chunking.min as usize + 1);
+    chunking.map_or(1, units)
+}
+
 /// The most memory one worker can take between two looks at the arena.
 pub(crate) fn headroom(chunking: Option<Chunking>) -> usize {
-    let block = block_len(chunking);
-    // A chunk each, and what its seam with the one before repeats.
-    let (units, seams) = chunking.map_or((0, 0), |chunking| {
-        let chunks = block / chunking.min as usize + 1;
-        (2 * chunks, 2 * chunks * chunking.window as usize)
-    });
-    // Per byte a value of four, and per two bytes a wide one.
-    let values = 6 * (block + seams);
-    // Every range of columns leaves each partition a page with room to spare:
-    // the open one, those that fill up, and the one after them.
-    let pages = (units / RANGE_COLUMNS + 2) * PARTITIONS * PAGE;
+    let seams = chunking.map_or(0, |some| block_columns(chunking) * some.window as usize);
+    // Per byte an entry and a marker.
+    let words = 2 * (block_len(chunking) + seams);
     // Its desk, a tile, and what is left of a piece.
-    values + pages + 3 * PIECE
+    4 * words + PARTITIONS * PAGE + 3 * PIECE
 }
 
 /// Memory that is handed out and taken back all at once.
 pub(crate) struct Arena {
-    start: *mut u8,
+    /// Raw, because a reference to all of it would be one to every piece.
+    map: MmapRaw,
+    /// How many pieces.
     taken: AtomicUsize,
-    map: MmapMut,
 }
-
-// SAFETY: the arena itself only hands out distinct pieces of its memory.
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
 
 impl Arena {
     pub fn new(len: usize) -> io::Result<Self> {
-        let mut map = MmapOptions::new().len(len + PIECE).no_reserve_swap().map_anon()?;
+        let map = MmapOptions::new().len(len + PIECE).no_reserve_swap().map_anon()?;
+        let map = MmapRaw::from(map);
         #[cfg(target_os = "linux")]
         let _ = map.advise(Advice::HugePage);
-        let skip = map.as_ptr().align_offset(PIECE);
-        // SAFETY: `skip` is less than `PIECE`, which the map has to spare.
-        let start = unsafe { map.as_mut_ptr().add(skip) };
-        Ok(Self { start, taken: AtomicUsize::new(0), map })
+        Ok(Self { map, taken: AtomicUsize::new(0) })
     }
 
     pub fn taken(&self) -> usize {
         self.taken.load(Ordering::Relaxed) * PIECE
     }
 
-    /// The caller owns the piece until [`Arena::reset`].
-    fn take(&self) -> *mut u8 {
-        let at = self.taken.fetch_add(1, Ordering::Relaxed) * PIECE;
-        assert!(at + 2 * PIECE <= self.map.len(), "workers stop well before the arena is full");
-        // SAFETY: within the map, as just checked.
-        unsafe { self.start.add(at) }
+    /// Hands out the next piece, aligned to its own size, with whatever is
+    /// in it.
+    #[allow(clippy::mut_from_ref)]
+    fn take(&self) -> &mut [u32; PIECE / 4] {
+        let nth = self.taken.fetch_add(1, Ordering::Relaxed);
+        let start = self.map.as_mut_ptr();
+        let skipped = start.addr().next_multiple_of(PIECE) - start.addr();
+        let at = skipped + nth * PIECE;
+        assert!(at + PIECE <= self.map.len(), "workers stop well before the arena is full");
+        // SAFETY: this is in the map, whose bytes make numbers, and aligned.
+        // `nth` was nobody's before and is nobody else's until `reset`, which
+        // cannot be called while a piece is borrowed.
+        unsafe { &mut *start.add(at).cast() }
     }
 
-    /// Takes everything back. Nothing may use it any more, hence `mut`.
+    /// Takes everything back.
     pub fn reset(&mut self) {
         *self.taken.get_mut() = 0;
     }
 }
 
-/// A stretch of one partition's entries, all of one range of columns.
-pub(crate) struct Run {
-    data: *const u32,
-    len: u32,
-    pub range: u32,
+/// A stretch of what one worker has for a partition.
+pub(crate) type Run<'a> = &'a [u32];
+
+/// Asks for a cache line some time before it is needed.
+#[inline(always)]
+pub(crate) fn fetch<T>(line: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: a hint, for which any address will do.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = line;
 }
 
-// SAFETY: runs are written before they are listed and only read after.
-unsafe impl Send for Run {}
-unsafe impl Sync for Run {}
+/// Counts the entries that one worker found, by the low 12 bits of the
+/// numbers of their rows.
+#[inline(never)]
+pub(crate) fn count_entries(runs: &[Run], counts: &mut [u32; PARTITION_ROWS]) {
+    for (nth, run) in runs.iter().enumerate() {
+        let next = runs.get(nth + 1).unwrap_or(run);
+        for (line, words) in run.chunks(LINE_WORDS).enumerate() {
+            // A processor cannot foresee where the next run is.
+            fetch(next.as_ptr().wrapping_add(line * LINE_WORDS));
+            for word in words {
+                counts[(word >> 20) as usize] += u32::from(word % 16 != MARKER);
+            }
+        }
+    }
+}
 
-impl Run {
-    /// Each entry is, from the top, the low 12 bits of the row, the place of
-    /// the column in its range, and the suffix.
-    ///
-    /// # Safety
-    ///
-    /// The arena must not have been reset.
-    pub unsafe fn entries(&self) -> &[u32] {
-        std::slice::from_raw_parts(self.data, self.len as usize)
+/// Calls `each` for the entries of a partition that one worker found, column
+/// by column, with the column, the [`key_of`](crate::kernels::key_of), and
+/// the word that follows some time after it, or if there is none, its own.
+#[inline(always)]
+pub(crate) fn for_each_entry(runs: &[Run], mut each: impl FnMut(u32, u32, u32)) {
+    const SOON: usize = 16;
+    let mut column = 0;
+    let mut add = |word: u32, soon: u32| {
+        if word % 16 == MARKER {
+            column = word >> 4;
+        } else {
+            column += word % 16;
+            each(column, word, soon);
+        }
+    };
+    for words in runs {
+        let (most, last) = words.split_at(words.len().saturating_sub(SOON));
+        most.iter()
+            .zip(&words[words.len() - most.len()..])
+            .for_each(|(&word, &soon)| add(word, soon));
+        last.iter().for_each(|&word| add(word, word));
     }
 }
 
 #[repr(align(64))]
-struct Line([u32; LINE_ENTRIES]);
+struct Line([u32; LINE_WORDS]);
 
-/// What a worker looks up for every value. All in one huge page, because
+/// What a worker looks up for every entry. All in one huge page, because
 /// small ones would be more than a processor keeps the addresses of.
 struct Desk {
     lines: [Line; PARTITIONS],
-    /// Entries of each partition's open page, including those still in its line.
-    fill: [u32; PARTITIONS],
-    pages: [*mut u32; PARTITIONS],
-    /// Slots of values it saw a moment ago; see [`Repeats`].
-    recent: [u32; 1 << REPEAT_BITS],
+    /// Per partition the column of its last entry and, in the low 10 bits,
+    /// the words of its open page, including those still in its line.
+    states: [u32; PARTITIONS],
+    repeats: Repeats,
+    kept: Kept,
 }
-const _: () = assert!(size_of::<Desk>() <= PIECE);
+const _: () = assert!(size_of::<Desk>() <= PIECE && align_of::<Desk>() <= PIECE);
 
-/// Deals entries out to partitions.
+type Page = [u32; PAGE_WORDS];
+
+/// Deals entries out to partitions, as words of 32 bits: the key of the
+/// entry, and in its spare bits how many columns after that of the
+/// partition's last entry its own is. If that is too many for them, a word
+/// before it has the column.
 struct Scatter<'a> {
     arena: &'a Arena,
     lines: &'a mut [Line; PARTITIONS],
-    fill: &'a mut [u32; PARTITIONS],
-    pages: &'a mut [*mut u32; PARTITIONS],
+    states: &'a mut [u32; PARTITIONS],
+    /// The open page of each partition that has one.
+    pages: Vec<Option<&'a mut Page>>,
     /// What is left of the piece pages are cut from.
-    piece: *mut u8,
-    left: usize,
-    runs: Vec<Vec<Run>>,
+    free: std::slice::IterMut<'a, Page>,
+    runs: Vec<Vec<Run<'a>>>,
     /// The most runs a partition has.
     longest: usize,
-    ranges: Vec<Box<[u32; RANGE_COLUMNS]>>,
-    /// The columns in the last range.
-    columns: usize,
 }
 
-// SAFETY: its pointers are into the arena, to pages only it writes.
-unsafe impl Send for Scatter<'_> {}
-
-/// Copies a full line to where `to` points, past the caches where possible.
+/// Copies a line to `to`, past the caches where possible.
 ///
 /// # Safety
 ///
-/// `to` must be aligned to 64 bytes and valid for writing that many.
-unsafe fn stream(to: *mut u32, line: &Line) {
+/// Before `to` is read, there has to be a fence for streamed writes.
+unsafe fn stream(to: &mut [u32; LINE_WORDS], line: &Line) {
     #[cfg(target_arch = "x86_64")]
-    for part in 0..4 {
+    {
         use std::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
-        let from = line.0.as_ptr().cast::<__m128i>().add(part);
-        _mm_stream_si128(to.cast::<__m128i>().add(part), _mm_load_si128(from));
+        let (to, from) = (to.as_mut_ptr().cast::<__m128i>(), line.0.as_ptr().cast::<__m128i>());
+        assert!(to.is_aligned());
+        for part in 0..4 {
+            // SAFETY: both have four times 16 bytes, and both are aligned.
+            unsafe { _mm_stream_si128(to.add(part), _mm_load_si128(from.add(part))) };
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    to.copy_from_nonoverlapping(line.0.as_ptr(), LINE_ENTRIES);
+    to.copy_from_slice(&line.0);
 }
 
 impl<'a> Scatter<'a> {
-    /// Gives `column` a place in the open range; returns it for [`Scatter::add`].
-    fn column(&mut self, column: u32) -> u32 {
-        if self.columns == RANGE_COLUMNS {
-            self.close_range();
-            self.ranges.push(Box::new([0; RANGE_COLUMNS]));
-            self.columns = 0;
-        }
-        self.ranges.last_mut().unwrap()[self.columns] = column;
-        self.columns += 1;
-        self.columns as u32 - 1
-    }
-
     // On its own the compiler keeps what the loop needs in registers.
     #[inline(never)]
-    fn add(&mut self, places: &[u32], column: u32) {
-        for &place in places {
-            let partition = (row_of(place) >> 12) as usize;
-            let entry = place << 20 | column << 8 | place >> 24;
-            let fill = self.fill[partition] as usize;
-            self.lines[partition].0[fill % LINE_ENTRIES] = entry;
-            self.fill[partition] += 1;
-            if (fill + 1).is_multiple_of(LINE_ENTRIES) {
-                self.flush_line(partition);
+    fn add(&mut self, kept: &Kept, column: u32) {
+        for (&key, &partition) in kept.keys[..kept.len].iter().zip(&kept.partitions) {
+            let partition = usize::from(partition) % PARTITIONS;
+            let step = column - self.states[partition] / PAGE_WORDS as u32;
+            if step < MARKER {
+                self.push(partition, column, key | step);
+            } else {
+                self.push(partition, column, column << 4 | MARKER);
+                self.push(partition, column, key);
             }
         }
     }
 
-    /// Moves a partition's line, full or the last of its page, to the page.
-    fn flush_line(&mut self, partition: usize) {
-        let fill = self.fill[partition] as usize;
-        let start = (fill - 1) / LINE_ENTRIES * LINE_ENTRIES;
-        if start == 0 {
-            if self.left == 0 {
-                (self.piece, self.left) = (self.arena.take(), PIECE);
+    #[inline(always)]
+    fn push(&mut self, partition: usize, column: u32, word: u32) {
+        let fill = self.states[partition] as usize % PAGE_WORDS;
+        self.lines[partition].0[fill % LINE_WORDS] = word;
+        let fill = fill + 1;
+        self.states[partition] = column * PAGE_WORDS as u32 + (fill % PAGE_WORDS) as u32;
+        if fill.is_multiple_of(LINE_WORDS) {
+            self.flush_line(partition, fill);
+        }
+    }
+
+    /// Moves a partition's line to its page, which then has `fill` words.
+    fn flush_line(&mut self, partition: usize, fill: usize) {
+        let arena = self.arena;
+        let page = self.pages[partition].get_or_insert_with(|| {
+            if self.free.len() == 0 {
+                self.free = arena.take().as_chunks_mut().0.iter_mut();
             }
-            self.left -= PAGE;
-            // SAFETY: the piece has `left` more bytes.
-            self.pages[partition] = unsafe { self.piece.add(self.left).cast() };
-        }
-        // SAFETY: the page has room for `PAGE_ENTRIES`, whole lines of them.
-        unsafe { stream(self.pages[partition].add(start), &self.lines[partition]) };
-        if fill == PAGE_ENTRIES {
-            self.close_page(partition);
+            self.free.next_back().unwrap()
+        });
+        let line = &mut page.as_chunks_mut().0[(fill - 1) / LINE_WORDS];
+        // SAFETY: `close` has the fence, and nobody gets to read it before.
+        unsafe { stream(line, &self.lines[partition]) };
+        if fill == PAGE_WORDS {
+            self.close_page(partition, fill);
         }
     }
 
-    fn close_page(&mut self, partition: usize) {
-        let range = self.ranges.len() as u32 - 1;
-        let len = std::mem::take(&mut self.fill[partition]);
-        self.runs[partition].push(Run { data: self.pages[partition], len, range });
-        self.longest = self.longest.max(self.runs[partition].len());
+    fn close_page(&mut self, partition: usize, fill: usize) {
+        let page: &'a Page = self.pages[partition].take().unwrap();
+        let runs = &mut self.runs[partition];
+        runs.push(&page[..fill]);
+        self.longest = self.longest.max(runs.len());
     }
 
-    fn close_range(&mut self) {
+    fn close(mut self) -> Vec<Vec<Run<'a>>> {
         for partition in 0..PARTITIONS {
-            if !self.fill[partition].is_multiple_of(LINE_ENTRIES as u32) {
-                self.flush_line(partition);
+            let fill = self.states[partition] as usize % PAGE_WORDS;
+            if !fill.is_multiple_of(LINE_WORDS) {
+                self.flush_line(partition, fill);
             }
-            if self.fill[partition] != 0 {
-                self.close_page(partition);
+            if fill != 0 {
+                self.close_page(partition, fill);
             }
         }
         // Streamed writes are seen by other threads in order only after this.
-        #[cfg(target_arch = "x86_64")]
         // SAFETY: every x86-64 processor has it.
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             std::arch::x86_64::_mm_sfence()
         };
+        self.runs
     }
 }
 
-/// Drops the values it saw a moment ago.
-struct Repeats<'a> {
-    slots: &'a mut [u32; 1 << REPEAT_BITS],
-    /// How many bits of a place choose its slot.
-    bits: u32,
-}
-
-impl Repeats<'_> {
-    /// Forgets everything. `len` is how many values are to come.
-    fn clear(&mut self, len: usize) {
-        self.bits = (usize::BITS - len.leading_zeros() + 1).clamp(10, REPEAT_BITS);
-        self.slots[..1 << self.bits].fill(0);
-        // A value of place 0 would seem to be there. This one is never looked
-        // for in the first slot.
-        self.slots[0] = u32::MAX;
-    }
-
-    /// Passes the places of the values that start in the first `starts`
-    /// bytes to `out`, a few thousand at a time.
-    fn filter(&mut self, data: &[u8], starts: usize, mut out: impl FnMut(&[u32])) {
-        const FULL: usize = 2048;
-        if starts == 0 {
-            return;
-        }
-        assert!(self.bits <= REPEAT_BITS && starts + 3 <= data.len());
-        let shift = 32 - self.bits;
-        let (mut kept, mut len) = ([0; FULL + 64], 0);
-        for start in (0..starts).step_by(64) {
-            let end = starts.min(start + 64);
-            // A run has only values that were just seen.
-            if end - start == 64 && start > 0 && is_run(data, start) {
-                continue;
-            }
-            for bytes in data[start..end + 3].windows(4) {
-                let place = place_of(bytes.try_into().unwrap());
-                // SAFETY: that leaves no more than `REPEAT_BITS` of 32 bits.
-                let slot = unsafe { self.slots.get_unchecked_mut((place >> shift) as usize) };
-                // SAFETY: less than `FULL` before the block, which adds 64.
-                unsafe { *kept.get_unchecked_mut(len) = place };
-                len += usize::from(*slot != place);
-                *slot = place;
-            }
-            if len >= FULL {
-                out(&kept[..std::mem::take(&mut len)]);
-            }
-        }
-        out(&kept[..len]);
-    }
-}
-
-fn add_tile_bits(tile: &mut [u64; TILE_WORDS], data: &[u8]) {
-    for bytes in data.windows(4) {
-        let row = row_of(place_of(bytes.try_into().unwrap()));
-        tile[row as usize / 64] |= 1 << (row % 64);
-    }
-    // The last three bytes have no fourth, and their row does not depend on it.
-    if let Some(&[a, b, c]) = data.last_chunk() {
-        let row = row_of(place_of([a, b, c, 0]));
-        tile[row as usize / 64] |= 1 << (row % 64);
-    }
-}
-
-pub(crate) struct Tile {
+pub(crate) struct Tile<'a> {
     pub file: u32,
-    bits: *mut [u64; TILE_WORDS],
-}
-
-// SAFETY: a tile is written by one worker and only read once it is done.
-unsafe impl Send for Tile {}
-unsafe impl Sync for Tile {}
-
-impl Tile {
-    /// # Safety
-    ///
-    /// The arena must not have been reset.
-    pub unsafe fn bits(&self) -> &[u64; TILE_WORDS] {
-        &*self.bits
-    }
-}
-
-/// How the values of a file are stored.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Unknown,
-    Plain,
-    Packed,
+    pub bits: &'a mut [u32; TILE_WORDS],
 }
 
 struct Open {
     input: u32,
+    /// Its place among the files of the worker's round.
+    file: u32,
     source: Source,
-    hasher: Sha256,
     size: u64,
-    kind: Kind,
+    /// Whether it is stored as a packed file, once its first block tells.
+    packed: Option<bool>,
     /// Bytes at the front of the block that were read before.
     held: usize,
     /// In a chunked build, how many of them are of the chunk before.
     before: usize,
 }
 
-/// A file as far as it was read: without a size and a hash if more is to come.
-pub(crate) type Seen = (u32, Option<(u64, [u8; 32])>);
-
-/// What one worker found in one round.
+/// What one worker found in one round. It numbers its files and its columns,
+/// and those numbers go up in the order it came across them.
 #[derive(Default)]
-pub(crate) struct Found {
-    pub files: Vec<Seen>,
+pub(crate) struct Found<'a> {
+    /// The inputs, and their sizes. If more of one is to come, it has none.
+    pub files: Vec<(u32, Option<u64>)>,
+    /// Files, or the units that this worker was the first to find.
+    pub columns: u32,
     /// By partition.
-    pub runs: Vec<Vec<Run>>,
-    /// The columns, inputs or units, of each range.
-    pub ranges: Vec<Box<[u32; RANGE_COLUMNS]>>,
-    pub tiles: Vec<Tile>,
-    /// The row of each column's last three bytes, above the column.
-    pub tails: Vec<u64>,
-    /// Unit above, input below.
-    pub members: Vec<u64>,
+    pub runs: Vec<Vec<Run<'a>>>,
+    pub tiles: Vec<Tile<'a>>,
+    /// Which unit is in which of the files: the worker and its number for it.
+    pub members: Vec<(u64, u32)>,
 }
 
 /// The units of the round, by their SHA-256.
 #[derive(Default)]
 pub(crate) struct Dictionary {
-    pub units: HashMap<[u8; 32], u32>,
+    /// The worker above, its number for it below.
+    units: HashMap<[u8; 32], u64>,
     pub chunk_bytes: u64,
     /// How often a unit was found in a file.
     members: usize,
@@ -393,34 +350,18 @@ pub(crate) struct Scan<'a> {
     pub failed: AtomicBool,
 }
 
-impl Scan<'_> {
-    fn round_over(&self, scatter: &Scatter) -> bool {
-        let units = match self.chunking {
-            Some(_) => {
-                let dictionary = self.dictionary.lock().unwrap();
-                UNIT_BYTES * dictionary.units.len() + MEMBER_BYTES * dictionary.members
-            }
-            None => 0,
-        };
-        if scatter.longest >= self.longest || self.arena.taken() + units >= self.limit {
-            self.full.store(true, Ordering::Relaxed);
-        }
-        self.full.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed)
-    }
-}
-
 /// What a worker keeps from one round to the next.
 pub(crate) struct Worker {
+    number: u32,
     block: Vec<u8>,
-    masks: Vec<u64>,
-    places: Vec<u32>,
+    unit: Vec<u8>,
     open: Option<Open>,
 }
 
 impl Worker {
-    pub fn new(chunking: Option<Chunking>) -> Self {
-        let block = vec![0; block_len(chunking)];
-        Self { block, masks: Vec::new(), places: Vec::new(), open: None }
+    pub fn new(number: usize, chunking: Option<Chunking>) -> Self {
+        let block = vec![0; BEFORE + block_len(chunking) + BEHIND];
+        Self { number: number as u32, block, unit: Vec::new(), open: None }
     }
 
     /// Whether it stopped in the middle of a file.
@@ -429,115 +370,88 @@ impl Worker {
     }
 
     /// Reads until there are no more inputs or the round is over.
-    pub fn round(&mut self, scan: &Scan) -> Result<Found> {
+    pub fn round<'a>(&mut self, scan: &'a Scan) -> Result<Found<'a>> {
         let mut round = Round::new(scan);
-        let mut result = Ok(());
-        while result.is_ok() && !scan.round_over(&round.scatter) {
-            if self.open.is_none() {
-                let next = scan.next.fetch_add(1, Ordering::Relaxed);
-                let Some(&input) = scan.order.get(next) else {
-                    break;
-                };
-                self.open = Some(Open::new(scan, input)?);
-            }
-            result = self.read_block(&mut round);
+        if let Some(open) = &mut self.open {
+            open.file = round.add_file(open.input);
         }
+        let mut read = || -> Result<()> {
+            while !round.is_over() && self.read_block(&mut round)? {}
+            Ok(())
+        };
+        let result = read();
         if result.is_err() {
             scan.failed.store(true, Ordering::Relaxed);
         }
-        result?;
-        round.found.files.extend(self.open.as_ref().map(|open| (open.input, None)));
-        round.scatter.close_range();
-        Ok(Found { runs: round.scatter.runs, ranges: round.scatter.ranges, ..round.found })
+        result.map(|()| Found { runs: round.scatter.close(), ..round.found })
     }
 
-    fn read_block(&mut self, round: &mut Round) -> Result<()> {
-        let mut open = self.open.take().unwrap();
+    /// Reads and indexes a block. Returns false if there is nothing to read.
+    fn read_block(&mut self, round: &mut Round) -> Result<bool> {
+        let mut open = match self.open.take() {
+            Some(open) => open,
+            None => {
+                let next = round.scan.next.fetch_add(1, Ordering::Relaxed);
+                let Some(&input) = round.scan.order.get(next) else {
+                    return Ok(false);
+                };
+                self.block[..BEFORE].fill(0);
+                round.open(input)?
+            }
+        };
         let (_, path, form) = &round.scan.inputs[open.input as usize];
-        let (read, last) =
-            open.source.fill(&mut self.block[open.held..]).map_err(named(path, *form))?;
+        let end = self.block.len() - BEHIND;
+        let buffer = &mut self.block[BEFORE + open.held..end];
+        let (read, last) = open.source.fill(buffer).map_err(named(path, *form))?;
         let len = open.held + read;
-        open.hasher.update(&self.block[open.held..len]);
-        let first = open.size == 0;
         open.size += read as u64;
         let kept = match round.scan.chunking {
             Some(chunking) => self.index_chunks(round, &mut open, chunking, len, last)?,
             None => {
-                self.index_block(round, &mut open, len, first, last);
+                self.index_block(round, &mut open, len, last);
                 OVERLAP.min(len)
             }
         };
         if last {
-            let hash = open.hasher.finalize().into();
-            round.found.files.push((open.input, Some((open.size, hash))));
-            return Ok(());
+            round.found.files[open.file as usize].1 = Some(open.size);
+            return Ok(true);
         }
-        self.block.copy_within(len - kept..len, 0);
+        self.block.copy_within(len - kept..BEFORE + len, 0);
         open.held = kept;
         self.open = Some(open);
-        Ok(())
+        Ok(true)
     }
 
     /// Indexes the first `len` bytes of the block as the next of a file. The
-    /// values that start in the last `OVERLAP` are left to the next block,
-    /// if there is one.
-    fn index_block(
-        &mut self,
-        round: &mut Round,
-        open: &mut Open,
-        len: usize,
-        first: bool,
-        last: bool,
-    ) {
-        let data = &self.block[..len];
-        let starts = if last { len } else { len - OVERLAP };
-        let column = round.scatter.column(open.input);
-        if first {
-            open.kind = Kind::Plain;
-            if len >= PACKED_BYTES {
-                let tile = round.open_tile(open.input);
-                add_tile_bits(tile, data);
-                let distinct: u32 = tile.iter().map(|word| word.count_ones()).sum();
-                if distinct as usize >= starts / 2 {
-                    open.kind = Kind::Packed;
-                } else {
-                    round.drop_tile();
-                }
-            }
-            round.repeats.clear(if last { len } else { usize::MAX });
+    /// last `OVERLAP` are left to the next block, if there is one.
+    fn index_block(&mut self, round: &mut Round, open: &mut Open, len: usize, last: bool) {
+        let end = BEFORE + len;
+        if last {
+            self.block[end..][..BEHIND].fill(0);
         }
-        self.places.clear();
-        wide_places(round.scan.kernels, data, starts, &mut self.masks, &mut self.places);
-        round.scatter.add(&self.places, column);
-        let starts = starts.min(len.saturating_sub(3));
-        if open.kind == Kind::Plain {
-            round.repeats.filter(data, starts, |places| round.scatter.add(places, column));
-            if last {
-                round.tail(data, open.input);
-            }
-            return;
+        let data = &self.block[..end + BEHIND];
+        let centres = BEFORE..if last { end } else { end - OVERLAP };
+        let packed = *open.packed.get_or_insert_with(|| {
+            let packed = len >= PACKED_BYTES && round.is_packed(data, centres.clone());
+            round.repeats.next(if last { len } else { usize::MAX });
+            packed
+        });
+        if !packed {
+            return round.scan(data, centres, Part::All, open.file);
         }
-        for start in (0..starts).step_by(BLOCK / 64) {
-            self.places.clear();
-            let part = starts.min(start + BLOCK / 64) - start;
-            (round.scan.kernels.samples)(&data[start..], part, &mut self.places);
-            round.scatter.add(&self.places, column);
-        }
-        if first {
-            return;
-        }
+        round.scan(data, centres, Part::Common, open.file);
         // The tile also gets what starts in the bytes kept for the next
-        // block, so that it holds every literal that starts in it. A
-        // round's first block of a file always opens a tile.
-        let begins = open.size - len as u64;
-        let tile = match round.found.tiles.last() {
-            Some(tile) if tile.file == open.input && !begins.is_multiple_of(TILE as u64) => {
-                // SAFETY: only this worker has the tile, and the arena is in use.
-                unsafe { &mut *tile.bits }
-            }
-            _ => round.open_tile(open.input),
-        };
-        add_tile_bits(tile, data);
+        // block, so that it holds every literal that starts in it. A round's
+        // first block of a file always opens a tile.
+        let (begins, mark) = (open.size - len as u64, round.scan.kernels.mark);
+        let tiles = &mut round.found.tiles;
+        let goes_on = !begins.is_multiple_of(TILE as u64);
+        if !goes_on || tiles.last().is_none_or(|tile| tile.file != open.file) {
+            let bits = round.scan.arena.take();
+            bits.fill(0);
+            tiles.push(Tile { file: open.file, bits });
+        }
+        mark(&data[BEFORE..end], tiles.last_mut().unwrap().bits);
     }
 
     /// Cuts what it can of the first `len` bytes of the block into chunks
@@ -550,8 +464,7 @@ impl Worker {
         len: usize,
         last: bool,
     ) -> Result<usize> {
-        let block = std::mem::take(&mut self.block);
-        let data = &block[..len];
+        let data = &self.block[BEFORE..BEFORE + len];
         let side = chunking.window as usize - 1;
         let mut at = open.before;
         while at < len {
@@ -559,28 +472,128 @@ impl Worker {
             let Some(chunk) = chunking.cut(rest).or(last.then_some(rest.len())) else {
                 break;
             };
-            self.index_unit(round, open.input, &rest[..chunk], true)?;
+            round.index_unit(self.number, open.file, &rest[..chunk], true, &mut self.unit)?;
             if open.before > 0 {
                 let seam = chunking.seam(&data[..at + chunk], open.before, at);
-                self.index_unit(round, open.input, seam, false)?;
+                round.index_unit(self.number, open.file, seam, false, &mut self.unit)?;
             }
             (at, open.before) = (at + chunk, chunk.min(side));
         }
-        self.block = block;
         Ok(len - (at - open.before))
     }
+}
 
+/// One worker's part of a round.
+struct Round<'a> {
+    scan: &'a Scan<'a>,
+    scatter: Scatter<'a>,
+    repeats: &'a mut Repeats,
+    kept: &'a mut Kept,
+    found: Found<'a>,
+}
+
+impl<'a> Round<'a> {
+    fn new(scan: &'a Scan<'a>) -> Self {
+        let piece: &'a mut [u32; PIECE / 4] = scan.arena.take();
+        // SAFETY: the desk is all numbers, for which any bytes will do. The
+        // piece is large enough, aligned to its own size and not used again.
+        let desk: &'a mut Desk = unsafe { &mut *std::ptr::from_mut(piece).cast() };
+        desk.states.fill(0);
+        desk.repeats.reset();
+        let scatter = Scatter {
+            arena: &scan.arena,
+            lines: &mut desk.lines,
+            states: &mut desk.states,
+            pages: (0..PARTITIONS).map(|_| None).collect(),
+            free: [].iter_mut(),
+            runs: (0..PARTITIONS).map(|_| Vec::new()).collect(),
+            longest: 0,
+        };
+        let (repeats, kept) = (&mut desk.repeats, &mut desk.kept);
+        Self { scan, scatter, repeats, kept, found: Found::default() }
+    }
+
+    fn is_over(&self) -> bool {
+        let scan = self.scan;
+        let units = match scan.chunking {
+            Some(_) => {
+                let dictionary = scan.dictionary.lock().unwrap();
+                UNIT_BYTES * dictionary.units.len() + MEMBER_BYTES * dictionary.members
+            }
+            None => 0,
+        };
+        if self.scatter.longest >= scan.longest
+            || scan.arena.taken() + units >= scan.limit
+            || self.found.columns as usize + block_columns(scan.chunking) > COLUMNS
+        {
+            scan.full.store(true, Ordering::Relaxed);
+        }
+        scan.full.load(Ordering::Relaxed) || scan.failed.load(Ordering::Relaxed)
+    }
+
+    fn open(&mut self, input: u32) -> Result<Open> {
+        let (_, path, form) = &self.scan.inputs[input as usize];
+        let source = Source::open(path, *form).map_err(named(path, *form))?;
+        let file = self.add_file(input);
+        Ok(Open { input, file, source, size: 0, packed: None, held: 0, before: 0 })
+    }
+
+    fn add_file(&mut self, input: u32) -> u32 {
+        self.found.files.push((input, None));
+        let files = self.found.files.len() as u32;
+        if self.scan.chunking.is_none() {
+            self.found.columns = files;
+        }
+        files - 1
+    }
+
+    /// Finds entries of these centres, from the first one on, and takes the
+    /// centres that are done off the range.
+    fn find(&mut self, data: &[u8], centres: &mut Range<usize>, part: Part) {
+        self.kept.len = 0;
+        let scan = self.scan.kernels.scan;
+        centres.start = scan(data, centres.clone(), part, self.repeats, self.kept);
+    }
+
+    /// Stores the entries of these centres.
+    fn scan(&mut self, data: &[u8], mut centres: Range<usize>, part: Part, column: u32) {
+        while !centres.is_empty() {
+            self.find(data, &mut centres, part);
+            self.scatter.add(self.kept, column);
+        }
+    }
+
+    /// Whether these centres look like those of a packed file.
+    fn is_packed(&mut self, data: &[u8], mut centres: Range<usize>) -> bool {
+        let (len, mut seen) = (centres.len(), vec![0u8; 1 << 16]);
+        self.repeats.next(0);
+        while !centres.is_empty() {
+            self.find(data, &mut centres, Part::Sampled);
+            for (key, partition) in
+                self.kept.keys[..self.kept.len].iter().zip(&self.kept.partitions)
+            {
+                let row = u32::from(*partition) << 12 | key >> 20;
+                seen[row as usize / 256] |= 1 << (row % 256);
+            }
+        }
+        seen.iter().map(|rows| rows.count_ones() as usize).sum::<usize>() * SAMPLED_BYTES >= len
+    }
+
+    /// Indexes a unit if it is a new one. `buffer` is there for its memory.
     fn index_unit(
         &mut self,
-        round: &mut Round,
-        input: u32,
+        worker: u32,
+        file: u32,
         data: &[u8],
         is_chunk: bool,
+        buffer: &mut Vec<u8>,
     ) -> Result<()> {
         let key = Sha256::digest(data).into();
-        let mut dictionary = round.scan.dictionary.lock().unwrap();
-        let next = u32::try_from(dictionary.units.len()).ok().filter(|&next| next < u32::MAX);
-        let next = next.ok_or(Error::Invalid("too many units for one segment"))?;
+        let next = u64::from(worker) << 32 | u64::from(self.found.columns);
+        let mut dictionary = self.scan.dictionary.lock().unwrap();
+        if u32::try_from(dictionary.units.len() + 1).is_err() {
+            return Err(Error::Invalid("too many units for one segment"));
+        }
         let (unit, is_new) = match dictionary.units.entry(key) {
             Entry::Occupied(entry) => (*entry.get(), false),
             Entry::Vacant(entry) => (*entry.insert(next), true),
@@ -590,121 +603,79 @@ impl Worker {
             dictionary.chunk_bytes += data.len() as u64;
         }
         drop(dictionary);
-        round.found.members.push(u64::from(unit) << 32 | u64::from(input));
+        self.found.members.push((unit, file));
         if is_new {
-            let column = round.scatter.column(unit);
-            self.places.clear();
-            wide_places(round.scan.kernels, data, data.len(), &mut self.masks, &mut self.places);
-            round.scatter.add(&self.places, column);
-            if data.len() > 3 {
-                round.repeats.clear(data.len());
-                let starts = data.len() - 3;
-                round.repeats.filter(data, starts, |places| round.scatter.add(places, column));
-            }
-            round.tail(data, unit);
+            // What is around it differs from file to file, so there is nothing.
+            buffer.clear();
+            buffer.extend([0; BEFORE]);
+            buffer.extend(data);
+            buffer.extend([0; BEHIND]);
+            self.repeats.next(data.len());
+            self.found.columns += 1;
+            self.scan(buffer, BEFORE..BEFORE + data.len(), Part::All, unit as u32);
         }
         Ok(())
     }
 }
 
-impl Open {
-    fn new(scan: &Scan, input: u32) -> io::Result<Self> {
-        let (_, path, form) = &scan.inputs[input as usize];
-        let source = Source::open(path, *form).map_err(|error| {
-            scan.failed.store(true, Ordering::Relaxed);
-            named(path, *form)(error)
-        })?;
-        let (hasher, kind) = (Sha256::new(), Kind::Unknown);
-        Ok(Self { input, source, hasher, size: 0, kind, held: 0, before: 0 })
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::tests::entries;
+    use crate::output::in_parallel;
+    use std::collections::BTreeSet;
 
-/// One worker's part of a round.
-struct Round<'a> {
-    scan: &'a Scan<'a>,
-    scatter: Scatter<'a>,
-    repeats: Repeats<'a>,
-    /// The memory of a tile that was opened in vain.
-    spare: Option<*mut [u64; TILE_WORDS]>,
-    found: Found,
-}
-
-impl<'a> Round<'a> {
-    fn new(scan: &'a Scan<'a>) -> Self {
-        // SAFETY: a piece is large enough and aligned to its own size, and
-        // any bytes make numbers.
-        let desk = unsafe { &mut *scan.arena.take().cast::<Desk>() };
-        desk.fill.fill(0);
-        let scatter = Scatter {
-            arena: &scan.arena,
-            lines: &mut desk.lines,
-            fill: &mut desk.fill,
-            pages: &mut desk.pages,
-            piece: std::ptr::null_mut(),
-            left: 0,
-            runs: (0..PARTITIONS).map(|_| Vec::new()).collect(),
-            longest: 0,
-            ranges: vec![Box::new([0; RANGE_COLUMNS])],
-            columns: 0,
-        };
-        let mut repeats = Repeats { slots: &mut desk.recent, bits: 0 };
-        // For the rest of a file that another round began.
-        repeats.clear(usize::MAX);
-        Self { scan, scatter, repeats, spare: None, found: Found::default() }
-    }
-
-    fn tail(&mut self, data: &[u8], column: u32) {
-        if let Some(&[a, b, c]) = data.last_chunk() {
-            let row = row_of(place_of([a, b, c, 0]));
-            self.found.tails.push(u64::from(row) << 32 | u64::from(column));
+    /// Two workers, round after round in the same memory. Miri can tell if
+    /// they ever share some of it.
+    #[test]
+    fn rounds_find_the_entries_of_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut files, mut inputs) = (Vec::new(), Vec::new());
+        for (nth, len) in [0, 1, 7, 300, 900, 7500].into_iter().enumerate() {
+            // Many entries of the same row, so that a partition fills pages.
+            let some = (0..len).map(|at| [at as u8, b'b', b'a', b'c', (at >> 8) as u8]);
+            let data = &some.collect::<Vec<_>>().concat()[..len];
+            let path = dir.path().join(nth.to_string());
+            std::fs::write(&path, data).unwrap();
+            inputs.push((nth as u64, path, crate::Form::Raw));
+            files.push([&[0; BEFORE], data, &[0; BEHIND]].concat());
         }
-    }
-
-    fn open_tile(&mut self, file: u32) -> &mut [u64; TILE_WORDS] {
-        let bits = self.spare.take().unwrap_or_else(|| self.scan.arena.take().cast());
-        self.found.tiles.push(Tile { file, bits });
-        // SAFETY: a piece is as large as a tile and aligned to its own size,
-        // and nothing else has it.
-        let bits = unsafe { &mut *bits };
-        bits.fill(0);
-        bits
-    }
-
-    /// Takes back the last tile.
-    fn drop_tile(&mut self) {
-        self.spare = self.found.tiles.pop().map(|tile| tile.bits);
-    }
-}
-
-/// Appends the places of the wide values that start in the first `starts`
-/// bytes, without most repeats.
-fn wide_places(
-    kernels: Kernels,
-    data: &[u8],
-    starts: usize,
-    masks: &mut Vec<u64>,
-    out: &mut Vec<u32>,
-) {
-    masks.clear();
-    (kernels.wide_masks)(data, masks);
-    let mut recent = [0; 64];
-    for (nth, &mask) in masks.iter().enumerate() {
-        // Two, four and six bytes further on the same must hold.
-        let next = masks.get(nth + 1).copied().unwrap_or(0);
-        let ahead = |by: u32| mask >> by | next << (64 - by);
-        let mut found = mask & ahead(2) & ahead(4) & ahead(6);
-        while found != 0 {
-            let at = 64 * nth + found.trailing_zeros() as usize;
-            found &= found - 1;
-            if at < starts {
-                let value = wide_value(data[at..at + 8].try_into().unwrap());
-                let place = place_of(value.expect("the masks say so"));
-                let slot = &mut recent[(place >> 26) as usize];
-                if *slot != place {
-                    *slot = place;
-                    out.push(place);
+        let mut scan = Scan {
+            inputs: &inputs,
+            order: (0..files.len() as u32).collect(),
+            next: AtomicUsize::new(0),
+            arena: Arena::new(6 * PIECE).unwrap(),
+            limit: 3 * PIECE,
+            longest: usize::MAX,
+            full: AtomicBool::new(false),
+            chunking: None,
+            dictionary: Mutex::default(),
+            kernels: *Kernels::available().last().unwrap(),
+            failed: AtomicBool::new(false),
+        };
+        let mut workers = [Worker::new(0, None), Worker::new(1, None)];
+        let mut rest: BTreeSet<_> = (0..files.len()).collect();
+        // Each round reads one at least.
+        for _ in 0..files.len() {
+            let round = in_parallel(workers.iter_mut(), |worker| worker.round(&scan)).unwrap();
+            for found in &round {
+                let mut entries_of = vec![BTreeSet::new(); found.files.len()];
+                for (partition, runs) in found.runs.iter().enumerate() {
+                    for_each_entry(runs, |column, word, _| {
+                        entries_of[column as usize].insert((word & !15, partition as u16));
+                    });
+                }
+                for (&(input, size), found) in found.files.iter().zip(entries_of) {
+                    let data = &files[input as usize];
+                    let end = data.len() - BEHIND;
+                    assert_eq!(size, Some((end - BEFORE) as u64));
+                    assert!(found == entries(data, BEFORE..end, Part::All), "file {input}");
+                    assert!(rest.remove(&(input as usize)));
                 }
             }
+            scan.arena.reset();
+            *scan.full.get_mut() = false;
         }
+        assert!(rest.is_empty());
     }
 }
