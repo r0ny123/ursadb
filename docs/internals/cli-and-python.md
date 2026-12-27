@@ -1,9 +1,9 @@
 # CLI and Python binding
 
-The command line tool and the Python binding are two front ends over the same engine. The command builds, compacts, copies, checks and queries segments; the Python binding only opens, verifies and queries them. This page lists every command with its flags and defaults, then the Python API and the errors each front end reports.
+The command line tool and the Python binding are two front ends over the same engine. The command builds, compacts, copies, checks and queries segments; the Python binding only opens, verifies and queries them. This page says what the two share, how a call runs and which errors each reports.
 
 !!! info "In short"
-    - Nine subcommands cover build, compact, fast copy, info, verify, dump postings, select, dump rules and bench.
+    - Eight subcommands: build, compact, fast copy, info, verify, select, dump rules and bench.
     - Python exposes `open`, `select`, `select_ids`, `select_count` and a `Segment` with `verify` and `verify_checksums`, on Python 3.10 or newer.
     - The binding releases the GIL while it queries, verifies, and opens paths passed to a select call; `open()` itself holds it. Engine errors become `OSError` or `ValueError`; a wrong argument type is a `TypeError`.
 
@@ -30,19 +30,17 @@ The two front ends are the surface of [Architecture](../concepts/architecture.md
 
 Every subcommand follows the same conventions: success exits 0, an error prints `ursadb: MESSAGE` to standard error and exits 1, options may appear anywhere after the subcommand, and an argument of `-` for a JSON input means standard input.
 
-| Command | Flags and defaults | Output |
-| --- | --- | --- |
-| `build SEGMENT MANIFEST` | `--partitions A..B[/STEP]` all, `--workers N` one per core at most 8, `--run-mib N` 128, `--fan-in N` 256 minimum 2, `--scratch DIR` segment directory, `--chunk-bytes N` off (1020 to 536,870,911, window 256), `--reference` off | `files`, `segment bytes`, `written bytes`, `peak scratch bytes`; chunked builds also `units` and `input bytes` |
-| `compact SEGMENT INPUT...` | `--workers N` one per core at most 8, `--scratch DIR` segment directory | `files`, `segment bytes` |
-| `fast-copy SEGMENT FAST_DIR` | none | `fast copy` path and size |
-| `info SEGMENT` | `--fast-dir DIR` | version, capabilities, partitions, files, units, bytes, fast copy status, g4/w4/g3 sizes, section table |
-| `verify SEGMENT` | `--fast-dir DIR` | nothing on success |
-| `dump-postings SEGMENT g4|w4|g3 [GRAM_HEX]` | `--fast-dir DIR` | gram key, tab, ids separated by spaces |
-| `select [--deadline-ms MS] IR_JSON SEGMENT...` | `--deadline-ms` none, `--fast-dir DIR` | `complete` true or false, then sorted candidate ids, one per line |
-| `dump-rules [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--deadline-ms` none per rule, `--fast-dir DIR` | JSON Lines of `{"ids": [...], "rule": ANY}` |
-| `bench [--warmup N] [--iters N] [--deadline-ms MS] RULES_JSONL SEGMENT...` | `--warmup N` 1, `--iters N` 10, `--deadline-ms` none, `--fast-dir DIR` | one line with `rules`, `iters`, `samples`, p50, p95, p99, max in ms and `incomplete` |
+| Command | What it calls |
+| --- | --- |
+| `build` | the [builder](builder-and-indexer.md) |
+| `compact` | the [merge](compaction-and-generations.md) |
+| `fast-copy` | [writes the tables](fast-copy-and-io.md) of a segment to another directory |
+| `info`, `verify` | the reader; `verify` reads everything |
+| `select`, `dump-rules`, `bench` | the [query engine](query-engine.md), for one query, for a file of them, and for timing them |
 
-`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The Python module is also named `ursadb` and needs Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment and checks its header; it holds the GIL. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` decodes the whole file and `Segment.verify_checksums` checks CRC32C only. A file that cannot be opened or read raises `OSError`. A damaged or unknown segment and a bad query raise `ValueError`. An argument of the wrong type, such as a segment list item that is neither a `Segment` nor a path, raises `TypeError`.
+Flags, defaults and output are in the [CLI reference](../reference/cli.md).
+
+`ursadb --help` prints usage and `ursadb --version` prints tool and format versions. The Python module is also named `ursadb` and needs Python 3.10 or newer. `open(path, fast_dir=...)` maps a segment and checks its header; it holds the GIL. `select`, `select_ids` and `select_count` take IR and an optional deadline; `select_ids` returns packed little-endian u64 bytes, and `select_count` requires unique catalog ids across segments. `Segment.verify` reads and follows the whole file; `Segment.verify_checksums` checks the checksums only. `Segment.digest` is the SHA-256 that stands for all bytes of the segment: it is read from the header, so a caller can name a segment by its content without reading it through. `Segment.chunking` tells how a chunked segment was cut. A file that cannot be opened or read raises `OSError`. A damaged or unknown segment and a bad query raise `ValueError`. An argument of the wrong type, such as a segment list item that is neither a `Segment` nor a path, raises `TypeError`.
 
 ```mermaid
 sequenceDiagram
@@ -54,8 +52,8 @@ sequenceDiagram
     B->>S: Map and check header
     P->>B: select_ids([segment], ir, deadline_ms=...)
     B->>E: Plan and run with GIL released
-    E->>S: Read directory and postings
-    S-->>E: Candidate ids
+    E->>S: Read counts and rows
+    S-->>E: Files per value
     E-->>B: ids and complete flag
     B-->>P: packed ids and complete flag
 ```
@@ -68,7 +66,7 @@ sequenceDiagram
 
 ## Configuration
 
-Flags and defaults are in the command table above; the normative list is [CLI reference](../reference/cli.md) and hard limits are in [Limits](../reference/limits.md). The IR accepted by `select`, `dump-rules` and `bench` is in [Query IR reference](../reference/query.md).
+Flags and defaults are in the [CLI reference](../reference/cli.md), hard limits in [Limits](../reference/limits.md). The IR accepted by `select`, `dump-rules` and `bench` is in [Query IR reference](../reference/query.md).
 
 ## Design decisions and trade-offs
 
@@ -76,7 +74,7 @@ CLI output is tab-separated text except `dump-rules`, which is JSON Lines, so co
 
 ## Edge cases and failure modes
 
-- Broken pipe: a reader that stops early, such as `head`, ends the command quietly with status 0.
+- Broken pipe: a reader that stops early, such as `head`, ends `select` and `dump-rules` quietly with status 0.
 - Deadline incomplete: `select` prints `complete false` and ids may be missing matches; `dump-rules` stops with `ursadb: rule ... exceeded deadline`.
 - Bad IR: an unknown node or value is refused with `invalid query: unsupported IR node ...`, truncated to 200 characters, and maps to `ValueError` in Python.
 - Wrong arguments: usage text is printed to standard error with status 1. Any argument that starts with `--` is read as an option, so a path cannot.

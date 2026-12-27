@@ -14,7 +14,7 @@ This page shows how a search moves through ursadb, from the manifest that descri
 ## The path through the system
 
 1. The caller supplies a manifest: one catalog id per file plus a path, optionally a zstd source.
-2. `ursadb build` reads the files, extracts grams and sizes, and writes one segment.
+2. `ursadb build` reads each file once, lists every four neighbouring bytes it holds, and writes one segment.
 3. Segments are published as immutable files. Adding files means writing another segment, not editing one.
 4. The caller sends query IR to `select`, which reads the segments and returns candidate catalog ids.
 5. The caller runs a YARA-X scan on those files. The scan, not the index, decides which ones really match.
@@ -24,7 +24,7 @@ This page shows how a search moves through ursadb, from the manifest that descri
 | Piece | Role |
 | --- | --- |
 | Core library | Builds segments from a manifest and answers queries over a set of segments. Both front ends use it. |
-| CLI | The `ursadb` binary: `build`, `compact`, `fast-copy`, `info`, `verify`, `dump-postings`, `select`, `dump-rules` and `bench`. |
+| CLI | The `ursadb` binary: `build`, `compact`, `fast-copy`, `info`, `verify`, `select`, `dump-rules` and `bench`. |
 | Python binding | A maturin module named `ursadb` for Python 3.10 and newer. It opens segments and queries them in-process, and queries run with the GIL released. `select_ids` returns packed little-endian u64 bytes. |
 | mquery | Not part of ursadb. It translates YARA rules into query IR, calls `select_ids` through the Python binding, and runs the YARA-X scan on the returned files itself. |
 

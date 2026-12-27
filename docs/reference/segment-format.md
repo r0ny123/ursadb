@@ -1,117 +1,119 @@
 # Segment file format
 
-This page specifies the on-disk format of a segment, version 1, as `ursadb-core` writes and reads it. A picture of the layout is in [Segment format](../internals/segment-format.md).
+This page specifies the on-disk format of a segment, version 3, as `ursadb-core` writes and reads it.
 
-A segment is one immutable file that maps grams to the files that contain them. File ids are dense, `0` to `file count - 1`, and local to the segment. All integers are little-endian. The extension `.seg` is a convention; ursadb does not check it.
+A segment is one immutable file that lists every four neighbouring bytes of its files with all files they occur in. It lists other files only for bytes that start or end with zeros and for packed files, as explained below. File ids are dense, `0` to `file count - 1`, and local to the segment. All integers are little-endian. The extension `.seg` is a convention; ursadb does not check it.
+
+## Rows
+
+Four neighbouring bytes `w x y z` are listed in the **row** of three of them. The lower of the two in the middle is the **centre**, or `x` if they are equal; 1 counts as the lowest byte, 255 as the last but one and 0 as the highest. The row is the centre with the byte at either side of it, `w x y` or `x y z`, and an entry of the row has the fourth byte and the file id.
+
+In a row `a c b` with the centre `c`, entries have the byte **before** these three if `c` is lower than `a`, and the byte **after** them if `c` is not higher than `b`. This is the same for all entries of a row: a third of the rows needs both bytes, a third one of them, and a third none. Those are always empty.
+
+Each byte of a file is the centre of one entry at most, as if two zeros stood in front of the file and behind it. Bytes that start or end with zeros are therefore also listed where a file, or a unit, starts or ends with the rest of them.
+
+- **Row number.** The three bytes, read as a little-endian number and multiplied by `0x9e3779b9`, modulo 2^24, are `p`. The row's number is `(p mod 2^16) x 2^8 + p / 2^16`, rounded down. Rows with the same first two bytes differ in the low 8 bits only.
+- **Packed files.** A file is packed if its first 2 MiB hold at least 1 MiB and about half as many distinct three bytes as bytes or more. It has entries only in the **common** rows: those whose three bytes are all from `0x20` to `0x7e`, and those whose first or last byte is 0. Each stretch of up to 8 MiB of it, and the 256 bytes behind that, are a **tile**: a bit per row number, set if the row's three bytes occur there. A chunked segment treats no file as packed.
+
+In a chunked segment, rows hold units in place of files.
+
+| Literal | What is read |
+| --- | --- |
+| Four bytes | Their row, for the entries with the fourth byte |
+| More | The same for every four bytes in it. If two of those have the same centre, both bytes have to be in one entry |
+| Three bytes `x y z` | All entries of their row or, if that is always empty, those with `x` before in the 256 rows that start with `y z` |
 
 ## Header
+
+One page of 4,096 bytes, zero where nothing is listed.
 
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 8 | Magic `URS2SEG\0` |
-| 8 | 2 | Major version, u16: `1` |
-| 10 | 2 | Section count, u16 |
+| 8 | 2 | Version, u16: `3` |
+| 10 | 2 | Section count, u16: 10 |
 | 12 | 4 | Capability bits, u32 |
 | 16 | 8 | File count, u64 (at most 2^32 - 1) |
 | 24 | 8 | Length of the whole file in bytes, u64 |
-| 32 | 24 per section | Section table, ascending by id. Each entry: id u32, CRC32C u32, offset u64, length u64. |
-| after the table | 4 | Reserved, u32, must be 0 |
-| after that | 4 | CRC32C of the header up to here, u32 |
+| 32 | 24 per section | Section table, ascending by id. Each entry: id u32, 0 u32, offset u64, length u64 |
+| 272 | 4 | Columns: what the ids in rows are below, files or units |
+| 276 | 4 | Tile count |
+| 280 | 4 | Row bits: 24, or 18 in a small segment |
+| 284 | 16 | 8 MiB, 256, `0x9e3779b9` and 0, u32 each |
+| 304 | 8 | Entries in all rows, u64 |
+| 312 | 32 | Fingerprint of what the segment was made from |
+| 344 | 32 | Digest: SHA-256 of this page with the digest zeroed, then of the last section |
 
-The header is `32 + 24 x sections + 8` bytes: 232 bytes for the 8 sections of a plain segment.
+The fingerprint lets a repeated command recognise its own result. It covers paths, sizes, times, devices and inode numbers, so the same files in another place give a segment with other bytes and the same answers.
 
-The file ends with the magic again, as a trailer.
+| Capability bit | Meaning |
+| --- | --- |
+| 1, 2, 4, 8 | Always set |
+| 32 | Chunked segment |
+| 128 | Some files are packed |
 
-## Capability bits
-
-| Bit | Name | Meaning |
-| --- | --- | --- |
-| 1 | `CAP_G4` | g4 postings and directory present |
-| 2 | `CAP_W4` | w4 postings and directory present |
-| 4 | `CAP_G3` | g3 postings and directory present |
-| 8 | `CAP_SIZE` | Size column present |
-| 16 | `CAP_SLICE` | Partial segment: holds only a slice of gram space |
-| 32 | `CAP_UNITS` | Chunked segment: g4 and w4 lists hold unit ids |
-| 64 | `CAP_UNIT_GROUPS` | Original file and unit ranges in a compacted chunked segment |
-| 128 | `CAP_PACKED` | Some files are packed, and only some of their g4 grams list them |
-
-The low 16 bits are required: a reader refuses a segment with a bit there that it does not know (`unknown capability bits`), because skipping an index it cannot read could return fewer files than it should. The high 16 bits are optional: they mark additions that do not change what the known sections mean, and a reader ignores the ones it does not know. A reader also ignores sections with ids it does not know. So version 1 can grow new sections without a new major version. Any other major version is refused (`unsupported segment version`).
+A reader refuses any other version, bit, constant or section table.
 
 ## Sections
 
-| Id | Section | Present when | Length |
-| --- | --- | --- | --- |
-| 0 | g4 postings | `CAP_G4` | varies |
-| 1 | g4 directory | `CAP_G4` | varies |
-| 2 | w4 postings | `CAP_W4` | varies |
-| 3 | w4 directory | `CAP_W4` | varies |
-| 4 | g3 postings | `CAP_G3` | varies |
-| 5 | g3 directory | `CAP_G3` | varies |
-| 6 | sizes | `CAP_SIZE` | 8 x file count |
-| 7 | file ids | always | 40 x file count |
-| 8 | slice | `CAP_SLICE` | 6 |
-| 9 | units | `CAP_UNITS` | varies |
+| Id | Section | Contents |
+| --- | --- | --- |
+| 0 | rows | The entries of all rows |
+| 1 | directory | Per 64 rows, 76 bytes that tell how many entries each has and where they are |
+| 2 | long rows | Per row of 128 entries and more, 16 bytes |
+| 3 | tiles | Per row number of 24 bits, one bit per tile, in whole bytes; from 4,096 bytes on a multiple of 512 |
+| 4 | tile files | The file of each tile, u32 |
+| 5 | sizes | Per file, its length, u64 |
+| 6 | catalog ids | Per file, u64 |
+| 7 | units | Chunked segments only |
+| 8 | page checksums | CRC32C of every page before this section, u32; that of the header page is 0, since the digest covers it |
+| 9 | checksums of checksums | CRC32C of every page of section 8, u32 |
 
-A section exists if and only if its capability bit is set. Sections follow the header back to back, in any order, and fill the file up to the trailer with no gaps or overlaps. The writer puts them in the order postings (g4, w4, g3), directories (g4, w4, g3), file ids, sizes, slice, units.
+Tiles come first in the file, then the rows, in any order. The sections from the directory on are what a [fast copy](cli.md#ursadb-fast-copy) holds, behind the same header page.
 
-Each section has a CRC32C over its bytes in the section table. Opening a segment checks the header CRC, the magic, the version, the capabilities, the file length, the trailer and the tiling. `ursadb verify` checks every section CRC and decodes everything.
+A page is checked when it is first read, against a checksum that is itself covered by the digest. Damage is therefore an error and never a file that is not found.
 
-### File ids and sizes
+### Entries
 
-- File ids: per file, the catalog id (u64) and the SHA-256 of its content (32 bytes), in file id order. For a `:zstd` input, the hash is of the decompressed bytes.
-- Sizes: per file, its length in bytes, u64.
+An entry is the byte before, the byte after, whichever of them its row needs, and then the file id in 2 bytes for up to 65,536 columns, 3 for up to 2^24, and 4 above. The same entry may be in a row more than once, unless the row is sorted.
 
-### Slice
+A segment of up to about 16,777,216 entries has 2^18 rows; the header says which. Each stands for 64 rows, those whose numbers have the same upper 18 bits. Its entries start with two bytes in any case, the second one 0 if the row needs only one, and then have a byte with the lower 6 bits of the row's number.
 
-Three u16: start, end and step of the partitions held. Only the canonical form is accepted: `end` is one past the last partition taken, and a slice of every partition is refused.
+### Directory
+
+| Bytes | Field, per 64 rows |
+| --- | --- |
+| 8 | File offset of the first of their short rows, u64. The others follow in the order of their numbers |
+| 4 | Number of long rows before these 64, u32 |
+| 64 | A byte per row: the number of its entries, or for a long row 128 and more |
+
+For a long row with `n` entries, the byte is `128 + 4 x (e - 7) + m`, at most 255, where `2^e` is the highest power of two in `n` and `m` the two bits of `n` below that one. A query takes this as about how many there are.
+
+### Long rows
+
+A merge that drops repeats can leave a long row with fewer than 128 entries; it stays a long one. A record is a number of 128 bits. From the lowest on, 47 bits are the file offset of the row, one is set if the row is sorted, 40 are its length in bytes and 40 the number of its entries.
+
+A build sorts rows of 2,048 entries or more, a merge all long ones, and neither does in a segment with 2^18 rows. The entries of a **sorted** row are numbers: the byte before, below it the byte after, whichever the row needs, and below those the file id in as many bits as the largest one has. They ascend, and no two are the same.
+
+The numbers are coded 64 at a time, and those left at the end as a shorter block. `s` is the smallest that a block can start with: 0 for the first one, and for the others one more than the last number of the block before. Of the number `v` at place `i`, counted from 0, the block has `d = v - s - i`.
+
+| Bytes | Contents of a block of `N` numbers |
+| --- | --- |
+| 1 | `b`, at most 48 |
+| `N / 4`, rounded up | A bitmap, lowest bit first. For each number, bit `d / 2^b + i` is set, with the quotient rounded down |
+| `N x b / 8`, rounded up | The low `b` bits of each `d`, lowest bit first |
+
+Behind the blocks there is a **head** for every 512 numbers but the first: `s` of the block that starts there and the offset of that block in the row, 6 bytes each. A look-up searches the heads and then reads the blocks from one of them on.
 
 ### Units
 
-The header, 40 bytes: window, shortest, average and longest chunk length (u32 each); unit count, bytes of all files and bytes of the distinct chunks (u64 each). Then `unit count + 1` u64 values: where each unit's files start, and where the last one's end, as indexes into the u32 file ids that follow. Each unit's file ids are ascending. See [Index chunks for proximity queries](../guides/chunked-segments.md#how-it-works).
-
-Compaction adds the byte counts of the inputs. With `CAP_UNIT_GROUPS`, the file ids are followed by pairs of u32 values giving one past the last file and one past the last unit of each original range. The total file and unit counts give the last range's ends. The file ends increase strictly. Unit ends can repeat for ranges with files that have no units. Each unit's files belong to its range.
-
-## Posting lists
-
-A posting list holds the ascending ids that contain one gram: file ids, or unit ids for g4 and w4 in a chunked segment. It starts with a varint (LEB128) tag `2 x count + codec`, then the ids in whichever coding is smaller (codec 0 on ties):
-
-- codec 0: the first id, then each gap to the previous id, as varints;
-- codec 1: Elias-Fano over the universe `0..N`, where `N` is the file count (or unit count): `count` low parts of `floor(log2(N / count))` bits packed LSB first, then a unary high-bit vector, both rounded up to whole bytes.
-
-Lists of one kind are stored in ascending gram order. Every list has at least one id; a gram that occurs in no file has no list.
-
-## Gram keys and partitions
-
-A g4 or w4 key is a u32 and a g3 key a 24-bit number, built as [Query IR](query.md#gram-kinds) defines. `ursadb dump-postings` prints keys as 8 hex digits, so the g3 key of `ELF` prints as `00454c46`. Each kind's keys are split into 4096 partitions by their top 12 bits, in key order; a partial segment holds only some of them. The w4 key 0 is not a gram: its list holds the [packed files](query.md#gram-kinds).
-
-## Directories
-
-A directory finds a gram's list in three steps, splitting the 32-bit key into 10 + 10 + 12 bits (a g3 key is a 24-bit number in the same space):
-
-1. The last 8 bytes of the section hold the offset of the root node.
-2. The root node maps the top 10 bits to a mid node, which maps the next 10 bits to a block. A node is a 1024-bit bitmap (16 u64 words) followed by one u64 offset per set bit, in bit order.
-3. A block covers 4096 consecutive grams and lists the ones present by their low 12 bits, with the offset of each one's posting list.
-
-Block layout:
-
-| Size | Field |
-| --- | --- |
-| 8 | Posting base offset, u64 |
-| 2 | Gram count, u16 |
-| 1 | Gram coding, u8: 1 = 4096-bit bitmap, 0 = Elias-Fano over `0..4096`, whichever is smaller |
-| 1 | Offset low-part width, u8 |
-| 2 | Offset high-vector byte count, u16 |
-| varies | The grams' low 12 bits in that coding |
-| varies | The posting offsets, Elias-Fano coded relative to the base |
-
-Node and block offsets are relative to the directory section; posting offsets are relative to the postings section. Blocks and nodes are written as soon as they are complete, so a writer holds one of each plus the root.
+The header, 40 bytes: window, shortest, average and longest chunk length (u32 each); unit count, bytes of all files and bytes of the distinct chunks (u64 each). Then `unit count + 1` u64 values: where each unit's files start, and where the last one's end, as indexes into the u32 file ids that follow. A unit has each file id once, in no promised order. See [Index chunks for proximity queries](../guides/chunked-segments.md#how-it-works).
 
 ## Compatibility
 
-There is one format version, 1. The fixture `crates/ursadb-core/tests/fixtures/v1.seg` pins version 1 byte for byte: the tests build the same input again and compare. A change to the format fails them and needs a new major version. ursadb cannot read the index files of ursadb 1.x.
+ursadb reads version 3 only. Segments of versions 1 and 2 and the index files of ursadb 1.x have to be built again from the files. The test `the_same_files_make_the_same_bytes` pins the format: a change to it needs a new version.
 
 ## Related
 
-- [Segment format internals](../internals/segment-format.md)
 - [Verify a segment](../guides/verify-a-segment.md)
 - [Limits](limits.md)

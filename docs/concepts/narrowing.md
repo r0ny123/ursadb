@@ -7,19 +7,19 @@ This page explains how a query over a segment turns into a list of candidate fil
 
 ## Why candidates are a superset
 
-A YARA scan reads every byte of every file it is given, so its cost grows with the whole collection. Many rules contain literals that a file must hold to match. A segment records, for each 4-byte sequence (a g4 gram), the list of files that contain it: its posting list. It does the same for 3-byte sequences (g3) and 4-character UTF-16LE strings (w4). To find files that may contain a literal, the query looks up the posting list of each gram and intersects them.
+A YARA scan reads every byte of every file it is given, so its cost grows with the whole collection. Many rules contain literals that a file must hold to match. A segment records, for each four-byte value, the files that contain it. About half of the entries even hold five bytes, which are three characters in UTF-16LE text. To find files that may contain a literal, the query looks up every four-byte window of it and keeps the files that have them all.
 
-A file that contains `Copyright` contains each of its 4-byte windows, so it appears in all six lists and in the intersection. The reverse does not hold: a file can hold all six windows in different places without the whole word. In [Your first index](../get-started/first-index.md), `Copyright` gave 333 candidates for 330 real matches. The scan that follows removes the extra three. That is the contract: a candidate list may contain extra files, but it never misses a true match.
+A file that contains `Copyright` contains each of its six four-byte windows, so it is in all six lists and is kept. The reverse does not hold: a file can hold all six windows in different places without the whole word. In [Your first index](../get-started/first-index.md), `Copyright` gave 390 candidates for 387 real matches. The scan that follows removes the extra three. That is the contract: a candidate list may contain extra files, but it never misses a true match.
 
 ```mermaid
 flowchart LR
     Q["query IR"] --> N{"can the index narrow?"}
-    N -->|yes| G["read gram postings and sizes"]
+    N -->|yes| G["look values and sizes up"]
     G --> I["combine: intersect, union, min-of"]
     I --> D{"deadline hit?"}
     D -->|no| C["candidate catalog ids"]
     D -->|yes| F["complete false, discard the result"]
-    N -->|no gram or size| A["widen to all files"]
+    N -->|nothing to look up| A["widen to all files"]
     A --> D
     C --> Y["YARA scan outside ursadb"]
 ```
@@ -34,29 +34,32 @@ A query is a tree of nodes (see [Query IR](../reference/query.md)). Each node re
 
 - `and` intersects its children, `or` unions them, and `min K of` keeps files found in at least K children.
 - Size conditions compare an exact per-file size, so they are exact.
-- A plain segment knows that a gram occurs somewhere in a file, not where it occurs.
+- A plain segment knows that a value occurs somewhere in a file, not where it occurs.
 
-A gram that occurs in no file has no posting list. A literal that needs such a gram has no candidates, which is correct because no file can contain it.
+A value that occurs in no file has no entries. A literal that needs such a value has no candidates, which is correct because no file can contain it.
+
+Compressed and encrypted files hold nearly every value, so listing them says little. For such a packed file the segment keeps the entries of text and of values with a zero, which random bytes seldom have, and a bit for each three-byte value that occurs in each 8 MiB of it. The file is a candidate if those allow it, which happens somewhat more often than with other files, and never too seldom.
 
 ## Filesize and size nodes
 
-Every file has a u64 size stored in the segment. `filesize_lt` and `filesize_le` test one limit; `size` takes a list of `[LO, HI]` ranges. These conditions read the size column directly, so they narrow exactly and never need a gram. See [Query IR](../reference/query.md) for the node syntax and [Query engine](../internals/query-engine.md) for how nodes are evaluated.
+Every file has a u64 size stored in the segment. `filesize_lt` and `filesize_le` test one limit; `size` takes a list of `[LO, HI]` ranges. These conditions read the size column directly, so they narrow exactly. See [Query IR](../reference/query.md) for the node syntax and [Query engine](../internals/query-engine.md) for how nodes are evaluated.
 
 <a id="proximity"></a>
 
 ## Near queries and chunked segments
 
-A plain segment cannot tell whether two literals are close together. A chunked segment records which chunk of a few kilobytes each gram appears in. A `near` node takes a `span` and a child that must be a `lit`, `and` or `or` of literals; it keeps files where those strings occur within the span. Because the chunk index is coarser than a byte offset, `near` can still admit extra files, which the scan removes. See [Chunked segments](../guides/chunked-segments.md) and [Query IR](../reference/query.md).
+A plain segment cannot tell whether two literals are close together. A chunked segment records in which chunk of a few kilobytes each value appears. A `near` node takes a `span` and a child that must be a `lit`, `and` or `or` of literals; it keeps files where those strings occur within the span. Because the chunk index is coarser than a byte offset, `near` can still admit extra files, which the scan removes. See [Chunked segments](../guides/chunked-segments.md) and [Query IR](../reference/query.md).
 
 ## When the index cannot help
 
 Whenever the index lacks the information to rule a file out, it keeps the file:
 
-- A literal of 0 to 2 bytes has no gram, so the query widens to all files in the segment set.
-- If a segment has no lists of a gram kind or no size column, conditions that need them are skipped and the result widens.
-- A partial segment does not know grams outside its partitions; a query that needs one fails instead of guessing.
+- A literal of 0 to 2 bytes is shorter than anything the index lists, so it matches every file.
+- A `near` on a plain segment, or with a span of more than 256 bytes, keeps every file that has its strings anywhere.
 
 Widening keeps the superset property. It costs more scanning, not missed matches.
+
+If the segment itself is damaged, the query fails instead: each page is checked when it is first read, so damage cannot make a file go missing.
 
 ## Deadlines and incomplete results
 

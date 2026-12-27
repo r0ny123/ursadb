@@ -40,7 +40,7 @@ Each node yields a set of candidate files, and its parent combines them. This qu
 
 ```mermaid
 flowchart TB
-    and["and: intersect"] --> lit1["lit GNU coreutils:<br/>intersect the lists of its grams"]
+    and["and: intersect"] --> lit1["lit GNU coreutils:<br/>files with all its four-byte windows"]
     and --> or["or: union"]
     and --> size["filesize_lt 1000000:<br/>size column"]
     or --> lit2["lit zstd"]
@@ -51,33 +51,27 @@ flowchart TB
 
 `min K of` keeps the files found in at least `K` of its children.
 
-## Gram kinds
-
-Every segment that `ursadb build` writes indexes three kinds of grams and the size of each file. A file is in a gram's posting list if and only if the gram occurs in it at least once; a file shorter than a gram has none of that kind. Empty files are indexed too, with a size and no grams.
-
-| Kind | What is indexed | Key |
-| --- | --- | --- |
-| `g4` | Every 4 consecutive bytes, at every offset. | The 4 bytes as a big-endian u32. |
-| `w4` | Every 8-byte window, at every offset (odd ones too), that is 4 UTF-16LE characters of printable ASCII: bytes 1, 3, 5 and 7 are zero, bytes 0, 2, 4 and 6 are in `0x20..=0x7e`. | The 4 characters as a big-endian u32. |
-| `g3` | Every 3 consecutive bytes, at every offset. | The 3 bytes as a big-endian 24-bit number. |
-
-A packed or encrypted file is the exception. Nearly every 4 bytes of it are new, so its g4 lists would take more space than the file itself. Such a file is listed under one g4 gram in eight only, those whose key times `0x9e3779b9`, as a u32, is below 2^29. A file is packed if it is at least 1 MiB long and its first 4 MiB hold at least half as many distinct 4-byte windows as bytes. Its id is also in the w4 list of key 0, which no wide string has. Partial and chunked segments, and segments without all three kinds, list every file under all its grams.
-
-w4 exists because a 4-byte window of a UTF-16LE string such as `k\0e\0r\0n\0` holds only two characters, which many unrelated wide strings share; a w4 key holds four.
+<a id="gram-kinds"></a>
 
 ## How literals are looked up
 
-| Literal length | Grams required |
-| --- | --- |
-| 0 to 2 bytes | none: matches every file |
-| 3 bytes | its g3 gram |
-| 4 bytes or more | every g4 gram (each 4-byte window) and every w4 gram (each 8-byte window of the shape above) |
+A segment lists for every file which three-byte values it has and which bytes stand next to them, and the size of each file. [Segment file format](segment-format.md#rows) defines how.
 
-A file is a candidate only if it is in the posting list of every required gram. g3 grams are indexed for every file but used only for 3-byte literals, which have no g4 gram, and for packed files: from those, a longer literal requires its w4 grams, all its g3 grams and the g4 grams that packed files are listed under. That is less exact, so a packed file is a candidate somewhat more often than other files, and never missed. `filesize_lt`, `filesize_le` and `size` read the size column. If a segment lacks a gram kind or the size column, the condition that needs it is skipped, which only widens the result.
+| Literal length | What a file needs |
+| --- | --- |
+| 0 to 2 bytes | nothing: matches every file |
+| 3 bytes | these three bytes anywhere |
+| 4 bytes or more | each four-byte window of the literal, and two of them as five bytes in a row where both have the same [centre](segment-format.md#rows) |
+
+Those five bytes matter most in wide strings: four bytes of a UTF-16LE string such as `k\0e\0r\0n\0` hold only two characters, which many unrelated wide strings share, but five hold three.
+
+A packed or encrypted file has a new value at nearly every byte, so it is only listed in the rows of three characters from space to `~` and in those with a zero first or last. What it needs instead of the others is that each three-byte window of the literal occurs in the same 8 MiB of the file. That is less exact, so a packed file is a candidate somewhat more often than other files, and never missed.
+
+`filesize_lt`, `filesize_le` and `size` read the sizes.
 
 ## How `near` is evaluated
 
-On a [chunked segment](../guides/chunked-segments.md), if `span` and the longest literal in the node are both at most the segment's window (256 bytes), the node is evaluated on units, and the result is the files of the units that satisfy it. 3-byte literals inside it are asked of whole files.
+On a [chunked segment](../guides/chunked-segments.md), if `span` and the longest literal in the node are both at most the segment's window (256 bytes), the node is evaluated on units, and the result is the files of the units that satisfy it.
 
 Otherwise, and on every segment that is not chunked, `{"near": NODE, "span": N}` matches what `NODE` matches.
 

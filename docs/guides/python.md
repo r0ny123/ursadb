@@ -33,8 +33,8 @@ print(len(ids), complete, ids[:5])
 ```
 
 ```text
-708
-105 True [4, 19, 28, 29, 30]
+777
+105 True [4, 46, 55, 56, 57]
 ```
 
 Open each segment once and reuse the object. Opening is cheap, but passing a path instead opens the segment again on every call. Paths are allowed: `ursadb.select(["bin.seg"], query)` works too.
@@ -55,7 +55,7 @@ print(touched)
 ```
 
 ```text
-217088
+122880
 ```
 
 ### Get packed ids
@@ -87,7 +87,7 @@ The module exports four functions and one class. The query string is described i
 
 ### `ursadb.open(path, fast_dir=None)`
 
-Opens one segment file and returns a `Segment`. Opening maps the file and checks its header, section table and trailer; it does not read the sections. With `fast_dir`, everything but the posting lists is read from the segment's [fast copy](../reference/cli.md#ursadb-fast-copy) there, if it has a current one.
+Opens one segment file and returns a `Segment`. Opening maps the file and checks its header; everything else is checked when it is first read. With `fast_dir`, everything but the rows and tiles is read from the segment's [fast copy](../reference/cli.md#ursadb-fast-copy) there, if it has a current one.
 
 ### `class ursadb.Segment(path, fast_dir=None)`
 
@@ -96,10 +96,12 @@ An open, immutable segment. `Segment(path, fast_dir)` and the static method `Seg
 | Member | Type | Meaning |
 | --- | --- | --- |
 | `file_count` | `int` | Number of files in the segment. |
-| `capabilities` | `int` | Capability bits from the header; see [Segment file format](../reference/segment-format.md#capability-bits). `15` is g4, w4, g3 and sizes. |
+| `capabilities` | `int` | Capability bits from the header; see [Segment file format](../reference/segment-format.md#header). `15`, plus `32` if it is chunked and `128` if some files are packed. |
+| `digest` | `bytes` | SHA-256 that stands for the whole content of the segment. |
+| `chunking` | tuple or `None` | Window and shortest, average and longest chunk length of a chunked segment. |
 | `byte_len` | `int` | Size of the segment file in bytes. |
 | `verify()` | `None` | Full check, as [`ursadb verify`](verify-a-segment.md) does. Raises on the first problem. Releases the GIL. |
-| `verify_checksums()` | `None` | Recomputes every section CRC32C. Catches bit rot and truncation, but does not check posting-list encoding, gram order or directories. Not a substitute for `verify()`. Releases the GIL. |
+| `verify_checksums()` | `None` | Checks the header and every page against their checksums. Catches bit rot and truncation, but not what a faulty writer wrote. Not a substitute for `verify()`. Releases the GIL. |
 
 ### `ursadb.select(segments, ir, deadline_ms=None, *, with_bytes=False)`
 
@@ -114,7 +116,7 @@ Returns `(ids, complete)`, or `(ids, complete, bytes_touched)` with `with_bytes=
 
 - `ids`: a sorted list of distinct catalog ids;
 - `complete`: `False` if the deadline ran out first; `ids` may then be missing matches;
-- `bytes_touched`: the bytes of the distinct segment file pages the query read: directory nodes and blocks, posting lists, sizes and file ids. That is what it reads from disk with a cold page cache, not counting read-ahead.
+- `bytes_touched`: the bytes of the distinct segment file pages the query read: directory, rows, tiles, sizes and catalog ids. That is what it reads from disk with a cold page cache, not counting read-ahead.
 
 ### `ursadb.select_ids(segments, ir, deadline_ms=None, *, with_bytes=False)`
 

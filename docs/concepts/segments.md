@@ -1,67 +1,66 @@
 # Segments and builds
 
-This page explains what a segment is, how it is laid out so that a query reads little of it, and how a build produces one with bounded memory. The exact byte layout is in [Segment file format](../reference/segment-format.md).
+This page explains what a segment is, how it is laid out so that a query reads little of it, and how a build makes one in limited memory. The exact byte layout is in [Segment file format](../reference/segment-format.md).
+
+!!! info "In short"
+    - A segment is one file that never changes. New files go into a new segment.
+    - It lists every four neighbouring bytes with the files that hold them. Of packed files it lists text and values with a zero, and keeps a bit map for the rest.
+    - A build reads each file once and works in the memory you give it.
 
 ## One file, written once
 
 A segment is a single file that never changes after it is published. That gives a few properties for free:
 
 - Readers need no locks. Any number of processes can map the same segment and query it.
-- A segment is either complete or absent. Builds and compactions write elsewhere and publish with a hard link once the file is finished and its checksums are checked.
+- A segment is either complete or absent. Builds and compactions write elsewhere and publish with a hard link once the file is on disk.
 - Adding files means writing another segment. A query takes a list of segments and unions their results; `ursadb compact` merges segments when there are too many.
 
-Inside a segment, files have dense local ids, `0` to `files - 1`. The posting lists hold these small ids, which keeps them compact. A table at the end maps each local id to the caller's catalog id and the SHA-256 of the content.
+Inside a segment, files have dense ids, `0` to `files - 1`. The rows hold these small ids in two bytes each for up to 65,536 files. Tables map each id to the caller's catalog id and the size.
 
 ## Layout
 
-![The sections of a segment from top to bottom: header, posting lists, directories, file ids and sizes, optional slice and units; and a lookup that goes from the directory's root node by the top 10 bits of the gram to a mid node by the next 10 bits and a block by the last 12, which points at the posting list](../img/segment-layout.svg)
+![The sections of a segment from top to bottom: header with a digest, tiles for packed files, rows, directory, tables per file, page checksums; and a lookup that takes three of four bytes as the row, reads the row's count and the offset of its group from the directory, and picks the entries in the row by the fourth byte](../img/segment-layout.svg)
 
-*Notice that a lookup reads three small directory pieces before it touches a posting list.*
+*Notice that a lookup reads one byte to learn how rare a row is, and the row only if it needs to.*
 
-The header holds a section table with the offset, length and CRC32C of every section. Posting lists of each gram kind are stored together, in gram order, followed by a directory per kind.
+A lookup of four bytes takes two small reads:
 
-A lookup reads only a few small pieces:
+1. The lower one of the two bytes in the middle and its neighbours are the row. Its place in the directory tells how many entries it has, in one byte. A query does this for every four bytes of a literal and starts with the shortest row.
+2. Next to that byte is the offset of the row's group of 64. Add the counts before the row, and read the row. Entries with the right fourth byte name the files.
 
-1. The root node of the kind's directory, found through the last 8 bytes of the directory section.
-2. The mid node for the top 10 bits of the key.
-3. The block for the next 10 bits, which lists the grams present among 4096 neighbours and where their lists start.
-4. The posting list itself.
-
-Nodes are bitmaps with one offset per child, and blocks code grams and offsets with Elias-Fano or a bitmap, whichever is smaller. Posting lists use varint gaps or Elias-Fano, whichever is smaller. Segments are memory-mapped with random-access advice, so a query reads the pages it touches and little else.
+Segments are memory-mapped for random access, so a query reads the pages it touches and little else.
 
 ## Checksums and verification
 
-Every section has a CRC32C, and the header has its own. Opening a segment checks the header and that the sections tile the file exactly, which is cheap. `ursadb verify` goes further: it decodes every list and rebuilds every directory, and accepts the segment only if it is byte for byte what a writer would produce. After that, a lookup and a full walk of the lists cannot disagree.
+Every page of 4 KiB has a checksum, and the header has a digest that covers the header and all checksums. Opening a segment checks the header and the digest, which is quick whatever the size. Each other page is checked when it is first read, so damage is an error and never a file that goes missing. `ursadb verify` reads everything and also checks that every id and offset points to where it may.
 
 ## How a build works
 
 ```mermaid
 flowchart LR
-    F["files, in id order"] --> W["workers: read, scan grams, buffer pairs"]
-    W -->|"buffer full: sort, spill"| R["runs on disk"]
-    R -->|"more runs than --fan-in"| M["merge passes"]
-    M --> R
-    R --> FM["final merge: workers encode whole partitions"]
-    FM --> S["segment, written in gram order"]
-    S --> V["checksums checked, hard link published"]
+    F["files, largest first"] --> W["workers: read, deal entries out"]
+    W --> P["4,096 partitions in memory"]
+    P -->|"all files fit"| S["segment"]
+    P -->|"memory is full"| R["piece on scratch"]
+    R -->|"files left"| W
+    R -->|"no files left"| M["merge the pieces"]
+    M --> S
+    S --> V["synced, hard link published"]
 ```
 
-*Notice that only the merge loop repeats; the final merge writes the segment once, in gram order.*
+*Notice that the loop through pieces only runs when `--memory-mib` is less than the files take.*
 
-Workers take files in id order, read them 4 MiB at a time, and buffer (gram, file) pairs. When a buffer reaches `--run-mib`, the worker sorts it and writes it to the scratch directory as a run. Each run covers a contiguous range of file ids, so the list of a gram over several runs is their lists put end to end.
+Workers read each file once, 2 MiB at a time, and hand its entries to 4,096 partitions in memory. An entry's row is known from its bytes alone, so nothing has to be sorted but the longest rows: writers count the entries of each row in a partition, put every entry in its place and write the partition out.
 
-While there are more runs than `--fan-in`, the cheapest group of neighbouring runs is merged into one. In the final merge, each worker merges and encodes whole partitions (the 4096 slices of each kind's key space), and one thread appends them to the segment in gram order. As the final merge passes a partition, it frees the space that partition took in the runs.
-
-The scratch directory holds the runs, a table of file sizes and hashes, a manifest that gains a line whenever a run is complete, and a checkpoint of the final merge. Running the same build again reads them and continues. The manifest starts with a fingerprint of the inputs and options, so a changed input cannot be mixed with work done before.
-
-The parallel builder writes the same bytes as the in-memory reference builder, which the tests check.
+When `--memory-mib` is used up before the last file, what is in memory becomes a piece, a small segment in the scratch directory, and the workers carry on where they were. At the end, the pieces are merged into the segment. A build that is killed finds its finished pieces again when the same command runs, and reads only what is not in them.
 
 ## How compaction works
 
-`ursadb compact` walks the inputs' lists of each kind in gram order, all at once, and concatenates each gram's lists, shifting each input's ids by the file counts of the inputs before it. [Compact segments](../guides/compact-segments.md) says what the result guarantees.
+`ursadb compact` merges whole segments with the code that merges pieces. Partition by partition, it reads the rows of all inputs and puts them together, long ones in order, shifting each input's ids by the number of files in the inputs before it. [Compact segments](../guides/compact-segments.md) says what the result guarantees.
 
 ## Related
 
 - [Segment format internals](../internals/segment-format.md)
+- [Builder and indexer](../internals/builder-and-indexer.md)
 - [Segment file format reference](../reference/segment-format.md)
 - [Compact segments](../guides/compact-segments.md)

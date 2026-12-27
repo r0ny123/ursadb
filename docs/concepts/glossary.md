@@ -1,40 +1,46 @@
 # Glossary
 
-Short definitions of the terms used across the concept and guide pages, written for the first time you meet them.
+Short definitions of the terms used across these pages, written for the first time you meet them.
 
 **Segment.** One file, written once, that indexes a set of files. It never changes after publication, so readers need no locks. [Segment file format](../reference/segment-format.md).
 
-**Gram.** A short byte sequence extracted from every file at build time. g4 is every 4 bytes as a big-endian u32, w4 is every 8-byte window with odd bytes zero and even bytes printable ASCII, and g3 is every 3 bytes as a 24-bit key. [Query IR](../reference/query.md).
+**Value.** Four bytes that follow each other somewhere in a file, at any offset. A segment lists every value of every file. [Query IR](../reference/query.md#gram-kinds).
 
-**Postings.** The posting list of a gram is the sorted list of local file ids that contain it. It uses varint gaps or Elias-Fano, whichever is smaller; a single id is special-cased. [Segment file format](../reference/segment-format.md).
+**Centre.** The lower one of the two bytes in the middle of a value, the first if they are equal. 0 counts as the highest byte.
 
-**Directory.** The three-level lookup inside a segment that maps a gram key to its posting list, with a 10+10+12 bit key split, 128-byte node bitmaps and blocks of 4,096 grams.
+**Row.** Where a value is listed: three of its bytes, the centre and the ones next to it, are the row, and the row holds an entry of the fourth byte and the file id for each file with the value. Two values around the same centre share an entry. [Segment format](../internals/segment-format.md).
 
-**Capability.** A bit that says which sections a segment has: G4=1, W4=2, G3=4, SIZE=8, ALL=15, SLICE=16, UNITS=32, UNIT_GROUPS=64. Known low bits are required; unknown high bits are ignored. [Limits](../reference/limits.md#fixed-engine-constants).
+**Directory.** The section that tells how many entries a row has and where it is. It takes about 20 MB in a large segment and 0.3 MB in a small one.
 
-**Partition.** One of 4,096 slices of a gram kind's key space, taken from the top 12 bits of the key. Builds and merges work a partition at a time.
+**Partition.** One of 4,096 slices of the rows. Builds and merges work on one at a time.
 
-**Catalog id.** The u64 number your manifest assigns to a file. `select` returns these; they are not the dense local ids stored in posting lists. [CLI reference](../reference/cli.md).
+**Packed file.** A file that looks compressed or encrypted. It is only listed in the rows of text and in those with a zero at one end, and it gets tiles for the others.
+
+**Tile.** For 8 MiB of a packed file, one bit for every three-byte value: set if it occurs there.
+
+**Piece.** What a build writes when its memory is full: a segment of its own on scratch, merged with the others at the end. [Builder and indexer](../internals/builder-and-indexer.md).
+
+**Catalog id.** The u64 number your manifest assigns to a file. `select` returns these; they are not the dense file ids stored in rows. [CLI reference](../reference/cli.md).
 
 **Candidate.** A file id returned by `select`: a file that may match. The list is a superset of the true matches, and the scan removes the extras. [How the index narrows a search](narrowing.md).
 
 **Query IR.** The JSON tree passed to `select`, with nodes such as `all`, `lit`, `filesize_lt`, `filesize_le`, `size`, `and`, `or`, `min` of and `near`. [Query IR](../reference/query.md).
 
-**Elias-Fano.** A compact encoding for a sorted list of ids over a known universe. It is used for postings and directory blocks when it is smaller than the alternative.
+**Compaction.** Merging several segments into one so there are fewer to query. Callers see successive sets of immutable segments; there is no generation type or flag in ursadb. [Compact segments](../guides/compact-segments.md).
 
-**Compaction.** Merging several segments into one so there are fewer sets to query. Callers see successive immutable segment sets; there is no generation type or flag in ursadb. [Compact segments](../guides/compact-segments.md).
+**Fast copy.** A `NAME.fast` file with a segment's header and everything but its rows and tiles, for a faster disk. [Fast copy and I/O](../internals/fast-copy-and-io.md).
 
-**Fast copy.** A `<segment>.fast` file holding the segment header and every section except postings, so a query can read directories from a fast directory and fall back to the segment when needed. [Fast copy and I/O](../internals/fast-copy-and-io.md).
+**Chunk, seam and unit.** A chunked segment cuts files into chunks of a few kilobytes. A seam is the bytes around a cut. Both are units, and rows list units instead of files. [Chunked segments](../guides/chunked-segments.md).
 
-**Chunk and near.** A chunked segment records which few-kilobyte chunk a gram appears in. A `near` node with a `span` requires its child strings to occur close together in the same file. [Chunked segments](../guides/chunked-segments.md).
+**Near.** A query node with a `span`: its strings must occur close together in a file. It narrows on chunked segments only.
 
 **Deadline.** A limit on how long a query may run. If it is reached, `select` reports `complete false` and the ids may miss matches, so you discard the result. [How the index narrows a search](narrowing.md).
 
-**mmap advice.** Hints such as MADV_RANDOM on gram sections, MADV_WILLNEED for sequential reads and MADV_DONTNEED to release pages. Hints change which pages are read, never the result. [Fast copy and I/O](../internals/fast-copy-and-io.md).
+**Pack.** A file holding many zstd-compressed samples back to back. A manifest line `ID:zstd@OFFSET+LENGTH<tab>PATH` points at one sample inside it, and the build indexes the decoded bytes. Not to be confused with a packed file. [Build an index](../guides/build-an-index.md).
 
-**Pack.** A file holding many zstd-compressed samples back to back. A manifest line `ID:zstd@OFFSET+LENGTH<tab>PATH` points at one sample inside it, and the build indexes the decoded bytes. [Build an index](../guides/build-an-index.md).
+**Checksum.** A CRC32C for each page of 4 KiB, checked when the page is first read. [Verify a segment](../guides/verify-a-segment.md).
 
-**Checksum.** CRC32C stored per section and in the header. `verify` checks them and then decodes every list and directory, while `verify_checksums` checks only the CRCs. [Verify a segment](../guides/verify-a-segment.md).
+**Digest.** A SHA-256 in the header of a segment that covers all its bytes by way of the checksums. Two segments with the same digest are the same file. `ursadb info` prints it.
 
 ## Related
 

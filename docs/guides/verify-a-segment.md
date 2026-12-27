@@ -1,6 +1,6 @@
 # Verify a segment
 
-Check that a segment is sound with `ursadb verify`. It rebuilds the index from the segment's bytes and compares the result, so it catches damage that a checksum alone would miss.
+Check that a segment is sound with `ursadb verify`.
 
 ## Verify
 
@@ -8,48 +8,42 @@ Check that a segment is sound with `ursadb verify`. It rebuilds the index from t
 ursadb verify bin.seg && echo verified
 ```
 
-`ursadb verify` reads the whole segment. It accepts the segment only if it is, byte for byte, what a writer produces for its contents:
+`ursadb verify` reads the whole segment and accepts it only if:
 
-- the header checksum, magic, version, trailer and file length are right, and the sections tile the file;
-- every section's CRC32C matches the section table;
-- every posting list is in its one valid encoding, its ids ascending and in range;
-- every directory is exactly the one a writer builds for those lists;
-- in a chunked segment, every unit's file list is ascending, in range and stored back to back.
+- the header is one this version writes, and its digest matches;
+- every page matches its checksum;
+- every row, tile and unit points to files that exist, and the rows have as many entries as the header says.
 
 It prints nothing and exits with status 0 when the segment passes. Otherwise it prints the first problem and exits with status 1:
 
 ```text
-ursadb: checksum mismatch in g4 postings
+ursadb: checksum mismatch in page 1234 of bin.seg
 ```
 
 Other messages include:
 
 | Message | Meaning |
 | --- | --- |
-| `not a segment` | The header magic does not match. |
-| `truncated segment` | The file is shorter than its own length field says. |
-| `unsupported segment version N` | The major version is not 1. |
-| `unknown capability bits 0x...` | A required capability bit is not known to this reader. |
-| `checksum mismatch in SECTION` | A section's CRC32C does not match the table. |
-| `corrupt segment: grams not ascending or out of range` | Gram keys are not in ascending order, or a key is too wide for its kind. |
-| `corrupt segment: posting list is not what a writer produces` | The encoding is not the one a writer would choose. |
-| `corrupt segment: directory is not what a writer produces` | The directory does not match the postings. |
+| `not a segment` | The magic does not match. |
+| `truncated segment` | The file is not as long as its header says. |
+| `unsupported segment version N` | The version is not 3. |
+| `checksum mismatch in header` | The header or the last section is damaged. |
+| `corrupt segment: ...` | The checksums hold, but the contents do not fit together. |
 
-The header, section table and layout are checked when the segment is opened, and the section checksums are checked before the deeper decode. [Segment format](../internals/segment-format.md) shows what each section holds. Builds and compactions already check section checksums before they publish. Run `ursadb verify` on segments you copied from elsewhere, or after a disk or filesystem problem. It reads every byte, so it takes time on large segments; [Limits](../reference/limits.md#costs-to-plan-for) has a measured figure.
+Lookups and compactions check every page they read in the same way, so damage makes them fail and never hides a file. Run `ursadb verify` to find it before they do: on a new segment, which a build syncs but does not read back, on segments you copied from elsewhere, or after a disk or filesystem problem. It reads every byte, so it takes time on large segments; [Limits](../reference/limits.md#costs-to-plan-for) has a measured figure.
 
-`ursadb verify` takes `--fast-dir DIR`: section reads then come from a matching fast copy in that directory. The copy must have the same header and the right length, or the reads fall back to the segment.
+With `--fast-dir DIR`, a matching fast copy in that directory is checked as well as the segment.
 
 ## Check media integrity only
 
-`verify_checksums` walks the section table and recomputes every CRC32C. It does not decode posting lists, check gram order or rebuild directories, so it is not a substitute for a full `verify`. Use it for bit rot or truncation when you trust the writer. In Python it is `Segment.verify_checksums()`; see [Use segments from Python](python.md).
+`Segment.verify_checksums()` in [Python](python.md) checks the header and every page but does not follow what they say. Use it for bit rot or truncation when you trust the writer.
 
 ## Look inside
 
-`ursadb info` prints the header, capabilities and section table without reading the lists, and `ursadb dump-postings` prints posting lists. Both take `--fast-dir`; see the [command reference](../reference/cli.md#ursadb-info).
+`ursadb info` prints the header and the section table; see the [command reference](../reference/cli.md#ursadb-info).
 
 ## Related
 
-- [Segment format](../internals/segment-format.md)
 - [Segment file format](../reference/segment-format.md)
 - [Use segments from Python](python.md)
 - [Limits](../reference/limits.md)

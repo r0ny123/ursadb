@@ -1,96 +1,109 @@
 # Builder and indexer
 
-The builder turns a manifest of files into one immutable segment. This page follows that path from input lines to a published file and shows how the writer is reused by compaction.
+`ursadb build` turns a manifest of files into one immutable segment. This page follows a file from the first read to the published segment, and says what happens when memory runs out or the build is killed.
 
 !!! info "In short"
-    - Workers read files 4 MiB at a time, buffer gram and file pairs, and spill sorted runs when the buffer reaches `--run-mib`.
-    - Merge passes use a loser tree; the final merge writes a checkpoint every 64 MiB so an interrupted build carries on.
-    - The segment is written to a temporary path, checked, hard-linked into place and synced.
+    - Every file is read once. Its entries are dealt out to 4,096 partitions in memory, and each partition is counted, placed and written on its own. Only long rows are sorted.
+    - `--memory-mib` is the memory the build works in. When it is full, what is there becomes a piece on disk, and the pieces are merged at the end.
+    - A killed build carries on from its pieces when the same command runs again. The segment appears at its path complete or not at all.
 
 ## What it does and where it sits
 
-The builder is the writer side of the segment format; the query engine is the reader side. It sits below the build guide and above the scratch filesystem; see [Architecture](../concepts/architecture.md).
+The builder writes the [segment format](segment-format.md) that the [query engine](query-engine.md) reads. It is a command of its own; nothing runs between builds.
 
-![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb build, which reads the manifest and writes segments](../img/where-builder.svg)
+![The ursadb overview picture: a manifest goes to ursadb build, which writes segments that ursadb compact can merge and ursadb select reads to return candidate ids for a YARA-X scan. Highlighted: ursadb build, which reads the files and writes segments](../img/where-builder.svg)
 
 *Notice the thick border: that is the part this page covers.*
 
 ## Before and now
 
-![Two panels with the same layout. Before: the C++ daemon read the files of an index command and radix sorted every gram occurrence in memory before writing a dataset into the 1.x database. Now: workers read a manifest's files, spill sorted runs to scratch, and merges write one new segment](../img/build-before-after.svg)
+![Two panels with the same layout. Before: the C++ daemon read the files of an index command and radix sorted every gram occurrence in memory before writing a dataset into the 1.x database. Now: workers read a manifest's files once and deal their entries out to partitions, which are counted, placed and written to one immutable segment](../img/build-before-after.svg)
 
-*Notice that the in-memory sort became runs on disk, so the gram buffers no longer grow with the number of files.*
+*Notice that the big sort is gone: an entry's partition and row are known as soon as its bytes are read.*
 
 | | 1.x daemon | Now |
 | --- | --- | --- |
-| Sorting | a radix sort of every gram occurrence in memory, 60.76% of build CPU | workers spill a sorted run once the buffer reaches `--run-mib`, merged later |
-| Peak memory | 5,276 MiB on 56,355 benign files | gram buffers of about `workers x run-mib x 2`, plus the manifest held in memory |
-| Bytes written | 38.4 GiB for 3.83 GiB of input | 2.79 times the input, 1.94 times the segment, on an 800-file build (estimate) |
+| Turning files into lists | a radix sort of every occurrence, 60.76% of build CPU | a count and two moves per entry |
+| Memory | 5,276 MiB at its peak for 3.83 GiB of files | what `--memory-mib` says |
+| Written | 10 times the input | the segment once; with pieces, about twice |
+| Interrupted | not resumed | resumed from the finished pieces |
 
-The 1.x figures are from the removed daemon; "estimate" marks numbers measured in a cloud container. Before publishing, the builder now checks the header, the layout and every CRC32C instead of decoding the whole segment, which took 0.18 s instead of 8.5 s (estimate). See [Performance](../concepts/performance.md#build).
+The 1.x figures are from a build of 56,355 benign files; see [Performance](../concepts/performance.md#build).
 
 ## How it works
 
-![Workers read the manifest's files in id order and spill sorted runs on scratch; merge passes combine runs while there are more than --fan-in; the final merge writes the segment in gram order and records a checkpoint; the segment is checked and hard-linked into place](../img/build-flow.svg)
+![Workers read the manifest's files once and deal their entries out to 4,096 partitions in memory; writers count and place each partition's entries and write them to the segment; if memory is full first, they write a piece on scratch instead, and the pieces are merged into the segment at the end](../img/build-flow.svg)
 
-*Notice that only the final merge writes the segment; everything before it lives on scratch.*
+*Notice that the dashed path is only taken when the files do not fit in the memory given.*
 
-The build steps:
-
-1. Each manifest line is `CATALOG_ID<TAB>PATH`, `CATALOG_ID:zstd<TAB>PATH` or `CATALOG_ID:zstd@OFFSET+LENGTH<TAB>PATH`. Stored samples must be checksummed zstd frames, indexed as the bytes they hold.
-2. Workers take files in id order and read 4 MiB scan chunks, buffering (gram, file) pairs for each gram kind. A full buffer is sorted and spilled as a run at `--run-mib` bytes (128 MiB by default).
-3. A run is a sequence of frames of up to 128 KiB, compressed with zstd's fast level -8, each with a 16 byte header of partition key, raw length, compressed length and CRC32C. An END frame and a trailer with one offset per partition close the run.
-4. While runs outnumber the fan-in (256 by default, minimum 2), merge passes combine them with a direct entry loser tree over one frame per run. g3 partitions take a bitmap path when 8 to 256 runs are active for that partition.
-5. The final merge seeks each run to its partition offsets and encodes the whole partition in gram order, with at most 16 partitions per worker under a byte budget. Checkpoints every 64 MiB are CRC-protected and carry writer state and run offsets, so a killed merge resumes from the last checkpoint. A fingerprint of the inputs and options makes sure it is the same build.
-6. The writer writes the header last, calls `sync_all`, checks header, layout and CRCs, hard links the temporary file to the final path and syncs the parent directory.
+1. **Check the inputs.** The build looks up the size, times, device and inode number of every file and hashes them with the paths, catalog ids and chunk lengths. That fingerprint names the build: it goes into every piece and into the segment.
+2. **Read.** Each worker takes the next largest file and reads it 2 MiB at a time. A file that changes its length or cannot be read fails the build. Of a file of 1 MiB and more, the first block is scanned for one row in 64 at first: how many different ones there are tells whether the file is packed.
+3. **Find entries, drop repeats.** For 64 bytes at a time, a kernel compares each with its neighbours, which says whether it is the centre of an entry and which bytes belong in that. A small table remembers entries seen a moment ago in this file. It misses some repeats, and those stay in the rows: they cost space, not correctness.
+4. **Deal out.** What is left goes to the partition given by the top 12 bits of its row. Each partition has one open cache line per worker; a full line is written to memory past the caches. An entry is 4 bytes: 12 bits of row, the two bytes, and in 4 bits how many files later this one is than that of the partition's entry before. If those are too few, a word in front of the entry has the file's number.
+5. **Count and place.** When the round is over, writers take partitions one by one: count the entries of each of its 4,096 rows, add the counts up to where each row starts, and move every entry there, right into the block that gets written. Rows of 2,048 entries and more are then sorted.
+6. **Write.** Rows leave in blocks of 8 MiB past the page cache, with a checksum per page. Tiles of packed files are turned from a bit list per tile into a row per three-byte value and written alongside. The tables and the header come last.
+7. **Publish.** The file is synced, hard-linked to its final path, and the directory is synced.
 
 ```mermaid
-flowchart TB
-    A[Manifest lines] --> B[Workers: 4 MiB chunks]
-    B --> C{Run buffer full?}
-    C -->|yes| D[Spill 128 KiB zstd run]
-    D --> E{Runs over fan-in?}
-    E -->|yes| F[Loser tree merge pass]
-    F --> D
-    E -->|no| G[Final merge by partition]
-    G --> H[Checkpoint every 64 MiB]
-    H --> I[Write header, check CRCs, hard link, sync dir]
+stateDiagram-v2
+    [*] --> Reading
+    Reading --> Writing: all files read, no pieces
+    Reading --> Piece: memory is full
+    Piece --> Reading: files left
+    Piece --> Merging: all files read
+    Merging --> Published
+    Writing --> Published
+    Published --> [*]
+    Reading --> Reading: killed, run again
+    Merging --> Merging: killed, run again
 ```
 
-*Notice that the loop repeats until few enough runs remain, and the checkpoint lets a killed build continue.*
+*Notice that a kill never loses a finished piece: the next run starts reading after it, or goes straight to the merge.*
+
+**Pieces.** A piece is a segment like any other, with the places of its files in the manifest as catalog ids. When memory runs out in the middle of a file, the piece has the first part of it and the next piece the rest; the merge gives both the same file id. A piece names the digest of the one before it, so a missing or foreign piece is noticed.
+
+**Chunked builds.** With `--chunk-bytes`, workers cut files into chunks and seams as they read and keep a table of SHA-256 to unit id. Only a chunk that is not in the table is dealt out, with its unit id in place of a file id.
 
 ## Why it is faster
 
-The one-shot build of 800 files (1.31 GB) ran at 6.3 MB per CPU second; later changes raised that to 11.7 to 14.7 MB per CPU second. Two of those changes were measured as paired runs with byte-identical output: 1.276 times faster (95% CI 1.266 to 1.367) on 1,102 Malpedia files, and 1.178 times (95% CI 1.095 to 1.219) on 405 MB. All measured in a cloud container (estimate); see [Performance](../concepts/performance.md#build).
+Three things decide the speed: each file is read once, an entry moves twice in memory, and it is written once. A build of 2,000 malware files (2.32 GB, warm page cache, 4 workers) takes 3.3 s until the segment is synced, or 190 MB per CPU second. For 40,000 small files (0.58 GB) it takes 0.89 s. On 1.x, 56,355 other files ran at 6.0 MiB/s. Measured in a cloud container (estimate); see [Performance](../concepts/performance.md#build).
+
+Small choices with a large share in that:
+
+- Cache lines and streaming writes, because 4,096 places to append to are more than the caches and address tables of a processor hold.
+- Huge pages for the memory of a round, for the same reason.
+- Kernels for AVX-512, AVX2 and plain code, chosen when the build starts. All find the same entries, which a test checks; now and then one writes a repeat that another drops.
+- Twice as many writers as workers, because half of them wait for the disk.
 
 ## Configuration
 
-| Flag | Default | When to change |
+| Flag | Default | When to change it |
 | --- | --- | --- |
-| `--partitions A..B[/STEP]` | all | Measure only some of the 4,096 partitions; the segment is partial. |
-| `--workers N` | one per core, at most 8 | Raise or lower scan and merge parallelism. |
-| `--run-mib N` | 128 | Trade peak memory, about twice this on skewed input, against run count. |
-| `--fan-in N` | 256, minimum 2 | Change merge width; a resumed build must reuse its original value. |
-| `--scratch DIR` | directory of the segment | Move scratch space; it must be on the segment filesystem. |
-| `--chunk-bytes N` | off; `N` from 1020 to 536,870,911 is the average chunk length; window 256 | Build chunked segments for proximity queries. |
-| `--reference` | off | Use the single-threaded in-memory builder for small inputs; it does not resume. |
+| `--workers N` | one per core, at most 8 | Fewer to leave cores to other work. `1` gives the same bytes every time on the same processor. |
+| `--memory-mib N` | 4096 | As much as the machine can spare. The 2,000 files above take 2,189 MiB in one go; with 1,024 MiB they need 3 pieces and 6.1 s. |
+| `--scratch DIR` | next to the segment | Another directory on the same filesystem. |
+| `--chunk-bytes N` | off | For [`near` queries](../guides/chunked-segments.md). |
 
-Full flag text is in [CLI reference](../reference/cli.md) and hard limits are in [Limits](../reference/limits.md).
+See the [CLI reference](../reference/cli.md#ursadb-build).
 
 ## Design decisions and trade-offs
 
-Scratch must share the filesystem with the segment because publication uses a hard link. The gram buffers take about `workers x run-mib x 2` plus a 4 MiB read buffer per worker, so they grow with concurrency, not with the number of files. `--run-mib` is a spill threshold checked after each 4 MiB read (after each chunk in a chunked build), not a hard cap, and the manifest is also held in memory. A fan-in change breaks resume, and the reference builder trades resume and parallelism for a simple single threaded path. Chunked builds index each distinct content-defined chunk once. On `/usr/bin` that made the segment 1.9 times larger, in exchange for `near` queries within a 256-byte window (see [Limits](../reference/limits.md#costs-to-plan-for)). When the planning step finds a chunk it has seen before, it compares the two byte for byte. For stored samples it keeps the first copy of each repeated chunk in memory, up to `--run-mib` bytes in total, so the earlier sample is not decoded again; past that budget the sample is decoded again for each comparison. The segment is the same either way.
+- **A piece is a whole segment.** That makes it larger than a raw spill file, since it has its own tables. But the merge of a build and [`ursadb compact`](compaction-and-generations.md) are then one piece of code, and a piece can be checked and resumed like a segment.
+- **Bytes differ between runs.** With more than one worker, the ids that files have inside the segment depend on who read which. Answers do not. Numbering the files anew at the end would cost time on every build.
+- **The segment is not read back.** It is synced before it is published, and every page carries a checksum that was computed from memory, but the build does not read the file again to compare. A disk that returned something else is noticed at the first read of the page. To know right away, run [`ursadb verify`](../guides/verify-a-segment.md).
+- **An unreadable file stops the build.** Leaving it out would make an index that misses it.
 
 ## Edge cases and failure modes
 
-- Interrupted build: rerunning the same command resumes from the last CRC-protected checkpoint.
-- Scratch on the wrong filesystem: publication by hard link cannot work, so the build fails; put scratch beside the segment.
-- Segment path already taken: `ursadb build` fails, unless the file there is the finished result of this same build, which a rerun accepts.
-- Malformed manifest: a line without a tab, including a blank line, gives `ursadb: manifest line without a tab`; a full disk leaves scratch files, never a published segment.
+- **Not enough memory asked for:** the build works in what it needs at least, about 45 MiB per worker and 64 MiB.
+- **Many pieces:** the merge works on them a partition at a time, in about 100 MiB per worker, and each worker has one of them open at a time.
+- **Killed:** run the same command again. Files that were being written are discarded, finished pieces are kept.
+- **Failed:** the error names the file, for example `ursadb: /srv/samples/x: No such file or directory (os error 2)`. If files are gone, it has a line for each of them. The scratch directory stays only if a finished piece is in it.
+- **An input changed between two attempts:** its size, times or inode number no longer match the pieces, and the build stops with `PATH/N.piece: belongs to another build: ...`. The same goes for a file that only got another owner or name, because that changes one of its times, and for pieces that another version of ursadb left. Delete the directory in that message and build again.
 
 ## Related
 
-- [CLI reference](../reference/cli.md)
+- [Build and update an index](../guides/build-an-index.md)
+- [Compaction and generations](compaction-and-generations.md)
 - [Limits](../reference/limits.md)
-- [Build an index guide](../guides/build-an-index.md)
-- [Performance](../concepts/performance.md)
+- [Performance](../concepts/performance.md#build)

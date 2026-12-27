@@ -3,64 +3,92 @@
 This page collects the measurements behind ursadb's design: what was measured, on which data and machine, and how. Use it to judge how far a number carries.
 
 !!! info "In short"
-    - The index takes 1.19 bytes per corpus byte at 3,900 files and an estimated 0.82 to 0.86 at a million files; 1.x took about 1.42.
-    - A cold rule lookup on a 6.4 GB segment takes 14.4 ms at p50 after marking the gram sections for random access, down from 33.8 ms.
-    - A fast copy on a faster disk moves 73 to 79% of a cold rule's disk requests off the slow disk.
+    - Indexing 2.32 GB of malware takes 3.3 s on 4 virtual CPUs, until the segment is on disk (estimate).
+    - The index takes 0.56 to 0.76 bytes per input byte on three sets of files. On the same malware files it is a quarter smaller than a 1.x index, on the same small files two thirds.
+    - 6,460 rules over 42,000 files missed none of 338,387 files that satisfy a rule's query.
 
 ## How we measure
 
-- **Cloud container:** 4 shared vCPU Xeon at 2.30 GHz, about 15 GiB RAM, a virtio SSD-like disk. Numbers from it are marked "measured in a cloud container (estimate)", because the CPU is shared.
-- **Before** means ursadb 1.5.3: the C++ daemon, its ZMQ command language and the 1.x database, measured on a quiet box.
-- Most comparisons within the current design are paired and interleaved runs on a pinned CPU, so a change in machine load does not decide the result. Cold runs drop the page cache first. Where a change should keep results, output was compared byte for byte.
-- When two measurements of the same thing disagree, the later one wins.
+- **Cloud container:** 4 shared virtual CPUs of a 2.1 GHz Xeon with AVX-512, about 16 GB of memory, a virtual disk. Numbers from it are marked "measured in a cloud container (estimate)", because the CPU and the disk are shared.
+- **Files:** 2,000 malware files (2.32 GB), 40,000 small malware files (0.58 GB), and the 777 files of `/usr/bin` on the same machine (778 MB).
+- **Rules:** 6,460 translated YARA rules, 1,687 of them the Malpedia signator rules.
+- **Builds** read files that are in the page cache and are timed until the segment is synced and published. Numbers are the median of five runs or more, with 4 workers, on an otherwise quiet machine. Its speed changes by a third within a day, so all of them are from the same hour.
+- **Cold** means that the segment was dropped from the page cache before the run or, where it says so, before every rule.
+- **Before** means ursadb 1.5.3: the C++ daemon, its ZMQ command language and the 1.x database, measured on other files unless a line says that both had the same ones. Pairs on different files show scale, not an exact ratio.
+
+## Nothing is missed
+
+A separate program searched every file for the literals of every rule and worked out which rules' queries each file really satisfies: 338,387 pairs of a rule and a file. All of them were among the candidates, for a build of each set in one go, for the 2,000 files built in pieces with 1 GiB of memory, for a build that was killed 15 times, and for merges of 3 to 400 segments. On the 40,000 small files, 309,996 of 313,215 candidate pairs were real. Nor was any of 297,575 pairs missed on all 26,652 files (17.2 GB) of Malpedia.
 
 ## Index size
 
-![Three horizontal bars of index bytes per corpus byte: 1.42 for 1.x in grey, 1.19 measured at 3,900 files and 0.86 estimated at a million files in violet](../img/perf-size.svg)
+![Horizontal bars of index bytes per input byte, 1.x in grey and now in violet: 1.06 and 0.79 on the same 2,000 malware files, 1.89 and 0.65 on the same 40,000 small files of a Linux install](../img/perf-size.svg)
 
-*Notice that the current index gets smaller per byte as the corpus grows, because the directories stop growing once most grams are present.*
+*Notice that the gap is widest on small files, where the fixed tables of 1.x weigh most.*
 
-- **1.x:** about 1.42 bytes per corpus byte over four held-out indexes. The 128 MiB offset table per index type alone was 49% of a 7.26 GiB database.
-- **Now:** 1.19 bytes per corpus byte for a full index of 3,900 files (9.30 GB for 7.81 GB), measured in a cloud container (estimate). At a million SOREL files (1.898 TB) the estimate is 0.82 to 0.86, calibrated from slices of the gram space rather than a full build.
+Both versions indexed the same files on the same machine, through mquery: 2,000 malware files (2.16 GiB) take 2.28 GiB in a fully merged 1.x index and 1.71 GiB now, and 40,000 files of at most 1 MiB from a Linux install (0.54 GiB) take 1.02 GiB and 0.35 GiB. With 50 signator rules, 339 of the malware files were left to scan before and 76 are now.
+
+Size depends on what is indexed. The 2,000 malware files hold many that are packed, which cost most. Built with `ursadb` alone, in one segment:
+
+| Files | Input | Segment | Bytes per input byte |
+| --- | --- | --- | --- |
+| 2,000 malware files | 2.32 GB | 1.77 GB | 0.76 |
+| the same, merged | | 1.51 GB | 0.65 |
+| 40,000 small malware files | 0.58 GB | 0.37 GB | 0.65 |
+| the same, merged | | 0.34 GB | 0.58 |
+| `/usr/bin`, 777 files | 778 MB | 439 MB | 0.56 |
+
+- **1.x elsewhere:** about 1.42 bytes per input byte over four other indexes. The 128 MiB offset table per index type alone was 49% of a 7.26 GiB database.
+- **Merged:** a build keeps rows of up to 2,047 entries as they are, because sorting them would take longer than writing them. A merge sorts and codes them from 128 entries on.
+- **Packed files:** in the first set, tiles are 436 MB of the segment, for 203 stretches of up to 8 MiB.
 
 ## Build
 
-- **1.x:** 56,355 benign files (3.83 GiB) with four index types took 653.9 s, 6.00 MiB/s, and wrote 38.4 GiB, 10 times the input. Radix sorting took 60.76% of the CPU.
-- **Now:** a one-shot build of 800 files (1.31 GB) ran at 6.3 MB per CPU second, 87 s on 4 vCPU, with 1,030 MiB peak memory. It wrote 1.94 times its output size and 2.79 times its input. Later changes raised the rate to 11.7 to 14.7 MB per CPU second. Measured in a cloud container (estimate).
-- **Compaction:** one thread writes about 52 MB/s of segment and verifies at about 72 MB/s, measured in a cloud container (estimate). Merging one 1M-file segment with seven id-shifted copies (8M files) took 79 s and 505 MiB.
+| Work | Time | CPU time | Peak memory |
+| --- | --- | --- | --- |
+| 2,000 files, in one go | 3.3 s | 12.2 s | 2,189 MiB |
+| the same with `--memory-mib 1024`, 3 pieces | 6.1 s | 18.9 s | 942 MiB |
+| 40,000 small files | 0.89 s | 3.3 s | 690 MiB |
+| 1, 10 or 100 small files | 0.015, 0.019 or 0.028 s | 0.03, 0.04 or 0.07 s | |
+| Merge of 10 segments with those, 645 MB | 0.65 s | 2.3 s | 291 MiB |
+| Merge of 100 segments with those, 675 MB | 0.82 s | 3.0 s | 327 MiB |
+| `ursadb verify` of the 1.77 GB segment, one thread | 3.0 s | 3.0 s | |
 
-The 1.x and current build rates are in different units on different corpora; together they suggest about two times less CPU per byte, not an exact ratio.
+Measured in a cloud container (estimate).
 
-## Cold lookups
+- **Same files, side by side:** with four workers, mquery has 2,000 malware files registered, indexed and ready to search after 4.8 s, and 40,000 small files after 4.0 s. 1.x took 56 and 35 s to index them, and 130 and 102 s until its datasets were merged into one. Mean of two runs on the same 4 virtual CPUs. The merged times include a 2 s pause after each round of merges.
+- **1.x:** 56,355 benign files (3.83 GiB) with four index types took 653.9 s, or 6.0 MiB/s, and wrote 38.4 GiB, 10 times the input. Radix sorting took 60.76% of the CPU.
+- **Now:** 190 MB per CPU second on the 2,000 files. The segment is written once, and a build from pieces writes them once as well: 1.9 GB before the final 1.5 GB.
+- **Without AVX-512**, with that kernel switched off on the same machine, both sets took about 1.2 to 1.3 times as long. Merges and queries do not use it.
 
-![Two pairs of horizontal bars for one cold rule lookup on a 6.4 GB segment, grey with the default read-ahead and violet with random-access advice: p50 33.8 and 14.4 ms, p95 79.2 and 36.1 ms](../img/perf-cold-lookup.svg)
+## Queries
 
-*Notice that both the median and the tail halve; the lookup reads 1.36 MiB per rule instead of 25.4 MiB.*
+| Segment | All 6,460 rules, in memory | Per rule, p50 and p95 | First pass from disk |
+| --- | --- | --- | --- |
+| 2,000 files, 1.77 GB | 0.51 s | 0.03 and 0.28 ms | 5.2 s |
+| 40,000 files, 0.37 GB | 0.23 s | 0.03 and 0.12 ms | 1.5 s |
 
-- **Random-access advice:** marking the gram directories and postings `MADV_RANDOM`, while file ids and sizes stay sequential, cut a cold signator rule on a 6.4 GB segment from 33.8 to 14.4 ms at p50 and from 79.2 to 36.1 ms at p95. Under a 1,124 MiB memory limit, a cold pass of 23,429 rules fell from 41.6 s to 18.5 s and read 0.82 GiB instead of 16.3 GiB. Measured in a cloud container (estimate).
-- **The cost:** when the whole segment fits in memory, the same cold pass got slower, 11.4 s to 18.0 s, because the old read-ahead loaded pages that later rules reused. Warm lookups did not change (p50 0.033 ms).
-- **Batched reads:** resolving directory entries first and then prefetching posting pages in batches made a cold signator lookup over three Malpedia segments 2.33 times faster (95% CI 2.18 to 2.39). Warm lookups and index size did not change. Measured in a cloud container (estimate).
-- **1.x, for scale:** 200 queries over 7 datasets took 5.2 ms at p50 cold and 2.4 ms warm.
+One thread, measured in a cloud container (estimate).
 
-## Warm queries
-
-![Three pairs of horizontal bars for the warm time of a whole rule set, grey without and violet with the short-candidate probe: signator 9.21 and 6.77 s, signature-base 25.7 and 22.0 s, Elastic 5.48 and 4.49 s](../img/perf-query-latency.svg)
-
-*Notice that the gain is largest on signator, whose rules have the fewest candidates.*
-
-- **Short-candidate probe:** when one side of an `and` has few candidates, looking them up in a long Elias-Fano list instead of decoding it cut the warm time of the Malpedia signator rules from 9.21 to 6.77 s (26.5%), with p95 per rule from 0.50 to 0.35 ms. Cold times did not change, and output was byte-identical. Measured in a cloud container (estimate).
-- **In a whole hunt** the index lookup is about 1 to 5% of the time an mquery user waits; the queue and polling took 51% and admission 27% in the same runs.
-- **1.x, for scale:** on the same 1,687 signator rules over one Malpedia dataset, a warm `select into iterator` took 2.62 ms at p50 and 6.06 ms at p95 per rule. Over 7 datasets and 5,214 queries, p95 was 31.39 ms. With 10,000 live iterators, a `pop` of 50 files took 69 ms instead of 0.53 ms.
+- **Many segments** cost more than one, because every rule asks each of them: all rules took 2.2 s on the 2,000 files in 12 segments and 6.3 s in 31. That is what [compaction](../guides/compact-segments.md) is for.
+- **The first question after a start** reads only what it needs: 0.8 MB for a rule on the 1.77 GB segment, 7 MB if the files are in 12 segments and 19 MB if in 32 (medians of 14 rules).
+- **In a whole hunt** the index lookup was about 1 to 5% of the time an mquery user waited, measured with an earlier version; the scan of the candidates and the queue are the rest.
+- **1.x, for scale:** on the 1,687 signator rules over one Malpedia dataset, a warm `select into iterator` took 2.62 ms at p50 and 6.06 ms at p95 per rule. Over 7 datasets and 5,214 queries, p95 was 31.39 ms. With 10,000 live iterators, a `pop` of 50 files took 69 ms instead of 0.53 ms.
 
 ## Fast copy
 
-![Three pairs of horizontal bars for slow-disk requests per cold rule, grey without and violet with a fast copy: signator 150.5 and 40.5, signature-base 129.8 and 26.7, Elastic 66.0 and 16.5](../img/perf-fast-copy.svg)
+![Two pairs of horizontal bars for the time of one cold rule on a 1.77 GB segment, grey without and violet with a fast copy: p50 2.5 and 1.4 ms, p95 14.3 and 8.1 ms](../img/perf-fast-copy.svg)
 
-*Notice that what is left on the slow disk is mostly the posting lists themselves.*
+*Notice that two fifths of the time go away: the rest are the rows, which the copy does not hold.*
 
-- **Requests moved:** with a fast copy on another device, 73% of a cold signator rule's slow-disk requests moved to the fast one; 79% for signature-base and 75% for Elastic. Counted with block-layer tracing on two loop devices.
-- **Time:** with the copy on memory-backed storage, a cold `dump-rules` per rule fell from 13.6 to 8.0 ms for signator, 11.7 to 7.0 ms for signature-base and 12.2 to 9.6 ms for Elastic, measured in a cloud container (estimate). With both on the same physical disk there was no gain. A hard-disk model puts the gain at 2.65 to 3.59 times per segment (estimate).
-- **Size:** 414 MB for a 600-file segment over 605.7 MB of files (0.68 GB per GB), falling to about 0.15 GB per GB for all 16,550 Malpedia files in one segment, because the directories stop growing once most grams are present.
+For 400 of the rules, the segment was dropped from the page cache before each one and opened anew; the copy stayed in memory, which stands for a much faster disk. Median of four rounds, measured in a cloud container (estimate).
+
+| Segment | Copy | Read from the segment's disk per rule, without and with | p50 | p95 |
+| --- | --- | --- | --- | --- |
+| 2,000 files, 1.77 GB | 30.0 MB, 1.7% | 800 and 230 KiB | 2.5 and 1.4 ms | 14.3 and 8.1 ms |
+| 40,000 files, 0.37 GB | 22.2 MB, 5.9% | 441 and 40 KiB | 1.1 and 0.6 ms | 3.4 and 1.8 ms |
+
+What the copy saves are scattered pages of the directory, one or two for each four bytes of a literal. On this disk a page takes about 0.1 ms, and many are read at a time. On a hard disk each would be a seek; that was not measured.
 
 ## Python binding
 
@@ -69,6 +97,6 @@ At 300,000 candidates, `select_ids` returning packed ids instead of a list of Py
 ## Related
 
 - [What changed from 1.x](what-changed.md)
-- [Query engine](../internals/query-engine.md)
+- [Builder and indexer](../internals/builder-and-indexer.md)
 - [Fast copy and I/O](../internals/fast-copy-and-io.md)
-- [Build an index](../guides/build-an-index.md)
+- [Limits](../reference/limits.md#costs-to-plan-for)
