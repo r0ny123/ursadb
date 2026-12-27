@@ -1,3 +1,22 @@
+# Version 2.0.0
+
+The C++ daemon, `ursacli`, the ZMQ protocol and the `db.ursa` database format
+are gone. In their place is `ursadb`, a Rust command-line tool that builds
+immutable index segments and queries them, with a Python binding of the same
+name for mquery.
+
+On the same 2,000 malware files the index is a quarter smaller than a merged
+1.x index, and mquery has it ready to search after 5 seconds instead of 130.
+
+Breaking change: `ursadb` cannot read 1.x databases. Build new segments
+from the original files. See the [documentation](docs/index.md).
+
+The entries below describe the 1.x C++ daemon.
+
+# Version 1.5.3 (2026-01-26)
+
+Maintenance release. Bumps the base image to a supported Linux distribution.
+
 # Version 1.5.2 (2024-10-17)
 
 Almost exclusively performance improvements. Query speed is reduced by over 50% in tested workloads.

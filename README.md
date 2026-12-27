@@ -1,56 +1,49 @@
-# UrsaDB
+# ursadb
 
-A 3gram search engine for querying terabytes of data in milliseconds. Optimized for working with binary files (for example, malware dumps).
+ursadb is a Rust rewrite of CERT Polska's [ursadb](https://github.com/CERT-Polska/ursadb), an n-gram index over binary files. It has a new index format: exact 4-grams, which also answer literals of three bytes and wide (UTF-16) strings, file sizes, and an optional chunk index. A query returns the ids of the files that may match, so a YARA search only has to scan those candidates. [mquery](https://github.com/r0ny123/mquery) uses it through the `ursadb` Python binding.
 
-Created in [CERT.PL](https://cert.pl). Originally by Jarosław Jedynak ([tailcall.net](https://tailcall.net)), extended and improved by Michał Leszczyński.
+The format is not compatible with the version 6 indexes of the original C++ daemon, which lives on the `archive/v6-final` branch. Version 6 indexes cannot be read: rebuild the index from the original files with `ursadb build`.
 
-**This repository is only for UrsaDB project (ngram database). See [CERT-Polska/mquery](https://github.com/CERT-Polska/mquery) for more user friendly UI.**
-
-## Installation
-
-See [installation instructions](./INSTALL.md)
+![ursadb build turns files into segments; ursadb select evaluates a query IR over segments and returns candidate ids for a YARA scan](docs/img/overview.svg)
 
 ## Quickstart
 
-1. Create new database:
-```
-mkdir /opt/ursadb
-ursadb_new /opt/ursadb/db.ursa
-```
+Get `ursadb` from the Docker image, which needs the folder you index mounted at the same path:
 
-2. Run UrsaDB server:
-```
-ursadb /opt/ursadb/db.ursa
+```sh
+docker build -t ursadb .
+alias ursadb='docker run --rm -i --user "$(id -u):$(id -g)" -v /usr/bin:/usr/bin:ro -v "$PWD:/data" -w /data ursadb'
 ```
 
-3. Connect with UrsaCLI:
-```
-$ ursacli
-[2020-04-13 18:16:36.511] [info] Connected to UrsaDB v1.3.0 (connection id: 006B8B4571)
-ursadb>
-```
+or build it from source with the pinned Rust toolchain:
 
-4. [Index some files](./docs/indexing.md):
-```
-ursadb> index "/opt/samples" with [gram3, text4, wide8, hash4];
+```sh
+cargo build --release --locked -p ursadb && export PATH="$PWD/target/release:$PATH"
 ```
 
-5. Now you can perform queries. For example, match all files with three null bytes:
+In an empty directory, list the files to index, one `CATALOG_ID<tab>PATH` line each, and build a segment:
+
+```sh
+find /usr/bin -maxdepth 1 -type f -readable | sort | awk '{ printf "%d\t%s\n", NR, $0 }' > files.tsv
+ursadb build bin.seg files.tsv
 ```
-ursadb> select {00 00 00};
+
+Ask for the files that may contain the bytes `GNU coreutils`. A query is JSON, and literals are hex:
+
+```sh
+echo '{"lit": "474e5520636f72657574696c73"}' > query.json
+ursadb select query.json bin.seg
 ```
 
-Read the [syntax](./docs/syntax.md) documentation to learn more about available commands.
+`ursadb select` prints a `complete` line and then one candidate catalog id per line.
 
-## Learn more
+## Documentation
 
-More documentation can be found in the [docs](./docs/) directory.
+- [Documentation index](docs/index.md)
+- [Install](docs/get-started/install.md)
+- [Your first index](docs/get-started/first-index.md)
+- [`ursadb` command line](docs/reference/cli.md)
 
-You can also read the hosted version here:
-[cert-polska.github.io/ursadb](https://cert-polska.github.io/ursadb).
+## License
 
-## Contact
-If you have any problems, bugs or feature requests related to UrsaDB, you're encouraged to create a GitHub issue.
-
-## Funding acknowledgement
-![Co-financed by the Connecting Europe Facility by of the European Union](https://www.cert.pl/wp-content/uploads/2019/02/en_horizontal_cef_logo-1.png)
+BSD 3-Clause. See [LICENSE](LICENSE).

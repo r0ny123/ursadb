@@ -1,0 +1,15 @@
+[package]
+name = "ursadb"
+description = "Command-line tool for index segments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ursadb-core = { path = "../ursadb-core" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+zstd = { version = "0.13", default-features = false }

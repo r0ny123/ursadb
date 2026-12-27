@@ -1,3 +1,5 @@
 .vscode
-build
-libursa/Version.h
+target
+__pycache__/
+.venv/
+site/

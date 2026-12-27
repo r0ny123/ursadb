@@ -1,2 +1,7 @@
-.vscode
-build
+# Only the Rust workspace goes into the build.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates
+target

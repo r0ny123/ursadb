@@ -1,0 +1,97 @@
+[project]
+site_name = "ursadb"
+site_description = "ursadb: an n-gram index that narrows a YARA search to candidate files"
+site_url = "https://r0ny123.github.io/ursadb/"
+repo_url = "https://github.com/r0ny123/ursadb"
+repo_name = "r0ny123/ursadb"
+
+nav = [
+  { "Overview" = "index.md" },
+  { "Get started" = [
+    "get-started/install.md",
+    "get-started/first-index.md",
+  ] },
+  { "Guides" = [
+    "guides/build-an-index.md",
+    "guides/query-segments.md",
+    "guides/compact-segments.md",
+    "guides/verify-a-segment.md",
+    "guides/chunked-segments.md",
+    "guides/python.md",
+  ] },
+  { "Concepts" = [
+    "concepts/architecture.md",
+    "concepts/narrowing.md",
+    "concepts/segments.md",
+    "concepts/what-changed.md",
+    "concepts/why-rust.md",
+    "concepts/performance.md",
+    "concepts/glossary.md",
+  ] },
+  { "Internals" = [
+    "internals/index.md",
+    "internals/segment-format.md",
+    "internals/builder-and-indexer.md",
+    "internals/query-engine.md",
+    "internals/compaction-and-generations.md",
+    "internals/fast-copy-and-io.md",
+    "internals/cli-and-python.md",
+  ] },
+  { "Reference" = [
+    "reference/cli.md",
+    "reference/query.md",
+    "reference/segment-format.md",
+    "reference/limits.md",
+  ] },
+  { "Contributing" = [
+    "contributing/develop.md",
+    "contributing/writing-docs.md",
+  ] },
+]
+
+# The theme renders Mermaid on every page load, including in-site
+# navigation; it uses this pinned build instead of fetching its own.
+extra_javascript = [
+  "https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js",
+]
+
+# Pages that moved keep their old address.
+[project.plugins.redirects.redirect_maps]
+"getting-started/install.md" = "get-started/install.md"
+"getting-started/first-index.md" = "get-started/first-index.md"
+"explanation/narrowing.md" = "concepts/narrowing.md"
+"explanation/segments.md" = "concepts/segments.md"
+"how-to/build-an-index.md" = "guides/build-an-index.md"
+"how-to/chunked-segments.md" = "guides/chunked-segments.md"
+"how-to/compact-segments.md" = "guides/compact-segments.md"
+"how-to/python.md" = "guides/python.md"
+"how-to/query-segments.md" = "guides/query-segments.md"
+"how-to/verify-a-segment.md" = "guides/verify-a-segment.md"
+"internals/why-rust.md" = "concepts/why-rust.md"
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.sections",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "deep-purple"
+accent = "deep-purple"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.highlight.anchor_linenums = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
